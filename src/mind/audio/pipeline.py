@@ -62,8 +62,9 @@ class VoicePipeline:
             # recogniser itself; without the lead silence it returns nothing.
             self._asr.start()
             self._asr.accept(self._lead_silence)
+            self._fed_frames = len(self._pre_roll)
             if os.environ.get("MIND_AUDIO_DEBUG"):
-                print(f"[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr)
+                print(f"\n[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr, flush=True)
 
     @property
     def capturing(self) -> bool:
@@ -76,8 +77,9 @@ class VoicePipeline:
             self._last_partial = ""
             self._asr.start()
             self._asr.accept(self._lead_silence)
+            self._fed_frames = len(self._pre_roll)
             if os.environ.get("MIND_AUDIO_DEBUG"):
-                print(f"[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr)
+                print(f"\n[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr, flush=True)
             for buffered in list(self._pre_roll):
                 self._asr.accept(buffered)
             self._pre_roll.clear()
@@ -92,6 +94,7 @@ class VoicePipeline:
             return None
 
         self._asr.accept(frame)
+        self._fed_frames += 1
         before = self._last_partial
         self._emit_partial()
 
@@ -125,7 +128,9 @@ class VoicePipeline:
             self._asr.accept(silence)
         transcript = self._asr.finish()
         if os.environ.get("MIND_AUDIO_DEBUG"):
-            print(f"[finalize] {transcript.text!r}", file=__import__("sys").stderr)
+            ms = self._fed_frames * self._frame_ms
+            print(f"\n[finalize] fed={ms}ms chars={len(transcript.text)} {transcript.text[:60]!r}",
+                  file=__import__("sys").stderr, flush=True)
         utter = Utterance(transcript.text.strip(), list(self._partials))
         self._capturing = self._trigger == "ptt"
         self._partials = []
