@@ -69,3 +69,37 @@ def _encode(samples: list[float]) -> bytes:
     if sys.byteorder == "big":
         values.byteswap()
     return values.tobytes()
+
+
+class Speaker:
+    """One long-lived playback process instead of one per sentence.
+
+    Spawning `aplay` per chunk leaves a gap of tens to hundreds of milliseconds
+    between sentences, which is heard as choppiness even when the synthesis is
+    continuous.
+    """
+
+    def __init__(self, rate: int, device: str = "") -> None:
+        command = ["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"]
+        if device:
+            command[1:1] = ["-D", device]
+        self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._rate = rate
+
+    @property
+    def rate(self) -> int:
+        return self._rate
+
+    def write(self, samples: list[float]) -> None:
+        if self._process.stdin is None:
+            return
+        self._process.stdin.write(_encode(samples))
+        self._process.stdin.flush()
+
+    def close(self) -> None:
+        if self._process.stdin is not None:
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass
+        self._process.wait(timeout=10)

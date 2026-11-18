@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ..core import config as config_module
 from .aec import EchoCanceller, ReferenceBuffer, apply_to_chunk
-from .devices import microphone_frames, play, wav_frames
+from .devices import Speaker, microphone_frames, play, wav_frames
 from .pipeline import Utterance, VoicePipeline
 from .sanitize import sanitize_for_speech
 from .vad import EnergyVad
@@ -288,7 +288,7 @@ def _sentence_end(text: str) -> int | None:
     # Commas count: a clause is enough to start speaking, and waiting for a
     # long sentence is exactly the delay the user hears.
     for index, char in enumerate(text):
-        if char in "。！？.!?\n,，;；:：":
+        if char in "。！？.!?\n":
             return index
     return None
 
@@ -375,6 +375,7 @@ def _speak_loop(
     if os.environ.get("MIND_AUDIO_DEBUG"):
         print(f"\n[tts] warmed up in {time.monotonic()-t:.2f}s", file=sys.stderr, flush=True)
     index = 0
+    speaker: Speaker | None = None
     while not stop.is_set():
         try:
             text = speech.get(timeout=0.5)
@@ -386,7 +387,7 @@ def _speak_loop(
             continue
         idle.clear()
         queued_at = time.monotonic()
-        spoken = tts.synthesize(speakable)
+        spoken = tts.synthesize(speakable, speaker=cfg.audio.tts_speaker, speed=cfg.audio.tts_speed)
         synth_s = time.monotonic() - queued_at
         if os.environ.get("MIND_AUDIO_DEBUG"):
             print(f"\n[tts] synth={synth_s:.2f}s audio={spoken.duration_s:.2f}s", file=sys.stderr, flush=True)
@@ -401,12 +402,18 @@ def _speak_loop(
             if far_active is not None:
                 far_active.set()
             try:
-                play(spoken.samples, spoken.sample_rate, device=cfg.audio.output_device)
+                if speaker is None or speaker.rate != spoken.sample_rate:
+                    if speaker is not None:
+                        speaker.close()
+                    speaker = Speaker(spoken.sample_rate, device=cfg.audio.output_device)
+                speaker.write(spoken.samples)
             finally:
                 if far_active is not None:
                     far_active.clear()
         if speech.empty():
             idle.set()
+    if speaker is not None:
+        speaker.close()
 
 
 if __name__ == "__main__":
