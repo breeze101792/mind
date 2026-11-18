@@ -170,6 +170,9 @@ class Agent:
         retrieved = await self._retrieve(request)
         if retrieved:
             context.append({"role": "system", "content": retrieved})
+        if request.kind == "user":
+            language = "English" if _looks_english(request.text) else "Chinese"
+            context.append({"role": "system", "content": f"The user's message is in {language}. Reply in {language}."})
         context.extend(self._memory.load_recent(request.session_id, 40))
         if request.kind == "user":
             context.append({"role": "user", "content": request.text})
@@ -437,6 +440,12 @@ class Agent:
         if not job_ids:
             return
         await self._enqueue(TurnRequest("report", new_id(), session_id, job_ids=job_ids))
+
+
+def _looks_english(text: str) -> bool:
+    cjk = sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
+    letters = sum(1 for char in text if char.isascii() and char.isalpha())
+    return letters > cjk
 
 
 def _json(value: Any) -> str:

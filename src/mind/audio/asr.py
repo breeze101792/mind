@@ -57,6 +57,11 @@ class StreamingASR:
         while self._recognizer.is_ready(self._stream):
             self._recognizer.decode_stream(self._stream)
 
+    def is_endpoint(self) -> bool:
+        if self._stream is None:
+            return False
+        return bool(self._recognizer.is_endpoint(self._stream))
+
     def partial(self) -> str:
         if self._stream is None:
             return ""

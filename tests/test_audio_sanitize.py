@@ -7,7 +7,7 @@ def test_code_blocks_are_not_read():
     text = "先跑這個：\n```bash\nuv run mind daemon\n```\n再開另一個終端。"
     spoken = sanitize_for_speech(text)
     assert "uv run" not in spoken
-    assert "程式碼" in spoken
+    assert "uv run" not in spoken
     assert "另一個終端" in spoken
 
 

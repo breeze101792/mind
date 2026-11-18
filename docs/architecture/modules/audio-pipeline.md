@@ -107,7 +107,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 音框與時間基準 | `audio/wavfile.py`、`audio/devices.py` | 完成：wav 讀寫、線性重取樣、`arecord`／`aplay` 子行程 |
 | VAD | `audio/vad.py` | **能量式**，自適應噪聲底、hangover、最短語音長度 |
 | 端點與觸發 | `audio/pipeline.py` | 完成：`continuous` 與 `ptt` 共用同一條管線 |
-| AEC | `audio/aec.py` | WebRTC AEC3 包裝、遠端參考緩衝、double-talk 閘門；**尚未接入 `session`** |
+| AEC | `audio/aec.py` | WebRTC AEC3 包裝、遠端參考緩衝、double-talk 閘門；已接入 `session` |
 | 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`，逐段解碼、partials、定稿 |
 | TTS | `audio/tts.py` | sherpa-onnx `OfflineTts`（Kokoro） |
 | 前端 | `audio/app.py` | `say`、`transcribe`、`listen`、`session`（麥克風→daemon→喇叭） |
@@ -138,6 +138,11 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 `pywebrtc_audio.EchoCanceller.process(capture, reference)`（第一個是近端，第二個是遠端；順序用「混音＋單一音」實驗確認過）。合成回音、宣告延遲 20 ms 時，尾部 ERLE 約 **3.4 dB**；換算成真實房間的抑制量仍未知，`REQ-VOICE-008` 維持未驗證。
 
-**還沒接入 `session`**：把 AEC 接進擷取路徑時，`listen` 與 `session` 都變成無聲（同樣的音檔 `transcribe` 正常），因此先還原到可用的版本。AEC 模組與單元測試留在樹上，接線是下一個工作項。
+**AEC 已接入 `session`**：播放時把送出的樣本推進參考緩衝，擷取端以 `apply_to_chunk()` 取消回音，長度保持不變；沒有播放時完全繞過。真實房間的 ERLE 仍未量測（`REQ-VOICE-008` 未驗證），需要實機喇叭與麥克風校準 `aec_delay_ms`。
+
+**端點判定已改**：原本用能量 VAD 的 hangover，會在句中的低沉音節把句子切斷（實測切在「IN」）。現在 VAD 只負責開始，結束由「辨識文字停止變動 800 ms」決定，英文整句可以完整辨識。
+
+**英文迴路實測**：問題音檔 → 辨識（首字 LIST 誤成 VIST）→ 模型用英文回答 → 合成 → 再辨識回來可讀：
+`FIRST THREE ITEMS IN DIRECTORY FILE DIRECTORY THESE ARE THE FIRST THREE OF A LONGER LISTING SORT`
 
 **還缺**：AEC 接線、Silero VAD（`REQ-VOICE-005`）、`asr.partial` 上報 daemon（目前只在本機顯示）。

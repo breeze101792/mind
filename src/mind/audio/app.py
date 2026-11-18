@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 
 from ..core import config as config_module
+from .aec import EchoCanceller, ReferenceBuffer, apply_to_chunk
 from .devices import microphone_frames, play, wav_frames
 from .pipeline import Utterance, VoicePipeline
 from .sanitize import sanitize_for_speech
@@ -157,11 +158,13 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
 
     speech: "queue.Queue[str]" = queue.Queue()
     stop = threading.Event()
+    reference = ReferenceBuffer()
+    far_active = threading.Event()
     finished = threading.Event()
     idle = threading.Event()
     idle.set()
     threading.Thread(target=_read_events, args=(connection, speech, stop, finished), daemon=True).start()
-    threading.Thread(target=_speak_loop, args=(cfg, speech, stop, idle, out), daemon=True).start()
+    threading.Thread(target=_speak_loop, args=(cfg, speech, stop, idle, out, reference, far_active), daemon=True).start()
 
     vad = EnergyVad(
         sample_rate=cfg.audio.sample_rate,
@@ -184,8 +187,11 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
             frame_samples=vad.frame_samples,
             device=cfg.audio.input_device,
         )
+    aec = EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms) if cfg.audio.aec else None
     try:
         for chunk in stream:
+            if aec is not None:
+                chunk = apply_to_chunk(aec, chunk, reference, far_active)
             utter = pipeline.feed(chunk)
             if utter is not None and utter.text:
                 _send_input(connection, utter)
@@ -268,6 +274,8 @@ def _speak_loop(
     stop: threading.Event,
     idle: threading.Event,
     out: Path | None = None,
+    reference: ReferenceBuffer | None = None,
+    far_active: threading.Event | None = None,
 ) -> None:
     from .wavfile import write_wav
 
@@ -290,7 +298,15 @@ def _speak_loop(
             print(f"spoke -> {path}", file=sys.stderr)
             index += 1
         else:
-            play(spoken.samples, spoken.sample_rate, device=cfg.audio.output_device)
+            if reference is not None:
+                reference.push(spoken.samples)
+            if far_active is not None:
+                far_active.set()
+            try:
+                play(spoken.samples, spoken.sample_rate, device=cfg.audio.output_device)
+            finally:
+                if far_active is not None:
+                    far_active.clear()
         if speech.empty():
             idle.set()
 

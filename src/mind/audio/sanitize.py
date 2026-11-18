@@ -18,7 +18,7 @@ BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+", re.MULTILINE)
 EMPHASIS = re.compile(r"[*_]{1,3}([^*_]+)[*_]{1,3}")
 TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$", re.MULTILINE)
 
-CODE_SUBSTITUTE = "（程式碼先不念）"
+CODE_SUBSTITUTE = ""
 LINK_SUBSTITUTE = "（連結）"
 PATH_SUBSTITUTE = "（某個路徑）"
 TABLE_SUBSTITUTE = "（表格省略）"
@@ -27,14 +27,15 @@ TABLE_SUBSTITUTE = "（表格省略）"
 def sanitize_for_speech(text: str, *, max_chars: int = MAX_SPEECH_CHARS) -> str:
     if not text.strip():
         return ""
-    cleaned = CODE_BLOCK.sub(CODE_SUBSTITUTE, text)
+    cleaned = CODE_BLOCK.sub("", text)
     cleaned = TABLE_ROW.sub(TABLE_SUBSTITUTE, cleaned)
-    cleaned = INLINE_CODE.sub(CODE_SUBSTITUTE, cleaned)
+    cleaned = INLINE_CODE.sub("", cleaned)
     cleaned = URL.sub(LINK_SUBSTITUTE, cleaned)
     cleaned = ABS_PATH.sub(PATH_SUBSTITUTE, cleaned)
     cleaned = BULLET.sub("", cleaned)
     cleaned = EMPHASIS.sub(r"\1", cleaned)
     cleaned = cleaned.replace("**", "").replace("__", "")
+    cleaned = re.sub(r"[：:，,]\s*[。；]", "。", cleaned)
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     spoken = "；".join(lines)
     spoken = re.sub(r"\s+", " ", spoken).strip()

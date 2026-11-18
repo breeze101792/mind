@@ -33,6 +33,9 @@ class FakeASR:
     def partial(self) -> str:
         return ""
 
+    def is_endpoint(self) -> bool:
+        return False
+
     def finish(self):
         from mind.audio.asr import Transcript
 
@@ -56,17 +59,28 @@ def test_vad_ignores_short_clicks():
     assert VadEvent.START not in events
 
 
-def test_pipeline_emits_one_utterance_per_burst():
+def test_pipeline_starts_capturing_only_on_speech():
     vad = EnergyVad(sample_rate=RATE, frame_ms=FRAME_MS, threshold=0.02, end_silence_ms=200, min_speech_ms=100)
     asr = FakeASR("第一句")
-    pipeline = VoicePipeline(vad=vad, asr=asr, trigger="continuous")
-    utterances = []
-    for frame in frames(silence(0.1) + tone(0.3) + silence(0.4) + tone(0.3) + silence(0.4), vad.frame_samples):
-        utter = pipeline.feed(frame)
-        if utter is not None:
-            utterances.append(utter.text)
-    assert utterances == ["第一句", "第一句"]
-    assert asr.started == 2
+    pipeline = VoicePipeline(vad=vad, asr=asr, trigger="continuous", end_silence_ms=100)
+    starts = 0
+    was_capturing = False
+    for frame in frames(silence(0.1) + tone(0.3) + silence(0.5), vad.frame_samples):
+        pipeline.feed(frame)
+        if pipeline.capturing and not was_capturing:
+            starts += 1
+        was_capturing = pipeline.capturing
+    assert starts == 1
+    assert asr.started == 1
+
+
+def test_silence_never_starts_a_capture():
+    vad = EnergyVad(sample_rate=RATE, frame_ms=FRAME_MS, threshold=0.02, end_silence_ms=200, min_speech_ms=100)
+    asr = FakeASR("不該出現")
+    pipeline = VoicePipeline(vad=vad, asr=asr, trigger="continuous", end_silence_ms=100)
+    for frame in frames(silence(0.6), vad.frame_samples):
+        assert pipeline.feed(frame) is None
+    assert asr.started == 0
 
 
 def test_ptt_ignores_vad_and_stops_on_finish():
@@ -88,17 +102,18 @@ def test_partials_are_recorded_but_not_emitted(caplog):
 
         def partial(self) -> str:
             self.calls += 1
-            return f"片段{self.calls}"
+            # Change once, then steady: the pipeline ends on transcript stability.
+            return "片段" if self.calls > 1 else "片"
 
     seen: list[str] = []
     vad = EnergyVad(sample_rate=RATE, frame_ms=FRAME_MS, threshold=0.02, end_silence_ms=200, min_speech_ms=100)
-    pipeline = VoicePipeline(vad=vad, asr=PartialASR(), on_partial=seen.append, trigger="continuous")
+    pipeline = VoicePipeline(vad=vad, asr=PartialASR(), on_partial=seen.append, trigger="continuous", end_silence_ms=100)
     utterances = []
     for frame in frames(tone(0.3) + silence(0.4), vad.frame_samples):
         utter = pipeline.feed(frame)
         if utter is not None:
             utterances.append(utter)
-    assert seen and seen[0].startswith("片段")
+    assert seen, "partials must be reported to the caller"
     assert utterances and utterances[0].partials
 
 
