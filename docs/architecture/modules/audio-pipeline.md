@@ -195,7 +195,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 三件事同時造成，來源見 `research/kokoro-naturalness-2026.md`：
 
-1. **音色**：預設 `sid=0` 是 `af_alloy`；Kokoro 自己的評分裡最好的是 `af_heart`（`sid=3`，A 級）。現在預設 3。
+1. **音色**：預設改成 `sid=14`（使用者聽選；兩份文件的 sid 對應表不一致，所以以聽感為準，不以標籤為準）。
 2. **停頓被吃掉**：`silence_scale` 預設 0.2，同一段文字從 9.50 秒縮到 7.12 秒——等於砍掉 2.4 秒的停頓。現在預設 1.0。
 3. **數字被靜音丟棄**：sherpa-onnx 2.0.1 的英文前端改成純詞典制，不認得的詞直接跳過（issue #4139）。實測「The budget is 1969 dollars」與「The budget is dollars」長度一樣。現在合成前把數字念成英文詞（`sanitize.numbers_to_words`）。
 
