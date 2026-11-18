@@ -69,6 +69,9 @@ SECTION_KEYS: dict[str, set[str]] = {
         "gpt_sovits_repo",
         "gpt_sovits_python",
         "gpt_sovits_config",
+        "edge_voice",
+        "edge_rate",
+        "edge_pitch",
         "trigger",
         "input_device",
         "output_device",
@@ -184,6 +187,9 @@ class AudioConfig:
     gpt_sovits_repo: str = ""
     gpt_sovits_python: str = "python3"
     gpt_sovits_config: str = ""
+    edge_voice: str = "en-US-AriaNeural"
+    edge_rate: str = "+0%"
+    edge_pitch: str = "+0Hz"
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -472,6 +478,9 @@ def load(path: Path | None = None) -> Config:
         gpt_sovits_repo=str(audio.get("gpt_sovits_repo", "")),
         gpt_sovits_python=str(audio.get("gpt_sovits_python", "python3")),
         gpt_sovits_config=str(audio.get("gpt_sovits_config", "")),
+        edge_voice=str(audio.get("edge_voice", "en-US-AriaNeural")),
+        edge_rate=str(audio.get("edge_rate", "+0%")),
+        edge_pitch=str(audio.get("edge_pitch", "+0Hz")),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),

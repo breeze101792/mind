@@ -52,6 +52,7 @@ daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不�
 | `uv run mind-audio transcribe x.wav` | 只做語音辨識 |
 | `uv run mind-audio listen x.wav` | 辨識並用 VAD 切成一句一句 |
 | `uv run mind-audio compare --out DIR` | 同一批句子用各引擎合成，供盲聽比較 |
+| `uv run mind-audio compare --engines kokoro,edge --out DIR` | 本機 Kokoro 與雲端 Edge 對照 |
 
 ### 選項
 
@@ -105,7 +106,7 @@ uv run mind-audio session -h
 | 設定 | `./mind.toml`（`--config` 或 `$MIND_CONFIG` 可覆寫） |
 | 資料（session、記憶、筆記、索引、log） | `./.mind/` |
 | 校正結果 | `./.mind/calibration.toml`（覆蓋 `[audio]`，刪掉即恢復手寫值） |
-| 語音引擎 | `[audio] tts_engine`（`kokoro`／`gpt_sovits`）、`asr_engine`（`sherpa`） |
+| 語音引擎 | `[audio] tts_engine`（`kokoro`／`edge`／`gpt_sovits`）、`asr_engine`（`sherpa`） |
 | socket、pid | `$XDG_RUNTIME_DIR/mind-<hash>.sock` |
 
 刪掉 `.mind/` 就等於完全移除；沒有其他殘留。

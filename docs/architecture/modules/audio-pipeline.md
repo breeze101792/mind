@@ -282,3 +282,18 @@ uv run mind-audio session --headphones
 判定的實作：`headphones_mode()` 把 `barge_in` 設為 `aec`、`aec` 設為 `false`；對話中若播放時偵測到你連續說話 200 ms（`should_interrupt()`），就中止播放器、清空待播句子、送出 `turn.cancel`，再把你的話當新回合。
 
 校正程式仍然會量回音路徑（`echo_path`），若量不到就自己判定成 `aec`——那是給「忘了加 `--headphones` 但確實戴著」的人一個自動後路。
+
+
+## 引擎：Edge（`tts_engine = "edge"`）
+
+免費、免註冊，聲音是 Azure 的神經語音。代價是它走微軟朗讀功能的**非官方**通道：只吃純文字、不支援 SSML 情緒樣式、隨時可能被關閉或改動。個人助理用途沒有條款問題，但不該當成生產依賴。
+
+| 設定 | 預設 | 說明 |
+| --- | --- | --- |
+| `edge_voice` | `en-US-AriaNeural` | 男聲可用 `en-US-GuyNeural`、`ChristopherNeural`、`EricNeural`、`RogerNeural`、`en-GB-RyanNeural` |
+| `edge_rate` | `+0%` | 語速 |
+| `edge_pitch` | `+0Hz` | 音高 |
+
+實測：一句 6 秒的英文，合成加解碼 **1.89 秒**（含網路往返）。解碼用 `ffmpeg` 轉 24 kHz 單聲道，再交給既有的樣本管線。
+
+因為是純文字介面，`sanitize` 的清理仍然需要；但**不需要詞典**——任意專有名詞都會被念出來。

@@ -98,6 +98,13 @@ def _gpt_sovits(cfg: Config) -> TTSEngine:
     )
 
 
+def _edge(cfg: Config) -> TTSEngine:
+    from .tts_edge import EdgeTTS
+
+    return EdgeTTS(voice=cfg.audio.edge_voice, rate=cfg.audio.edge_rate, pitch=cfg.audio.edge_pitch)
+
+
 register_tts("kokoro", _kokoro)
+register_tts("edge", _edge)
 register_tts("gpt_sovits", _gpt_sovits)
 register_asr("sherpa", _sherpa)

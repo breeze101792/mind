@@ -69,6 +69,9 @@ tts_speed = 1.0
 tts_silence_scale = 1.0
 tts_engine = "kokoro"
 asr_engine = "sherpa"
+edge_voice = "en-US-AriaNeural"
+edge_rate = "+0%"
+edge_pitch = "+0Hz"
 
 # Second engine, off by default. Start a GPT-SoVITS api_v2 server first, then
 # set tts_engine = "gpt_sovits".
