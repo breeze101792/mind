@@ -21,24 +21,25 @@ FRAME_MS = 32
 def test_gate_stays_closed_while_audio_is_still_playing():
     active = threading.Event()
     gate = PlaybackGate(active)
-    gate.mark(0.25)
+    gate.mark(0.1)  # plus the playback margin
     assert gate.active
     assert gate.tick() is False  # nothing has played yet
     time.sleep(0.15)
     assert gate.active, "gate must stay closed for the whole clip"
-    time.sleep(0.15)
+    time.sleep(0.25)
     assert gate.tick() is True
     assert not gate.active
 
 
-def test_gate_extends_to_the_longest_queued_chunk():
+def test_gate_queues_durations_instead_of_taking_the_longest():
+    """Two clips queued back to back must keep the microphone closed for both."""
     gate = PlaybackGate(threading.Event())
-    gate.mark(0.1)
+    gate.mark(0.5)
     first_deadline = gate._until
-    gate.mark(0.4)
-    assert gate._until > first_deadline
-    gate.mark(0.01)
-    assert gate._until > first_deadline, "a short chunk must not close the gate early"
+    gate.mark(0.5)
+    assert gate._until > first_deadline + 0.4, "the second clip must add its own length"
+    gate.mark(0.1)
+    assert gate._until > first_deadline + 0.5
 
 
 def test_sentences_end_on_full_stops_only():

@@ -70,3 +70,11 @@ def test_numbers_are_spelled_out():
     assert "one thousand nine hundred sixty nine" in spoken
     assert "twelve point five percent" in spoken
     assert "one thousand two hundred" in spoken
+
+
+def test_contractions_are_expanded_before_synthesis():
+    spoken = sanitize_for_speech("I'll check it, I don't think it's broken.")
+    assert "I'll" not in spoken
+    assert "I will check it" in spoken
+    assert "do not" in spoken
+    assert "it is" in spoken

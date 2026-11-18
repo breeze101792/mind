@@ -16,6 +16,18 @@ URL = re.compile(r"https?://\S+")
 ABS_PATH = re.compile(r"(?<![\w:/])(?:/|~/?)[\w.\-]+(?:/[\w.\-]+)+/?")
 BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+", re.MULTILINE)
 IDENTIFIER = re.compile(r"\b[0-9A-HJKMNP-TV-Z]{26}\b")
+CONTRACTIONS = {
+    "i'll": "I will", "i'm": "I am", "i've": "I have", "i'd": "I would",
+    "don't": "do not", "doesn't": "does not", "didn't": "did not",
+    "can't": "cannot", "won't": "will not", "isn't": "is not",
+    "aren't": "are not", "wasn't": "was not", "weren't": "were not",
+    "it's": "it is", "that's": "that is", "there's": "there is",
+    "you're": "you are", "we're": "we are", "they're": "they are",
+    "you've": "you have", "we've": "we have", "they've": "they have",
+    "let's": "let us", "what's": "what is", "here's": "here is",
+    "he's": "he is", "she's": "she is", "who's": "who is",
+}
+CONTRACTION_PATTERN = re.compile(r"\b(" + "|".join(re.escape(k) for k in CONTRACTIONS) + r")\b", re.IGNORECASE)
 NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
 UNSPEAKABLE = re.compile(r'[^\w\s.,!?;:。，！？；：、]', re.UNICODE)
 EMPHASIS = re.compile(r"[*_]{1,3}([^*_]+)[*_]{1,3}")
@@ -44,6 +56,9 @@ def sanitize_for_speech(text: str, *, max_chars: int = MAX_SPEECH_CHARS) -> str:
     # The English frontend is lexicon-only in this build and silently drops any
     # word it does not know, including every number. Spell them out after list
     # markers are gone, so "1." is a bullet and not "one".
+    # The English frontend only knows words from its lexicon; a contraction is
+    # dropped silently, which is how "I'll" became "ll".
+    cleaned = CONTRACTION_PATTERN.sub(lambda match: CONTRACTIONS[match.group(0).lower()], cleaned)
     cleaned = NUMBER.sub(lambda match: numbers_to_words(match.group(0)), cleaned)
     # Anything that is not a letter, digit, CJK character, space, or basic
     # punctuation is not something a person says out loud.

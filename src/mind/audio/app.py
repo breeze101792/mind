@@ -364,6 +364,9 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
     )
 
 
+PLAYBACK_MARGIN_S = 0.2
+
+
 class PlaybackGate:
     """Keeps the microphone closed until the queued audio has actually played.
 
@@ -381,7 +384,14 @@ class PlaybackGate:
         return self._active.is_set()
 
     def mark(self, duration_s: float) -> None:
-        self._until = max(self._until, time.monotonic() + duration_s)
+        """Queue a clip: playback is FIFO, so durations add up.
+
+        `max(now + duration)` was wrong as soon as two clips were queued while
+        the first was still playing: it opened the microphone before the second
+        clip had been heard, and the tail of every answer was captured.
+        """
+        start = max(self._until, time.monotonic())
+        self._until = start + duration_s + PLAYBACK_MARGIN_S
         self._active.set()
 
     def tick(self) -> bool:
