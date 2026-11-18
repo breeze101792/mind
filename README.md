@@ -53,6 +53,39 @@ daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不�
 | `uv run mind-audio listen x.wav` | 辨識並用 VAD 切成一句一句 |
 | `uv run mind-audio compare --out DIR` | 同一批句子用各引擎合成，供盲聽比較 |
 
+### 選項
+
+`mind` 的旗標：
+
+| 旗標 | 作用 |
+| --- | --- |
+| `--config PATH` | 指定設定檔（預設 `./mind.toml`） |
+| `--json` | 輸出原始事件，一行一個 JSON（給腳本與測試） |
+| `--session ID` | 接續指定 session |
+| `--new` | 開新 session |
+
+`mind-audio` 的旗標：
+
+| 指令與旗標 | 作用 |
+| --- | --- |
+| `session` | 麥克風 ↔ 喇叭對話 |
+| `session --headphones` | 戴耳機：播放中仍收音，可插話 |
+| `session --wav FILE --out PREFIX` | 檔案進、`PREFIX-N.wav` 出，不需要麥克風 |
+| `calibrate --yes` | 量測房間並寫設定（會播放約 6 秒） |
+| `calibrate --yes --dry-run` | 只量測、不寫檔 |
+| `compare --out DIR` | 同一批句子用各引擎合成，供盲聽 |
+| `say "text" --out FILE` | 只合成，`--speed` 調整語速 |
+| `transcribe FILE` | 只辨識 |
+| `listen FILE [--realtime]` | 辨識並用 VAD 切成一句一句 |
+
+每個指令都可以 `-h`，說明含範例：
+
+```bash
+uv run mind -h
+uv run mind-audio -h
+uv run mind-audio session -h
+```
+
 對話中的指令：`/exit`、`/new`、`/jobs`、`/help`；`Ctrl-C` 取消目前回合。
 
 ## 測試

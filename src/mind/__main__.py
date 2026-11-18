@@ -18,11 +18,22 @@ EXIT_NO_DAEMON = 3
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="mind", description="local personal assistant")
-    parser.add_argument("--config", type=Path, default=None)
-    parser.add_argument("--json", action="store_true", help="emit raw events as JSON lines")
-    parser.add_argument("--session", dest="session_id", default=None)
-    parser.add_argument("--new", action="store_true")
+    parser = argparse.ArgumentParser(
+        prog="mind",
+        description="Local personal assistant. Text CLI; the daemon owns all behaviour.",
+        epilog=(
+            "examples:\n"
+            "  mind daemon                 run the daemon in the foreground (terminal A)\n"
+            "  mind                        talk to it (terminal B)\n"
+            "  mind status                 config, data dir, socket, model, servers\n"
+            "  mind --json                 same, but print raw events for scripts\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--config", type=Path, default=None, help="config file (default: ./mind.toml)")
+    parser.add_argument("--json", action="store_true", help="emit raw events as JSON lines instead of plain text")
+    parser.add_argument("--session", dest="session_id", default=None, help="resume this session id")
+    parser.add_argument("--new", action="store_true", help="start a new session")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("daemon", help="run the daemon in the foreground")
     sub.add_parser("status", help="show daemon and configuration status")

@@ -23,34 +23,47 @@ from .vad import EnergyVad
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="mind-audio", description="voice frontend")
-    parser.add_argument("--config", type=Path, default=None)
+    parser = argparse.ArgumentParser(
+        prog="mind-audio",
+        description="Voice frontend for the mind assistant: recogniser, synthesis, and the session loop.",
+        epilog=(
+            "examples:\n"
+            "  mind-audio session                 talk through microphone and speakers\n"
+            "  mind-audio session --headphones    interrupt me while I speak (no echo path)\n"
+            "  mind-audio session --wav q.wav --out a   file in, file out, no microphone\n"
+            "  mind-audio calibrate --yes          measure this room once\n"
+            "  mind-audio compare --out /tmp/ab    same sentences with every engine\n"
+            "  mind-audio say \"hello\" --out x.wav  synthesize only\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--config", type=Path, default=None, help="config file (default: ./mind.toml)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     say = sub.add_parser("say", help="synthesize text to a wav file")
-    say.add_argument("text")
-    say.add_argument("--out", type=Path, required=True)
-    say.add_argument("--speed", type=float, default=1.0)
+    say.add_argument("text", help="text to synthesize")
+    say.add_argument("--out", type=Path, required=True, help="write the audio here")
+    say.add_argument("--speed", type=float, default=1.0, help="speaking rate, 1.0 is normal")
 
     transcribe = sub.add_parser("transcribe", help="run streaming ASR over a wav file")
-    transcribe.add_argument("wav", type=Path)
+    transcribe.add_argument("wav", type=Path, help="audio file to recognise")
 
     listen = sub.add_parser("listen", help="VAD plus ASR over a wav file, one line per utterance")
-    listen.add_argument("wav", type=Path)
-    listen.add_argument("--realtime", action="store_true")
+    listen.add_argument("wav", type=Path, help="audio file to split into utterances")
+    listen.add_argument("--realtime", action="store_true", help="pace playback like a live microphone")
 
     calibrate = sub.add_parser("calibrate", help="measure this room and write .mind/calibration.toml")
-    calibrate.add_argument("--yes", action="store_true", help="actually play audio")
-    calibrate.add_argument("--dry-run", action="store_true", help="measure but do not write the file")
+    calibrate.add_argument("--yes", action="store_true", help="required: plays audio through the speakers")
+    calibrate.add_argument("--dry-run", action="store_true", help="measure and report without writing calibration.toml")
 
     compare = sub.add_parser("compare", help="synthesize the same sentences with each engine")
-    compare.add_argument("--out", type=Path, default=Path("/tmp/opencode/tts-compare"))
-    compare.add_argument("--engines", default="", help="comma separated; default: all registered")
+    compare.add_argument("--out", type=Path, default=Path("/tmp/opencode/tts-compare"), help="directory for the wav files")
+    compare.add_argument("--engines", default="", help="comma separated engine names; default: every registered engine")
 
     session = sub.add_parser("session", help="talk to the daemon through the microphone and speakers")
     session.add_argument("--headphones", action="store_true", help="no echo path: allow interrupting while speaking")
-    session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone")
-    session.add_argument("--out", type=Path, default=None, help="write spoken answers here instead of playing")
+    session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone (testing)")
+    session.add_argument("--out", type=Path, default=None, help="write spoken answers to DIR-N.wav instead of playing")
     return parser
 
 
