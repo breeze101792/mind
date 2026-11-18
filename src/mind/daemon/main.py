@@ -42,6 +42,10 @@ async def run(cfg: Config) -> None:
     configure_logging(cfg)
     log = logging.getLogger("mind.daemon")
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    log.info("starting; config=%s data=%s", cfg.path, cfg.data_dir)
+    # Fail fast when another daemon owns the socket: starting MCP servers first
+    # would take seconds and then die anyway.
+    await _prepare_socket(cfg)
 
     bus = EventBus()
     memory = Memory(cfg)
@@ -88,7 +92,6 @@ async def run(cfg: Config) -> None:
     await agent.start()
 
     recovered = await jobs.recover()
-    await _prepare_socket(cfg)
     server = await asyncio.start_unix_server(
         lambda reader, writer: handle_connection(reader, writer, services),
         path=str(cfg.socket_path),
