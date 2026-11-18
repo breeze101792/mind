@@ -72,6 +72,7 @@
 | T | `testing/cases.md` | 149 個測試案例 | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
+| — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
 | — | `operations/deploy.md` | 兩個終端啟動、路徑、升級、診斷、解除安裝 | draft |
 | — | `operations/repos.md` | 依賴、授權、排除清單 | draft |
 | — | `operations/agent-config.md` | 要貼進 AGENTS.md／CLAUDE.md 的條文 | draft |
@@ -100,7 +101,7 @@
 - 設計文件完成。
 - 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
 - P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、Kokoro TTS、麥克風／喇叭前端；**AEC 未接入**，因此插話與持續監聽的誤觸率尚未驗證（見 `architecture/modules/audio-pipeline.md` 的實作狀態）。
-- AEC 已接入擷取路徑；真實房間 ERLE 尚未量測。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
+- AEC 已接入；延遲估計與接線已用 loopback 驗證，**真實房間 ERLE 無法量測**（麥克風只收到噪聲底）。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
 - 未解問題：`requirements.md` 的 OPEN-1～OPEN-5（說話者辨識、中文 TTS、記憶漂移、800 ms 斷差、子代理摘要損失）。
 - 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。

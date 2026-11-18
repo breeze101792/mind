@@ -146,3 +146,31 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 `FIRST THREE ITEMS IN DIRECTORY FILE DIRECTORY THESE ARE THE FIRST THREE OF A LONGER LISTING SORT`
 
 **還缺**：AEC 接線、Silero VAD（`REQ-VOICE-005`）、`asr.partial` 上報 daemon（目前只在本機顯示）。
+
+
+## 調校決定（每一項都有失敗的測試在後面）
+
+| 決定 | 值 | 為什麼不是別的 |
+| --- | --- | --- |
+| 開頭補靜音 | 300 ms | 辨識器的第一個 chunk 需要靜音才初始化；不補就整句空白或掉首字 |
+| pre-roll | 300 ms | VAD 要 200 ms 才觸發；不補回這段，`LIST` 會變成 `IST`，實測首字直接消失 |
+| 尾端補靜音 | 300 ms | 音訊突然結束時最後幾個字會被截掉（`DIRECTORY` → `DIREC`） |
+| 結束判定 | 辨識文字停止變動 800 ms | 能量 VAD 會在句中低沉音節收話，實測切在 `IN`；改成看文字後整句完整 |
+| VAD 的角色 | 只決定開始 | 它便宜、可靠地判斷「有人在講話」，但不該判斷「講完了」 |
+| AEC 啟用條件 | 只在播放時 | 沒有遠端參考時跑 AEC 只會破壞擷取；閒置時整個繞過 |
+| AEC 呼叫順序 | `(capture, reference)` | 用「混音 vs 單一成分」實驗確認；順序反了會把使用者聲音消掉 |
+| AEC 音框 | 10 ms（160 samples） | 套件要求；`apply_to_chunk()` 負責切與併，保持呼叫端的音框長度 |
+| 延遲估計 | 起始點差值 | 互相關在週期性測試訊號上會挑到鏡像峰（實測 2264 ms） |
+| 模型目錄 | `.mind/models/` | 可重新下載；不進版控，也不要放進系統目錄 |
+
+## 硬體驗證結果（2026-11-18）
+
+| 項目 | 結果 |
+| --- | --- |
+| 播放路徑 | 通過：monitor source 錄到完整刺激訊號（rms 0.28） |
+| 延遲估計 | 通過：loopback 估到 632 ms（實際 LEAD 600 ms + 播放延遲） |
+| AEC 接線 | 通過：參考緩衝、`apply_to_chunk()`、閒置繞過都有單元測試 |
+| 真實房間 ERLE | **無法測量**：喇叭開到 100%、兩個麥克風都試過，擷取只有噪聲底（0.00027）。可能喇叭沒開或麥克風沒實際收音 |
+| Loopback 抑制量 | 0.3 dB（資訊性，不作斷言）：訊號經過兩次重取樣，AEC 要建模那個濾波器 |
+
+`REQ-VOICE-008` 因此維持未驗證。程序與判讀方式寫在 `operations/calibration.md`。
