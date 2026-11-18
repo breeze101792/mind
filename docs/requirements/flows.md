@@ -79,8 +79,8 @@
 
 | 項目 | 內容 |
 | --- | --- |
-| 觸發 | 模型呼叫 `spawn_subagent` 工具，或任務 runner 判定需要 |
-| 主路徑 | 建 job（runner=`subagent`）→ 子 session（只有簡報、受限工具）→ 預算內完成 → 結構化摘要 → 父回合 |
+| 觸發 | 模型呼叫 `subagent.spawn` 工具（in-process MCP server） |
+| 主路徑 | `spawn` 成為父回合的 ToolRunner job → 子代理（只有簡報、受限工具、預算）→ 結構化摘要 → 父回合（超時則父回合掛起、稍後報告） |
 | 分支 | 預算耗盡 → 部分摘要，標記 `partial` |
 | 失敗 | 子 session 出錯 → 一行回報，父回合繼續 |
 | 寫入 | 子逐字稿（獨立檔，供人工查看）、父 session 僅記摘要 |

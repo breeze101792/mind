@@ -53,6 +53,7 @@
 | MOD-0010 | `architecture/modules/config.md` | 設定與權限策略 | draft |
 | MOD-0011 | `architecture/modules/audio-pipeline.md` | 音訊管線（P2） | draft |
 | MOD-0012 | `architecture/modules/toolshell.md` | 自家唯讀 shell MCP server | draft |
+| MOD-0013 | `architecture/modules/subagents.md` | 子代理：獨立 context、受限工具、預算、摘要 | draft |
 | — | `architecture/data-model.md` | 實體、欄位、儲存、生命週期、遷移 | draft |
 | ADR-0001 | `architecture/decisions/ADR-0001-cascade-voice.md` | 串接式語音而非即時音訊模型 | accepted |
 | ADR-0002 | `architecture/decisions/ADR-0002-daemon-frontend.md` | 常駐 daemon，前端只顯示 | accepted |
@@ -97,8 +98,8 @@
 ## 現狀與下一步
 
 - 設計文件完成。
-- 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。57 個單元／整合測試 + 3 個實模型測試通過。
-- 尚未實作：subagent、outbox 啟動回報、音訊層、ruff／mypy。
+- 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
+- 尚未實作：音訊層、ruff／mypy。P1.1（subagent）已完成。
 - 未解問題：`requirements.md` 的 OPEN-1～OPEN-5（說話者辨識、中文 TTS、記憶漂移、800 ms 斷差、子代理摘要損失）。
 - 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。

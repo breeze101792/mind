@@ -48,6 +48,7 @@
 | MOD-0010 `core/config.py` | 設定載入與驗證 | 門檻與策略集中一處，避免散落在各模組 |
 | MOD-0011 `audio/`（P2） | 擷取、AEC、VAD、ASR、TTS | CPU 密集且需獨立行程；與核心的介面現在就定 |
 | MOD-0012 `toolshell/` | 自家 MCP server | 唯讀 shell 需要自己的 argv 與路徑限制，不能放進 daemon |
+| MOD-0013 `core/subagents/` | 子代理：獨立 context、受限工具、預算、摘要 | 模型要能主動把一件自成一體的事外包出去；以 MCP 工具形式提供，路徑與其他工具相同 |
 
 合併與否決：
 
@@ -68,6 +69,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 - `daemon` 不得被任何 core 模組 import。
 - `gateway → mcp`（schema 與呼叫）、`gateway → memory`（稽核寫入）、`agent → memory`（逐字稿）。
 - `jobs → gateway`（任務內的工具呼叫）、`jobs → llm`（子代理 runner）。
+- `subagents → {gateway, llm, memory}`；它不 import `jobs` 以外的核心狀態，也不被 `jobs` import（避免兩套預算與取消）。
 - `jobs → agent` 只透過 `on_finished` 回呼（不 import）。
 - 以 `import-linter` 在 CI 強制，不是靠自律。
 
@@ -136,4 +138,4 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 
 ## 9. 模組化決策（顯式結論）
 
-**採用上述 12 個模組，不合併成單一模組。** 理由：三處真實的重複若不合併會分叉（工具與子代理的預算／取消、兩條朗讀路徑、兩套權限判斷），以及一個必須隔離的即時路徑（P2 音訊）。其餘沒有任何「為了整齊」而存在的邊界：沒有 DAO、沒有 repository、沒有 plugin registry。
+**採用上述 13 個模組，不合併成單一模組。** 理由：三處真實的重複若不合併會分叉（工具與子代理的預算／取消、兩條朗讀路徑、兩套權限判斷），以及一個必須隔離的即時路徑（P2 音訊）。其餘沒有任何「為了整齊」而存在的邊界：沒有 DAO、沒有 repository、沒有 plugin registry。

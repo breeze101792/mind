@@ -18,7 +18,7 @@ class Runner(Protocol):
 `RunContext` 提供：`gateway`、`llm`、`memory`、`cancel` 事件、預算計數器、`progress()` 回呼，以及**權限所需的來源資訊** `origin_session`、`frontend`（由 `create()` 帶入，runner 不得自行捏造）。
 
 - `ToolRunner`：執行一批 `tool_calls`（順序執行，因為同一回合的工具可能有先後依賴）。
-- `SubagentRunner`（P1.1）：跑一次子 session 的 agent loop，回傳結構化摘要。
+- `SubagentRunner`（P1.1，實作在 `core/subagents/`）：跑一次子 session 的 agent loop，回傳結構化摘要。它**不經** `jobs.create()`——父層的 `spawn` 工具呼叫已經是一個 job，再開一層會在併發上限 3 時互相等死。詳見 `subagents.md`。
 
 新增任務類型只實作 `Runner`，不得改狀態機或預算邏輯。
 

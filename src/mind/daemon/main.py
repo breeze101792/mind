@@ -17,6 +17,7 @@ from ..core.mcp.manager import MCPManager
 from ..core.memory.server import build_server as build_memory_server
 from ..core.memory.store import Memory
 from ..core.narration import Narration
+from ..core.subagents.server import build_server as build_subagent_server
 from ..core.tools.gateway import ToolGateway
 from .server import Services, handle_connection
 
@@ -47,16 +48,21 @@ async def run(cfg: Config) -> None:
     memory.ensure_layout()
     mcp = MCPManager()
     report = await mcp.start(cfg)
-    memory_status = await mcp.start_inprocess("memory", build_memory_server(memory))
-    report.servers.append(memory_status)
-    report.tool_count += memory_status.tool_count
-    if not memory_status.up:
-        report.failures.append(f"memory: {memory_status.error}")
     gateway = ToolGateway(cfg, bus, mcp, memory)
     narration = Narration(cfg, bus)
     jobs = JobManager(cfg, bus, narration, memory)
     jobs.set_gateway(gateway)
     provider = ollama.create(cfg.llm)
+
+    for name, server in (
+        ("memory", build_memory_server(memory)),
+        ("subagent", build_subagent_server(provider=provider, gateway=gateway, memory=memory, cfg=cfg)),
+    ):
+        status = await mcp.start_inprocess(name, server)
+        report.servers.append(status)
+        report.tool_count += status.tool_count
+        if not status.up:
+            report.failures.append(f"{name}: {status.error}")
 
     services = Services(
         cfg=cfg,
@@ -82,6 +88,7 @@ async def run(cfg: Config) -> None:
     await agent.start()
 
     recovered = await jobs.recover()
+    await _prepare_socket(cfg)
     server = await asyncio.start_unix_server(
         lambda reader, writer: handle_connection(reader, writer, services),
         path=str(cfg.socket_path),
@@ -135,6 +142,22 @@ async def run(cfg: Config) -> None:
     if hasattr(provider, "aclose"):
         await provider.aclose()
     _cleanup(cfg)
+
+
+async def _prepare_socket(cfg: Config) -> None:
+    """Refuse to run twice; a stale socket is removed, a live one is not."""
+    path = cfg.socket_path
+    if not path.exists():
+        return
+    try:
+        _, writer = await asyncio.open_unix_connection(str(path))
+    except (ConnectionRefusedError, FileNotFoundError):
+        path.unlink(missing_ok=True)
+        return
+    writer.close()
+    with contextlib.suppress(Exception):
+        await writer.wait_closed()
+    raise SystemExit(f"another daemon is already listening on {path}")
 
 
 def _write_pid(cfg: Config) -> None:

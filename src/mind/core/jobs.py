@@ -70,6 +70,8 @@ class RunContext:
     turn_id: str
     job: Job
     progress: Callable[[], None]
+    provider: Any = None
+    cfg: Any = None
 
 
 class Runner(Protocol):

@@ -37,6 +37,7 @@ SECTION_KEYS: dict[str, set[str]] = {
     },
     "permissions": {"default", "timeout_text_ms", "timeout_voice_ms", "reask_max_per_turn", "rules"},
     "tools": {"result_max_bytes", "retry_max", "denial_max_per_turn", "max_tool_rounds"},
+    "subagent": {"max_steps", "timeout_ms", "token_budget"},
     "memory": {
         "permanent_budget_tokens",
         "retrieval_top_k",
@@ -109,6 +110,13 @@ class ToolsConfig:
 
 
 @dataclass(frozen=True)
+class SubagentConfig:
+    max_steps: int = 20
+    timeout_ms: int = 300000
+    token_budget: int = 100000
+
+
+@dataclass(frozen=True)
 class MemoryConfig:
     permanent_budget_tokens: int = 2000
     retrieval_top_k: int = 8
@@ -137,6 +145,7 @@ class Config:
     narration: NarrationConfig
     permissions: PermissionsConfig
     tools: ToolsConfig
+    subagent: SubagentConfig
     memory: MemoryConfig
     servers: tuple[ServerConfig, ...]
 
@@ -295,6 +304,7 @@ def load(path: Path | None = None) -> Config:
     narration = raw.get("narration", {})
     permissions = raw.get("permissions", {})
     tools = raw.get("tools", {})
+    subagent = raw.get("subagent", {})
     memory = raw.get("memory", {})
 
     data_dir = _resolve(base, daemon.get("data_dir") or ".mind", "daemon.data_dir")
@@ -350,6 +360,11 @@ def load(path: Path | None = None) -> Config:
             context_budget_tokens=_int(llm.get("context_budget_tokens", 24000), "llm.context_budget_tokens"),
         ),
         narration=narration_cfg,
+        subagent=SubagentConfig(
+            max_steps=_int(subagent.get("max_steps", 20), "subagent.max_steps"),
+            timeout_ms=_int(subagent.get("timeout_ms", 300000), "subagent.timeout_ms"),
+            token_budget=_int(subagent.get("token_budget", 100000), "subagent.token_budget"),
+        ),
         permissions=permissions_cfg,
         tools=tools_cfg,
         memory=MemoryConfig(
