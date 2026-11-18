@@ -46,6 +46,7 @@ daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不�
 | `uv run mind version` | 版本 |
 | `uv run mind --json` | 事件以 JSON 逐行輸出（測試、腳本用） |
 | `uv run mind-audio session` | 語音對話（麥克風 ↔ 喇叭） |
+| `uv run mind-audio session --headphones` | 戴耳機時用：可以在助理說話時插話 |
 | `uv run mind-audio calibrate --yes` | 量測房間並寫 `.mind/calibration.toml`（會播放約 6 秒） |
 | `uv run mind-audio say "text" --out x.wav` | 只做語音合成 |
 | `uv run mind-audio transcribe x.wav` | 只做語音辨識 |
@@ -101,7 +102,7 @@ uv run mind-audio calibrate --yes
 | daemon 完全沒輸出 | 檢查 `.mind/logs/mind.log`；啟動第一行 log 會立刻寫出 |
 | 沒有聲音 | `pactl get-default-sink`；確認音量與裝置 |
 | 開頭掉字 | 麥克風收到的語音太小；`calibrate` 的 `speech_level_rms` 低於 0.02 就是餘裕不足 |
-| 它自己插話 | 舊版行為；現在依校正結果決定，`half-duplex` 時不會 |
+| 它自己插話 | 依校正結果決定；`half-duplex` 時不會。戴耳機時用 `--headphones` |
 | 中文回答聽不懂 | 已知限制：中文 TTS 可懂度不足，目前以英文為主 |
 
 ## 目前的限制

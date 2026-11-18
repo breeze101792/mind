@@ -35,6 +35,7 @@ VAD_NOISE_FACTOR = 6.0
 VAD_SPEECH_FRACTION = 0.4
 
 ERLE_AEC_DB = 15.0
+ECHO_PATH_FACTOR = 3.0   # echo above this multiple of the noise floor means speakers
 ERLE_TRANSCRIPT_DB = 6.0
 
 CALIBRATION_NAME = "calibration.toml"
@@ -46,6 +47,7 @@ class Calibration:
     noise_floor_rms: float
     speech_level_rms: float
     echo_erle_db: float
+    echo_path: bool
     delay_ms: int
     vad_threshold: float
     barge_in: str
@@ -54,7 +56,9 @@ class Calibration:
     def to_toml(self) -> str:
         lines = ["schema_version = 1", ""]
         for key, value in asdict(self).items():
-            if isinstance(value, str):
+            if isinstance(value, bool):
+                lines.append(f"{key} = {'true' if value else 'false'}")
+            elif isinstance(value, str):
                 lines.append(f'{key} = "{value}"')
             elif isinstance(value, float):
                 lines.append(f"{key} = {value:.6f}")
@@ -76,7 +80,10 @@ def load_overrides(path: Path) -> dict[str, object]:
     return {key: value for key, value in data.items() if key not in ("schema_version", "calibrated_at")}
 
 
-def decide_barge_in(erle_db: float) -> str:
+def decide_barge_in(erle_db: float, *, echo_path: bool = True) -> str:
+    """Headphones make the decision trivial: no echo to cancel, so listen freely."""
+    if not echo_path:
+        return "aec"
     if erle_db >= ERLE_AEC_DB:
         return "aec"
     if erle_db >= ERLE_TRANSCRIPT_DB:
@@ -172,14 +179,16 @@ def run_measurements(*, stimulus: Path, out_dir: Path) -> Calibration:
     speech_level = _rms(near[speech_start:speech_end]) if speech_end > speech_start else 0.0
 
     measured = erle_db(far, near, delay)
+    echo_path = speech_level > noise_floor * ECHO_PATH_FACTOR
     return Calibration(
         calibrated_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         noise_floor_rms=round(float(noise_floor), 6),
         speech_level_rms=round(float(speech_level), 6),
         echo_erle_db=round(float(measured), 2),
+        echo_path=echo_path,
         delay_ms=int(delay * 1000 / RATE),
         vad_threshold=decide_vad_threshold(float(noise_floor), float(speech_level)),
-        barge_in=decide_barge_in(float(measured)),
+        barge_in=decide_barge_in(float(measured), echo_path=echo_path),
     )
 
 

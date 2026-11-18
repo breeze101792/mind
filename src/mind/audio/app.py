@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--engines", default="", help="comma separated; default: all registered")
 
     session = sub.add_parser("session", help="talk to the daemon through the microphone and speakers")
+    session.add_argument("--headphones", action="store_true", help="no echo path: allow interrupting while speaking")
     session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone")
     session.add_argument("--out", type=Path, default=None, help="write spoken answers here instead of playing")
     return parser
@@ -74,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         return _calibrate(cfg, yes=args.yes, dry_run=args.dry_run)
     if args.command == "compare":
         return _compare(cfg, args.out, args.engines)
-    return _session(cfg, args.wav, args.out)
+    return _session(cfg, args.wav, args.out, headphones=getattr(args, "headphones", False))
 
 
 def _tts(cfg):
@@ -247,7 +248,17 @@ def _supervise(cfg) -> Supervisor:
     return supervisor
 
 
-def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
+def headphones_mode(cfg):
+    """Headphones mean the microphone cannot hear the speaker: listen while talking."""
+    from dataclasses import replace as _replace
+
+    return _replace(cfg, barge_in="aec", audio=_replace(cfg.audio, aec=False))
+
+
+def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphones: bool = False) -> int:
+    if headphones:
+        cfg = headphones_mode(cfg)
+        print("headphones mode: you can interrupt while I speak", file=sys.stderr)
     supervisor = _supervise(cfg)
     supervisor.start_all()
     try:
@@ -276,13 +287,15 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
 
     speech: "queue.Queue[str]" = queue.Queue()
     stop = threading.Event()
+    interrupt = threading.Event()
+    active_turn: list[str | None] = [None]
     reference = ReferenceBuffer()
     far_active = threading.Event()
     finished = threading.Event()
     idle = threading.Event()
     idle.set()
-    threading.Thread(target=_read_events, args=(connection, speech, stop, finished), daemon=True).start()
-    threading.Thread(target=_speak_loop, args=(cfg, speech, stop, idle, out, reference, far_active), daemon=True).start()
+    threading.Thread(target=_read_events, args=(connection, speech, stop, finished, active_turn), daemon=True).start()
+    threading.Thread(target=_speak_loop, args=(cfg, speech, stop, idle, out, reference, far_active, interrupt), daemon=True).start()
 
     vad = EnergyVad(
         sample_rate=cfg.audio.sample_rate,
@@ -311,8 +324,21 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
             device=cfg.audio.input_device,
         )
     aec = EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms) if cfg.audio.aec else None
+    speech_ms = 0
     try:
         for chunk in stream:
+            loud = sum(sample * sample for sample in chunk) / max(len(chunk), 1) > cfg.audio.vad_threshold ** 2
+            speech_ms = speech_ms + cfg.audio.frame_ms if loud else 0
+            if should_interrupt(far_active=far_active.is_set(), barge_in=cfg.barge_in, speech_ms=speech_ms):
+                interrupt.set()
+                speech_ms = 0
+                if active_turn[0]:
+                    try:
+                        connection.sendall(
+                            (json.dumps({"type": "turn.cancel", "id": "audio", "turn_id": active_turn[0]}) + "\n").encode()
+                        )
+                    except OSError:
+                        pass
             if far_active.is_set() and cfg.barge_in == "half-duplex":
                 # While we are speaking, captured audio is our own voice: AEC
                 # attenuates it by a couple of dB on speech, which is not enough
@@ -365,6 +391,12 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
 
 
 PLAYBACK_MARGIN_S = 0.2
+BARGE_IN_SPEECH_MS = 200
+
+
+def should_interrupt(*, far_active: bool, barge_in: str, speech_ms: int) -> bool:
+    """The user talking over us is only actionable when we are allowed to listen."""
+    return far_active and barge_in != "half-duplex" and speech_ms >= BARGE_IN_SPEECH_MS
 
 
 class PlaybackGate:
@@ -394,6 +426,11 @@ class PlaybackGate:
         self._until = start + duration_s + PLAYBACK_MARGIN_S
         self._active.set()
 
+    def release(self) -> None:
+        """Open the microphone now, regardless of queued audio."""
+        self._until = 0.0
+        self._active.clear()
+
     def tick(self) -> bool:
         if self._active.is_set() and time.monotonic() >= self._until:
             self._active.clear()
@@ -415,6 +452,7 @@ def _read_events(
     speech: "queue.Queue[str]",
     stop: threading.Event,
     finished: threading.Event,
+    active_turn: list[str | None] | None = None,
 ) -> None:
     buffer = b""
     pending = ["", ""]
@@ -435,6 +473,10 @@ def _read_events(
             except json.JSONDecodeError:
                 continue
             kind = event.get("type")
+            if kind == "turn.start" and active_turn is not None:
+                active_turn[0] = event.get("turn_id")
+            elif kind == "turn.end" and active_turn is not None:
+                active_turn[0] = None
             if kind == "narration":
                 text = event.get("text") or ""
                 if text.strip():
@@ -482,6 +524,7 @@ def _speak_loop(
     out: Path | None = None,
     reference: ReferenceBuffer | None = None,
     far_active: threading.Event | None = None,
+    interrupt: threading.Event | None = None,
 ) -> None:
     from .wavfile import write_wav
 
@@ -506,6 +549,18 @@ def _speak_loop(
         try:
             text = speech.get(timeout=0.5)
         except queue.Empty:
+            continue
+        if interrupt is not None and interrupt.is_set():
+            # The user talked over us: drop the rest and stop the player.
+            interrupt.clear()
+            if speaker is not None:
+                speaker.abort()
+                speaker = None
+            if gate is not None:
+                gate.release()
+            while not speech.empty():
+                speech.get_nowait()
+            idle.set()
             continue
         speakable = sanitize_for_speech(text)
         if not speakable:

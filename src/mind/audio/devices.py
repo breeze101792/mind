@@ -96,6 +96,17 @@ class Speaker:
         self._process.stdin.write(_encode(samples))
         self._process.stdin.flush()
 
+    def abort(self) -> None:
+        """Stop mid-sentence: used when the user starts talking over us."""
+        if self._process.poll() is None:
+            self._process.kill()
+        if self._process.stdin is not None:
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass
+        self._process.wait(timeout=5)
+
     def close(self) -> None:
         if self._process.stdin is not None:
             try:

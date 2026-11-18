@@ -263,3 +263,22 @@ uv run mind-audio compare --engines kokoro --out /tmp/x
 ```
 
 五句英文（陳述、問句、驚訝、清單、長句）用每個引擎各合成一份 `<engine>-<n>.wav`，並印出每句的合成時間與音長。引擎不可用時跳過並說明原因，不會中斷其他引擎。用途只有一個：用耳朵判斷，而不是用推測。
+
+
+## 插話的三種情況
+
+| 情況 | 判定 | 行為 |
+| --- | --- | --- |
+| 喇叭外放，回音大 | 校正 → `half-duplex` | 播放中不收音，不能插話 |
+| 喇叭外放，AEC 足夠 | 校正 → `aec` | 播放中照常收音 |
+| **戴耳機** | `--headphones` | 執行時覆寫：不跑 AEC、播放中照常收音 |
+
+耳機不需要校正，因為根本沒有回音路徑。`--headphones` 只影響那一次執行，不寫入設定：
+
+```bash
+uv run mind-audio session --headphones
+```
+
+判定的實作：`headphones_mode()` 把 `barge_in` 設為 `aec`、`aec` 設為 `false`；對話中若播放時偵測到你連續說話 200 ms（`should_interrupt()`），就中止播放器、清空待播句子、送出 `turn.cancel`，再把你的話當新回合。
+
+校正程式仍然會量回音路徑（`echo_path`），若量不到就自己判定成 `aec`——那是給「忘了加 `--headphones` 但確實戴著」的人一個自動後路。

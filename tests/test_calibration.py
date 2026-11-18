@@ -16,6 +16,10 @@ from mind.audio.calibrate import (
 from mind.core import config as config_module
 
 
+def test_headphones_need_no_echo_cancellation():
+    assert decide_barge_in(1.7, echo_path=False) == "aec"
+
+
 def test_barge_in_decision_follows_measured_erle():
     assert decide_barge_in(25.0) == "aec"
     assert decide_barge_in(ERLE_AEC_DB) == "aec"
@@ -40,6 +44,7 @@ def test_calibration_file_roundtrip(tmp_path):
         noise_floor_rms=0.0005,
         speech_level_rms=0.049,
         echo_erle_db=2.9,
+        echo_path=True,
         delay_ms=1203,
         vad_threshold=0.008,
         barge_in="half-duplex",
