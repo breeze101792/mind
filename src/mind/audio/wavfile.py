@@ -77,3 +77,21 @@ def rms(samples: list[float]) -> float:
     if not samples:
         return 0.0
     return (sum(sample * sample for sample in samples) / len(samples)) ** 0.5
+
+
+def samples_from_wav_bytes(data: bytes, target_rate: int | None = None) -> tuple[list[float], int]:
+    """Decode a wav payload returned by an HTTP TTS service."""
+    import io
+
+    with wave.open(io.BytesIO(data), "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        raw = handle.readframes(handle.getnframes())
+    if width != 2:
+        raise ValueError(f"expected 16-bit audio, got {width * 8}-bit")
+    samples = _decode_pcm16(raw, channels)
+    if target_rate and rate != target_rate:
+        samples = _resample(samples, rate, target_rate)
+        rate = target_rate
+    return samples, rate

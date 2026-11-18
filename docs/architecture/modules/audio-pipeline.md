@@ -222,3 +222,32 @@ asr = create_asr(cfg)     # cfg.audio.asr_engine
 新增引擎 = 一個 adapter 模組 + 一行 `register_tts(...)`／`register_asr(...)`。要試新模型時，兩者可以並存：設定換過去、不滿意就換回來，核心與回合流程完全不動。
 
 介面（協定）在 `engines.py`：TTS 需要 `synthesize(text, speaker, speed)`，ASR 需要 `start/accept/partial/is_endpoint/finish/reset`。新增引擎若形狀不符，就是介面需要調整的訊號，不要改呼叫端。
+
+
+## 第二個引擎：GPT-SoVITS（`tts_engine = "gpt_sovits"`）
+
+以 HTTP 呼叫一個跑著的 GPT-SoVITS `api_v2.py`，所以它的 PyTorch 與數 GB 權重不進本專案的行程。
+
+**一次性設定**（不在 repo 內）：
+
+```bash
+git clone https://github.com/RVC-Boss/GPT-SoVITS
+cd GPT-SoVITS && bash install.sh          # 下載權重與依賴
+python api_v2.py -a 127.0.0.1 -p 9880 -c GPT_SoVITS/configs/tts_infer.yaml
+```
+
+**設定**（`mind.toml`）：
+
+```toml
+[audio]
+tts_engine = "gpt_sovits"
+gpt_sovits_ref_audio = "/path/to/reference.wav"   # 3–10 秒，語氣就是你聽到的語氣
+gpt_sovits_prompt_text = "reference.wav 的逐字稿"
+gpt_sovits_prompt_lang = "en"
+gpt_sovits_text_lang = "en"
+gpt_sovits_streaming = 0                          # 0 品質最好，3 最快
+```
+
+**已驗證**：請求欄位、回傳 wav 解碼、缺少參考音檔時提早報錯（`tests/test_tts_gpt_sovits.py`，對本機假伺服器）。
+
+**未驗證**：模型實際音質與延遲，因為權重不在這台機器上。這是唯一需要你跑一次才知道的部分。

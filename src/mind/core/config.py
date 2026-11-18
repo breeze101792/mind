@@ -59,6 +59,12 @@ SECTION_KEYS: dict[str, set[str]] = {
         "tts_silence_scale",
         "tts_engine",
         "asr_engine",
+        "gpt_sovits_url",
+        "gpt_sovits_ref_audio",
+        "gpt_sovits_prompt_text",
+        "gpt_sovits_prompt_lang",
+        "gpt_sovits_text_lang",
+        "gpt_sovits_streaming",
         "trigger",
         "input_device",
         "output_device",
@@ -164,6 +170,12 @@ class AudioConfig:
     tts_silence_scale: float = 1.0
     tts_engine: str = "kokoro"
     asr_engine: str = "sherpa"
+    gpt_sovits_url: str = "http://127.0.0.1:9880"
+    gpt_sovits_ref_audio: str = ""
+    gpt_sovits_prompt_text: str = ""
+    gpt_sovits_prompt_lang: str = "en"
+    gpt_sovits_text_lang: str = "en"
+    gpt_sovits_streaming: int = 0
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -442,6 +454,12 @@ def load(path: Path | None = None) -> Config:
         tts_silence_scale=float(audio.get("tts_silence_scale", 1.0)),
         tts_engine=str(audio.get("tts_engine", "kokoro")),
         asr_engine=str(audio.get("asr_engine", "sherpa")),
+        gpt_sovits_url=str(audio.get("gpt_sovits_url", "http://127.0.0.1:9880")),
+        gpt_sovits_ref_audio=str(audio.get("gpt_sovits_ref_audio", "")),
+        gpt_sovits_prompt_text=str(audio.get("gpt_sovits_prompt_text", "")),
+        gpt_sovits_prompt_lang=str(audio.get("gpt_sovits_prompt_lang", "en")),
+        gpt_sovits_text_lang=str(audio.get("gpt_sovits_text_lang", "en")),
+        gpt_sovits_streaming=_int(audio.get("gpt_sovits_streaming", 0), "audio.gpt_sovits_streaming"),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),

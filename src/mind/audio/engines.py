@@ -85,5 +85,19 @@ def _sherpa(cfg: Config) -> ASREngine:
     )
 
 
+def _gpt_sovits(cfg: Config) -> TTSEngine:
+    from .tts_gpt_sovits import GptSovitsTTS
+
+    return GptSovitsTTS(
+        url=cfg.audio.gpt_sovits_url,
+        ref_audio=cfg.audio.gpt_sovits_ref_audio,
+        prompt_text=cfg.audio.gpt_sovits_prompt_text,
+        prompt_lang=cfg.audio.gpt_sovits_prompt_lang,
+        text_lang=cfg.audio.gpt_sovits_text_lang,
+        streaming_mode=cfg.audio.gpt_sovits_streaming,
+    )
+
+
 register_tts("kokoro", _kokoro)
+register_tts("gpt_sovits", _gpt_sovits)
 register_asr("sherpa", _sherpa)

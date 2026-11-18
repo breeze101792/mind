@@ -69,6 +69,15 @@ tts_speed = 1.0
 tts_silence_scale = 1.0
 tts_engine = "kokoro"
 asr_engine = "sherpa"
+
+# Second engine, off by default. Start a GPT-SoVITS api_v2 server first, then
+# set tts_engine = "gpt_sovits".
+gpt_sovits_url = "http://127.0.0.1:9880"
+gpt_sovits_ref_audio = ""
+gpt_sovits_prompt_text = ""
+gpt_sovits_prompt_lang = "en"
+gpt_sovits_text_lang = "en"
+gpt_sovits_streaming = 0
 aec_delay_ms = 0
 trigger = "continuous"            # continuous | ptt
 input_device = ""                 # empty = ALSA default
