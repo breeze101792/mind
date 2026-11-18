@@ -290,10 +290,13 @@ uv run mind-audio session --headphones
 
 | 設定 | 預設 | 說明 |
 | --- | --- | --- |
-| `edge_voice` | `en-US-AriaNeural` | 男聲可用 `en-US-GuyNeural`、`ChristopherNeural`、`EricNeural`、`RogerNeural`、`en-GB-RyanNeural` |
+| `edge_voice` | `en-US-GuyNeural` | 男聲亦可用 `ChristopherNeural`、`EricNeural`、`RogerNeural`、`en-GB-RyanNeural` |
+| `edge_voice_zh` | `zh-CN-YunxiNeural` | 文字含中文時自動改用；候選 `zh-CN-YunjianNeural`（較成熟）、`zh-CN-XiaoxiaoNeural`（女） |
 | `edge_rate` | `+0%` | 語速 |
 | `edge_pitch` | `+0Hz` | 音高 |
 
 實測：一句 6 秒的英文，合成加解碼 **1.89 秒**（含網路往返）。解碼用 `ffmpeg` 轉 24 kHz 單聲道，再交給既有的樣本管線。
 
 因為是純文字介面，`sanitize` 的清理仍然需要；但**不需要詞典**——任意專有名詞都會被念出來。
+
+一個固定聲音讀不了兩種文字，所以 `synthesize()` 會看文字裡有沒有 CJK，自動在 `edge_voice` 與 `edge_voice_zh` 之間切換。

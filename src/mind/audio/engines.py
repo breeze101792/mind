@@ -101,7 +101,12 @@ def _gpt_sovits(cfg: Config) -> TTSEngine:
 def _edge(cfg: Config) -> TTSEngine:
     from .tts_edge import EdgeTTS
 
-    return EdgeTTS(voice=cfg.audio.edge_voice, rate=cfg.audio.edge_rate, pitch=cfg.audio.edge_pitch)
+    return EdgeTTS(
+        voice=cfg.audio.edge_voice,
+        voice_zh=cfg.audio.edge_voice_zh,
+        rate=cfg.audio.edge_rate,
+        pitch=cfg.audio.edge_pitch,
+    )
 
 
 register_tts("kokoro", _kokoro)

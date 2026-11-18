@@ -27,7 +27,7 @@ def mp3(tmp_path):
 def test_rejects_empty_audio(tmp_path, monkeypatch):
     tts = EdgeTTS(voice="en-US-AriaNeural")
 
-    async def fake_download(text, rate, path):
+    async def fake_download(text, rate, path, voice=None):
         path.write_bytes(b"")
 
     monkeypatch.setattr(tts, "_download", fake_download)
@@ -39,7 +39,7 @@ def test_rejects_empty_audio(tmp_path, monkeypatch):
 def test_decodes_mp3_to_samples(mp3, monkeypatch):
     tts = EdgeTTS(voice="en-US-GuyNeural")
 
-    async def fake_download(text, rate, path):
+    async def fake_download(text, rate, path, voice=None):
         path.write_bytes(mp3.read_bytes())
 
     monkeypatch.setattr(tts, "_download", fake_download)
@@ -53,10 +53,26 @@ def test_rate_follows_speed(mp3, monkeypatch):
     seen: dict[str, str] = {}
     tts = EdgeTTS(voice="en-US-GuyNeural", rate="+0%")
 
-    async def fake_download(text, rate, path):
+    async def fake_download(text, rate, path, voice=None):
         seen["rate"] = rate
         path.write_bytes(mp3.read_bytes())
 
     monkeypatch.setattr(tts, "_download", fake_download)
     tts.synthesize("hello", speed=1.2)
     assert seen["rate"] == "+20%"
+
+
+def test_chinese_text_uses_the_chinese_voice(mp3, monkeypatch):
+    seen: dict[str, str] = {}
+    tts = EdgeTTS(voice="en-US-GuyNeural", voice_zh="zh-CN-YunxiNeural")
+
+    async def fake_download(text, rate, path, voice=None):
+        seen["voice"] = voice or "none"
+        path.write_bytes(mp3.read_bytes())
+
+    monkeypatch.setattr(tts, "_download", fake_download)
+    tts.synthesize("我查一下建置紀錄")
+    assert seen["voice"] == "zh-CN-YunxiNeural"
+
+    tts.synthesize("I will check the logs")
+    assert seen["voice"] == "en-US-GuyNeural"

@@ -15,6 +15,7 @@ from pathlib import Path
 from .wavfile import samples_from_wav_bytes
 
 DEFAULT_VOICE = "en-US-AriaNeural"
+DEFAULT_VOICE_ZH = "zh-CN-YunxiNeural"
 DEFAULT_RATE = "+0%"
 DEFAULT_PITCH = "+0Hz"
 CONVERT_RATE = 24000
@@ -37,11 +38,13 @@ class EdgeTTS:
         self,
         *,
         voice: str = DEFAULT_VOICE,
+        voice_zh: str = DEFAULT_VOICE_ZH,
         rate: str = DEFAULT_RATE,
         pitch: str = DEFAULT_PITCH,
         timeout_s: float = 60.0,
     ) -> None:
         self._voice = voice
+        self._voice_zh = voice_zh
         self._rate = rate
         self._pitch = pitch
         self._timeout_s = timeout_s
@@ -51,9 +54,11 @@ class EdgeTTS:
 
     def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Spoken:
         rate = self._rate if speed == 1.0 else f"{(speed - 1.0) * 100:+.0f}%"
+        # One fixed voice cannot read both scripts: an English voice mangles CJK.
+        voice = self._voice_zh if any("\u4e00" <= ch <= "\u9fff" for ch in text) else self._voice
         with tempfile.TemporaryDirectory() as directory:
             media = Path(directory) / "speech.mp3"
-            asyncio.run(self._download(text, rate, media))
+            asyncio.run(self._download(text, rate, media, voice))
             if not media.exists() or media.stat().st_size == 0:
                 raise RuntimeError("edge-tts returned no audio")
             wav = Path(directory) / "speech.wav"
@@ -63,10 +68,10 @@ class EdgeTTS:
             raise RuntimeError("edge-tts audio decoded to nothing")
         return Spoken(samples, sample_rate)
 
-    async def _download(self, text: str, rate: str, path: Path) -> None:
+    async def _download(self, text: str, rate: str, path: Path, voice: str | None = None) -> None:
         import edge_tts
 
-        communicate = edge_tts.Communicate(text, self._voice, rate=rate, pitch=self._pitch)
+        communicate = edge_tts.Communicate(text, voice or self._voice, rate=rate, pitch=self._pitch)
         await asyncio.wait_for(communicate.save(str(path)), timeout=self._timeout_s)
 
     @staticmethod

@@ -106,7 +106,8 @@ uv run mind-audio session -h
 | 設定 | `./mind.toml`（`--config` 或 `$MIND_CONFIG` 可覆寫） |
 | 資料（session、記憶、筆記、索引、log） | `./.mind/` |
 | 校正結果 | `./.mind/calibration.toml`（覆蓋 `[audio]`，刪掉即恢復手寫值） |
-| 語音引擎 | `[audio] tts_engine`（`kokoro`／`edge`／`gpt_sovits`）、`asr_engine`（`sherpa`） |
+| 語音引擎 | `[audio] tts_engine`（`edge` 預設／`kokoro`／`gpt_sovits`）、`asr_engine`（`sherpa`） |
+| 語言 | ASR 用中英雙語模型；Edge 依文字自動切 `edge_voice`／`edge_voice_zh` |
 | socket、pid | `$XDG_RUNTIME_DIR/mind-<hash>.sock` |
 
 刪掉 `.mind/` 就等於完全移除；沒有其他殘留。
