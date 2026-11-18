@@ -51,6 +51,9 @@ SECTION_KEYS: dict[str, set[str]] = {
         "tail_pad_ms",
         "aec",
         "aec_delay_ms",
+        "tts_threads",
+        "asr_threads",
+        "voice_max_tokens",
         "trigger",
         "input_device",
         "output_device",
@@ -148,6 +151,9 @@ class AudioConfig:
     tail_pad_ms: int = 300
     aec: bool = True
     aec_delay_ms: int = 0
+    tts_threads: int = 8
+    asr_threads: int = 4
+    voice_max_tokens: int = 200
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -418,6 +424,9 @@ def load(path: Path | None = None) -> Config:
         tail_pad_ms=_int(audio.get("tail_pad_ms", 600), "audio.tail_pad_ms"),
         aec=bool(audio.get("aec", True)),
         aec_delay_ms=_int(calibration.get("delay_ms", audio.get("aec_delay_ms", 0)), "audio.aec_delay_ms"),
+        tts_threads=_int(audio.get("tts_threads", 8), "audio.tts_threads"),
+        asr_threads=_int(audio.get("asr_threads", 4), "audio.asr_threads"),
+        voice_max_tokens=_int(audio.get("voice_max_tokens", 200), "audio.voice_max_tokens"),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),

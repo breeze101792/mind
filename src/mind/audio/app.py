@@ -70,13 +70,17 @@ def main(argv: list[str] | None = None) -> int:
 def _tts(cfg):
     from .tts import KokoroTTS
 
-    return KokoroTTS(Path(cfg.audio.tts_model_dir))
+    return KokoroTTS(Path(cfg.audio.tts_model_dir), threads=cfg.audio.tts_threads)
 
 
 def _asr(cfg):
     from .asr import StreamingASR
 
-    return StreamingASR(Path(cfg.audio.asr_model_dir), sample_rate=cfg.audio.sample_rate)
+    return StreamingASR(
+        Path(cfg.audio.asr_model_dir),
+        sample_rate=cfg.audio.sample_rate,
+        threads=cfg.audio.asr_threads,
+    )
 
 
 def _say(cfg, args) -> int:
@@ -278,6 +282,13 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
     )
 
 
+def _sentence_end(text: str) -> int | None:
+    for index, char in enumerate(text):
+        if char in "。！？.!?\n":
+            return index
+    return None
+
+
 def _read_events(
     connection: socket.socket,
     speech: "queue.Queue[str]",
@@ -285,6 +296,7 @@ def _read_events(
     finished: threading.Event,
 ) -> None:
     buffer = b""
+    pending = ["", ""]
     while not stop.is_set():
         try:
             chunk = connection.recv(65536)
@@ -308,15 +320,29 @@ def _read_events(
                     print(f"mind › {text}", flush=True)
                     if event.get("speakable", False):
                         speech.put(text)
+            elif kind == "assistant.delta":
+                # Speak sentence by sentence while the model is still writing:
+                # waiting for the full answer is what made a reply feel slow.
+                if not pending[1]:
+                    print("mind › ", end="", flush=True)
+                    pending[1] = "1"
+                print(event.get("text", ""), end="", flush=True)
+                pending[0] += event.get("text", "")
+                while (boundary := _sentence_end(pending[0])) is not None:
+                    sentence, pending[0] = pending[0][: boundary + 1], pending[0][boundary + 1 :]
+                    if sentence.strip():
+                        speech.put(sentence)
             elif kind == "assistant.end":
                 # The report turn prints its text through job.report instead, so
                 # the answer is not shown twice.
+                rest, pending[0], pending[1] = pending[0], "", ""
+                if rest.strip():
+                    print(rest, flush=True)
+                    speech.put(rest)
+                elif not rest:
+                    print(flush=True)
                 if event.get("kind") == "report":
                     continue
-                answer = event.get("display_text") or ""
-                if answer.strip():
-                    print(f"mind › {answer}", flush=True)
-                    speech.put(answer)
             elif kind == "job.report":
                 text = event.get("text") or ""
                 if text.strip():

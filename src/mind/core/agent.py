@@ -173,6 +173,14 @@ class Agent:
         if request.kind == "user":
             language = "English" if _looks_english(request.text) else "Chinese"
             context.append({"role": "system", "content": f"The user's message is in {language}. Reply in {language}."})
+            if request.source == "voice":
+                context.append(
+                    {
+                        "role": "system",
+                        "content": "This is a spoken conversation. Answer in one short sentence, at most two. "
+                        "Say what matters, not how you found it. No lists, no headings, no code.",
+                    }
+                )
         context.extend(self._memory.load_recent(request.session_id, 40))
         if request.kind == "user":
             context.append({"role": "user", "content": request.text})
@@ -237,7 +245,10 @@ class Agent:
         try:
             while True:
                 tool_calls_seen = None
-                async for event in self._llm.stream(messages, tools, cancel=context.cancel):
+                max_tokens = self._cfg.audio.voice_max_tokens if request.source == "voice" else None
+                async for event in self._llm.stream(
+                    messages, tools, cancel=context.cancel, max_tokens=max_tokens
+                ):
                     if context.cancel.is_set():
                         reason = "interrupted"
                         break
