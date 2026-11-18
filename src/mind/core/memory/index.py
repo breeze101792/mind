@@ -179,7 +179,7 @@ class Index:
         params.append(top_k)
         with self._lock:
             rows = self._connection().execute(sql, params).fetchall()
-        return [
+        passages = [
             Passage(
                 doc_id=row[0],
                 kind=row[1],
@@ -191,6 +191,7 @@ class Index:
             )
             for row in rows
         ]
+        return _demote_echoes(passages, query)
 
     def rebuild(self, records: Iterable[DocRecord]) -> int:
         with self._lock:
@@ -209,6 +210,24 @@ class Index:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+
+def _normalise(text: str) -> str:
+    return "".join(char for char in text if char.isalnum()).lower()
+
+
+def _demote_echoes(passages: list[Passage], query: str) -> list[Passage]:
+    """Rank records that merely repeat the query last.
+
+    The current question is indexed before retrieval runs, so an exact echo is
+    always present and would otherwise outrank the answer that follows it.
+    """
+    target = _normalise(query)
+    if not target:
+        return passages
+    echoes = [passage for passage in passages if _normalise(passage.snippet) == target or _normalise(passage.snippet).startswith(target)]
+    others = [passage for passage in passages if passage not in echoes]
+    return others + echoes
 
 
 def _snippet(body: str, tokens: list[str], width: int = SNIPPET_TOKENS) -> str:

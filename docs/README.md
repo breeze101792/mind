@@ -97,7 +97,7 @@
 ## 現狀與下一步
 
 - 設計文件完成。
-- 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。50 個單元／整合測試 + 3 個實模型測試通過。
+- 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。57 個單元／整合測試 + 3 個實模型測試通過。
 - 尚未實作：subagent、outbox 啟動回報、音訊層、ruff／mypy。
 - 未解問題：`requirements.md` 的 OPEN-1～OPEN-5（說話者辨識、中文 TTS、記憶漂移、800 ms 斷差、子代理摘要損失）。
 - 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
@@ -117,4 +117,4 @@
 2. 中文 TTS 缺位（OPEN-2）：P2 第一版對中文使用者不是可用功能。
 3. 永久記憶無人工審核（OPEN-3）：衝突有規則，錯誤沒有機制。
 4. 子代理摘要的資訊損失不可稽核（OPEN-5）：子逐字稿另存，但沒有比對機制。
-5. 檢索排序仍把問句與答案同權（OPEN-6）：top_k 大時可用，但排序要調。
+5. 檢索排序：問句回聲已降權，但同義改寫仍可能排在答案前（OPEN-6）。

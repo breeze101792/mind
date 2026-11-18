@@ -21,6 +21,9 @@ SYSTEM_PROMPT = """You are the user's personal assistant. Rules:
 - Say you do not know when you do not know. Do not dress a guess as fact.
 - Do not repeat what you already said; if an answer was cut off, continue instead of restarting.
 - When two memories conflict, use the newer one and say which you used, in one clause.
+- Excerpts from earlier conversations are history, not memory. When the user asks you to
+  remember something, call memory.write_memory; when something is working knowledge
+  rather than a fact about the user, call memory.write_note.
 """
 
 ACK_TEMPLATES = {"fs_": "read", "grep": "search", "find": "search"}
@@ -198,7 +201,7 @@ class Agent:
             lines.append(line)
         if not lines:
             return ""
-        return "Relevant memory. Cite the id when you rely on it:\n" + "\n".join(lines)
+        return "Excerpts from earlier sessions (history, not memory). Cite the id when you rely on it:\n" + "\n".join(lines)
 
     def _report_payload(self, job_ids: list[str]) -> str:
         chunks = []
@@ -218,6 +221,7 @@ class Agent:
         self._bus.publish(
             make_event("turn.start", session_id=request.session_id, turn_id=request.turn_id, kind=request.kind)
         )
+        self._memory.active_session = request.session_id
         await self._memory.append_turn(
             request.session_id,
             {"role": "user", "ts": now_iso(), "text": request.text, "source": request.source},
@@ -333,7 +337,7 @@ class Agent:
                         reason = "error"
                     break
         finally:
-            text = await self._finalize(context, reason, publish_end=False)
+            text = await self._finalize(context, reason)
             self._bus.publish(
                 make_event(
                     "job.report",
@@ -407,6 +411,7 @@ class Agent:
                 )
             )
         self._active.pop(request.session_id, None)
+        self._memory.active_session = None
         return display_text if request.kind == "report" else spoken
 
     async def job_finished(self, job: Job) -> None:

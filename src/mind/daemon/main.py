@@ -14,6 +14,7 @@ from ..core.config import Config
 from ..core.jobs import JobManager
 from ..core.llm import ollama
 from ..core.mcp.manager import MCPManager
+from ..core.memory.server import build_server as build_memory_server
 from ..core.memory.store import Memory
 from ..core.narration import Narration
 from ..core.tools.gateway import ToolGateway
@@ -46,6 +47,11 @@ async def run(cfg: Config) -> None:
     memory.ensure_layout()
     mcp = MCPManager()
     report = await mcp.start(cfg)
+    memory_status = await mcp.start_inprocess("memory", build_memory_server(memory))
+    report.servers.append(memory_status)
+    report.tool_count += memory_status.tool_count
+    if not memory_status.up:
+        report.failures.append(f"memory: {memory_status.error}")
     gateway = ToolGateway(cfg, bus, mcp, memory)
     narration = Narration(cfg, bus)
     jobs = JobManager(cfg, bus, narration, memory)
@@ -85,17 +91,26 @@ async def run(cfg: Config) -> None:
 
     for status in report.servers:
         log.info("mcp server %s up=%s tools=%d", status.name, status.up, status.tool_count)
+    pending = narration.pending_report()
+    notice_parts = [
+        f"{report.tool_count} tools from {len(report.servers)} servers",
+    ]
+    if report.failures:
+        notice_parts.append(f"failed: {', '.join(report.failures)}")
+    if recovered:
+        notice_parts.append(f"{len(recovered)} tasks interrupted")
+    if pending:
+        notice_parts.append(f"{len(pending)} delayed reports")
     bus.publish(
         make_event(
             "notice",
             level="info" if not report.failures else "warn",
-            text=(
-                f"{report.tool_count} tools from {len(report.servers)} servers"
-                + (f"; failed: {', '.join(report.failures)}" if report.failures else "")
-                + (f"; {len(recovered)} tasks interrupted" if recovered else "")
-            ),
+            text="; ".join(notice_parts),
         )
     )
+
+    if pending:
+        narration.mark_reported([item["id"] for item in pending])
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

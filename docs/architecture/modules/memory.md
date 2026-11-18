@@ -105,6 +105,19 @@ def tokenize_for_index(text: str) -> str
 
 代價：索引約為原文 2 倍；`tokenize_for_index` 的版本改變時，索引必須重建（`rebuild_index()` 已支援）。
 
+## 模型寫入的入口
+
+模型不能直接呼叫 `Memory`。它透過一個 in-process MCP server（`memory.write_memory`、`memory.write_note`）寫入，路徑與其他工具相同：經 `gateway` 的策略、驗證與稽核。
+
+| 工具 | 參數 | 行為 |
+| --- | --- | --- |
+| `memory.write_memory` | `kind`、`body`、`reason`、`tags` | 呼叫 `write_memory()`；`source_session` 取自 `Memory.active_session`（由 `agent` 在回合開始設定、結束清除） |
+| `memory.write_note` | `slug`、`title`、`body` | 呼叫 `write_note()` |
+
+理由：`MEM-007` 要求每則永久記憶都有 `reason` 與來源；由模型自己捏造 session id 會讓追溯失效，因此來源由行程記錄，不經模型。
+
+檔名 slug 只保留 ASCII：CJK 檔名會讓假設「一位元組一字元」的工具出錯。
+
 ## REQUIRES
 
 `config`：`data_dir`、`permanent_budget_tokens`、`retrieval_top_k`、`session_retention_days`。

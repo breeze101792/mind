@@ -159,6 +159,10 @@ max_steps = 20
 timeout_ms = 300000
 token_budget = 100000
 
+[permissions.rules]
+"memory.write_memory" = "allow"
+"memory.write_note" = "allow"
+
 [mcp.servers.shell]
 transport = "stdio"
 command = "${MIND_PYTHON}"        # 由 daemon 以 sys.executable 解析；不寫死 "python"

@@ -111,6 +111,50 @@ async def test_retrieved_memory_reaches_the_model(cfg, mcp_server):
 
     first_call = provider.calls[0]
     memory_blocks = [m["content"] for m in first_call if m["role"] == "system"]
-    assert any("Relevant memory" in block for block in memory_blocks)
+    assert any("Excerpts from earlier sessions" in block for block in memory_blocks)
     assert any("neovim" in block for block in memory_blocks)
     assert any("note:tools" in block for block in memory_blocks)
+
+
+async def test_report_turn_emits_its_own_event_pair(cfg, mcp_server):
+    async with agent_stack(
+        cfg, mcp_server, [Script([ScriptToolCall("t.slow", {})]), Script(["reported"])]
+    ) as stack:
+        sub = stack.bus.subscribe("s7")
+        await stack.agent.handle_input(text="go", source="cli", session_id="s7")
+        events = []
+        async with asyncio.timeout(5.0):
+            while True:
+                event = await sub.next_event()
+                events.append(event)
+                if event.type == "job.report":
+                    break
+
+    report_turn = next(e for e in events if e.type == "job.report").payload["turn_id"]
+    assistant = next(e for e in events if e.type == "assistant.end" and e.payload.get("kind") == "report")
+    turn_end = next(e for e in events if e.type == "turn.end" and e.payload.get("turn_id") == report_turn)
+    assert assistant.payload["turn_id"] == report_turn == turn_end.payload["turn_id"]
+    assert turn_end.payload["reason"] == "complete"
+    assert events.index(assistant) < events.index(turn_end) < events.index(
+        next(e for e in events if e.type == "job.report")
+    )
+
+
+async def test_long_job_speaks_one_progress_line(cfg, mcp_server):
+    async with agent_stack(
+        cfg, mcp_server, [Script([ScriptToolCall("t.slow2", {})]), Script(["done"])]
+    ) as stack:
+        sub = stack.bus.subscribe("s8")
+        await stack.agent.handle_input(text="go", source="cli", session_id="s8")
+        events = []
+        async with asyncio.timeout(8.0):
+            while True:
+                event = await sub.next_event()
+                events.append(event)
+                if event.type == "job.report":
+                    break
+
+    progress = [
+        event for event in events if event.type == "narration" and event.payload.get("kind") == "progress"
+    ]
+    assert 1 <= len(progress) <= 2

@@ -16,6 +16,7 @@ from .memory.store import Memory, new_id
 
 TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "orphaned"})
 CANCEL_GRACE_S = 2.0
+PROGRESS_TICK_S = 1.0
 ACTIVE_STATES = frozenset({"queued", "running", "waiting_permission"})
 
 
@@ -219,6 +220,7 @@ class JobManager:
             self._monotonic[job.job_id] = time.monotonic()
             job.started_at = now_iso()
             self._transition(job, "running")
+            ticker = asyncio.create_task(self._tick(ctx))
             try:
                 result = await asyncio.wait_for(runner.run(job, ctx), timeout=job.budget.timeout_ms / 1000)
                 job.result = result
@@ -235,9 +237,15 @@ class JobManager:
                 job.result = JobResult(False, str(job.error["message"]), partial=True)
                 self._transition(job, "failed")
             finally:
+                ticker.cancel()
                 job.ended_at = now_iso()
                 await self._narration.close_job(job.job_id)
                 self._write_journal(job)
+
+    async def _tick(self, ctx: RunContext) -> None:
+        while True:
+            await asyncio.sleep(PROGRESS_TICK_S)
+            ctx.progress()
 
     def _transition(self, job: Job, state: str) -> None:
         job.state = state

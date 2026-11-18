@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 
 from mind.core.agent import Agent
@@ -55,6 +56,7 @@ async def agent_stack(cfg, server, scripts=None, provider=None):
             frontends=lambda: 1,
         )
         await agent.start()
+        narration_task = asyncio.create_task(narration.run())
         try:
             yield SimpleNamespace(
                 bus=bus,
@@ -67,3 +69,7 @@ async def agent_stack(cfg, server, scripts=None, provider=None):
             )
         finally:
             await agent.stop()
+            narration.stop()
+            narration_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await narration_task

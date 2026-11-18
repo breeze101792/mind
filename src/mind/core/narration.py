@@ -140,10 +140,23 @@ class Narration:
         items = []
         for path in sorted(outbox.glob("*.json")):
             try:
-                items.append(json.loads(path.read_text(encoding="utf-8")))
+                payload = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
                 continue
+            if payload.get("reported"):
+                continue
+            items.append(payload)
         return items
+
+    def mark_reported(self, ids: list[str]) -> None:
+        outbox = self._cfg.data_dir / "outbox"
+        for item_id in ids:
+            path = outbox / f"{item_id}.json"
+            if not path.exists():
+                continue
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["reported"] = True
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     def _enqueue(self, utter: Utterance) -> None:
         if utter.turn_id is not None and utter.turn_id in self._closed_turns:

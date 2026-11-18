@@ -83,3 +83,18 @@ def test_search_respects_top_k(cfg):
     for index in range(5):
         memory.write_note(f"n{index}", f"專案 {index}", "專案內容")
     assert len(memory.search("專案", top_k=2)) == 2
+
+
+async def test_question_echo_is_ranked_last(cfg):
+    memory = Memory(cfg)
+    memory.ensure_layout()
+    session = new_id()
+    await memory.append_turn(session, {"role": "user", "ts": "2026-11-18T10:00:00+08:00", "text": "我的編輯器是什麼"})
+    await memory.append_turn(
+        session,
+        {"role": "assistant", "ts": "2026-11-18T10:00:01+08:00", "display_text": "你的編輯器是 neovim", "reason": "complete"},
+    )
+    passages = memory.search("我的編輯器是什麼？")
+    assert len(passages) >= 2
+    assert passages[0].title.startswith("assistant")
+    assert passages[-1].title == "user"

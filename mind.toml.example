@@ -38,6 +38,10 @@ retrieval_top_k = 8
 retrieval_max_bytes = 16384
 session_retention_days = 0
 
+[permissions.rules]
+"memory.write_memory" = "allow"
+"memory.write_note" = "allow"
+
 [mcp.servers.shell]
 transport = "stdio"
 command = "${MIND_PYTHON}"

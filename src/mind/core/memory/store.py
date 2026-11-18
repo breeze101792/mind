@@ -33,6 +33,7 @@ class Memory:
         self._cfg = cfg
         self._root = cfg.data_dir
         self._index = Index(self._root / "index.db")
+        self.active_session: str | None = None
 
     def ensure_layout(self) -> None:
         for name in ("sessions", "memory/permanent", "notes", "audit", "jobs", "outbox", "logs"):
@@ -263,6 +264,9 @@ def _indexable(session_id: str, seq: int, record: dict[str, Any]) -> DocRecord |
 
 
 def _slugify(text: str) -> str:
-    cleaned = [ch if ch.isalnum() or ch == "-" else "-" for ch in text[:40].lower()]
+    """ASCII-only slug; CJK filenames break tools that assume a byte-per-char."""
+    cleaned = [ch if ch.isascii() and (ch.isalnum() or ch == "-") else "-" for ch in text[:40].lower()]
     slug = "".join(cleaned).strip("-")
+    while "--" in slug:
+        slug = slug.replace("--", "-")
     return slug or "memory"

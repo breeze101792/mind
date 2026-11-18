@@ -60,3 +60,11 @@ async def test_audit_file_per_month(cfg):
     files = list((cfg.data_dir / "audit").glob("*.jsonl"))
     assert len(files) == 1
     assert "c1" in files[0].read_text(encoding="utf-8")
+
+
+def test_memory_filename_is_ascii(cfg):
+    memory = Memory(cfg)
+    memory.ensure_layout()
+    memory.write_memory(kind="preference", body="使用者的編輯器是 neovim", reason="asked", source_session="s1")
+    names = [path.name for path in (cfg.data_dir / "memory" / "permanent").glob("*.md")]
+    assert names and all(name.isascii() for name in names)
