@@ -47,6 +47,7 @@ daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不�
 | `uv run mind-audio say "text" --out x.wav` | 只做語音合成 |
 | `uv run mind-audio transcribe x.wav` | 只做語音辨識 |
 | `uv run mind-audio listen x.wav` | 辨識並用 VAD 切成一句一句 |
+| `uv run mind-audio compare --out DIR` | 同一批句子用各引擎合成，供盲聽比較 |
 
 對話中的指令：`/exit`、`/new`、`/jobs`、`/help`；`Ctrl-C` 取消目前回合。
 

@@ -43,6 +43,10 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--yes", action="store_true", help="actually play audio")
     calibrate.add_argument("--dry-run", action="store_true", help="measure but do not write the file")
 
+    compare = sub.add_parser("compare", help="synthesize the same sentences with each engine")
+    compare.add_argument("--out", type=Path, default=Path("/tmp/opencode/tts-compare"))
+    compare.add_argument("--engines", default="", help="comma separated; default: all registered")
+
     session = sub.add_parser("session", help="talk to the daemon through the microphone and speakers")
     session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone")
     session.add_argument("--out", type=Path, default=None, help="write spoken answers here instead of playing")
@@ -68,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         return _listen(cfg, args.wav, args.realtime)
     if args.command == "calibrate":
         return _calibrate(cfg, yes=args.yes, dry_run=args.dry_run)
+    if args.command == "compare":
+        return _compare(cfg, args.out, args.engines)
     return _session(cfg, args.wav, args.out)
 
 
@@ -145,6 +151,50 @@ def _listen(cfg, path: Path, realtime: bool) -> int:
             count += 1
             print(tail.text)
     return 0 if count else 1
+
+
+COMPARE_SENTENCES = (
+    "I checked the build logs and two tests failed.",
+    "Would you like me to look at the failure first?",
+    "That is surprising, the same test passed an hour ago.",
+    "Here is what changed: the parser, the fixture, and the schema.",
+    "Give me a moment, I will read the log and tell you what broke.",
+)
+
+
+def _compare(cfg, out: Path, engine_list: str) -> int:
+    """Write the same sentences with every engine, so a human can judge by ear."""
+    from dataclasses import replace as _replace
+
+    from .engines import TTS_FACTORIES, create_tts
+    from .wavfile import write_wav
+
+    names = [name.strip() for name in engine_list.split(",") if name.strip()] or sorted(TTS_FACTORIES)
+    out.mkdir(parents=True, exist_ok=True)
+    index = 0
+    for name in names:
+        if name not in TTS_FACTORIES:
+            print(f"skip {name}: no such engine", file=sys.stderr)
+            continue
+        try:
+            engine = create_tts(_replace(cfg, audio=_replace(cfg.audio, tts_engine=name)))
+            engine.warmup()
+        except Exception as exc:
+            print(f"skip {name}: {exc}", file=sys.stderr)
+            continue
+        for number, sentence in enumerate(COMPARE_SENTENCES, start=1):
+            started = time.monotonic()
+            try:
+                spoken = engine.synthesize(sentence, speaker=cfg.audio.tts_speaker, speed=cfg.audio.tts_speed)
+            except Exception as exc:
+                print(f"{name} {number}: failed ({exc})", file=sys.stderr)
+                continue
+            elapsed = time.monotonic() - started
+            path = out / f"{name}-{number}.wav"
+            write_wav(path, spoken.samples, spoken.sample_rate)
+            print(f"{name} {number}: {elapsed:.2f}s synth, {spoken.duration_s:.2f}s audio -> {path}")
+            index += 1
+    return 0 if index else 1
 
 
 def _calibrate(cfg, *, yes: bool, dry_run: bool) -> int:

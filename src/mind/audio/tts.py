@@ -77,6 +77,10 @@ class KokoroTTS:
         )
         return sherpa_onnx.OfflineTts(config)
 
+    def warmup(self) -> None:
+        """Build the engine before the first real reply is waiting on it."""
+        self.synthesize("ok")
+
     def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Spoken:
         language = "zh" if _has_cjk(text) else "en"
         engine = self._engine(language)

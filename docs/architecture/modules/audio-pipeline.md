@@ -253,3 +253,13 @@ gpt_sovits_streaming = 0                          # 0 品質最好，3 最快
 **已驗證**：請求欄位、回傳 wav 解碼、缺少參考音檔時提早報錯、子行程起停與健康檢查失敗時的回滾（`tests/test_tts_gpt_sovits.py`、`tests/test_audio_supervisor.py`）。
 
 **未驗證**：模型實際音質與延遲，因為權重不在這台機器上。這是唯一需要你跑一次才知道的部分。
+
+
+## 引擎 A/B（`mind-audio compare`）
+
+```bash
+uv run mind-audio compare --out /tmp/tts-ab            # 所有已註冊引擎
+uv run mind-audio compare --engines kokoro --out /tmp/x
+```
+
+五句英文（陳述、問句、驚訝、清單、長句）用每個引擎各合成一份 `<engine>-<n>.wav`，並印出每句的合成時間與音長。引擎不可用時跳過並說明原因，不會中斷其他引擎。用途只有一個：用耳朵判斷，而不是用推測。
