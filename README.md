@@ -67,6 +67,7 @@ daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不�
 | 設定 | `./mind.toml`（`--config` 或 `$MIND_CONFIG` 可覆寫） |
 | 資料（session、記憶、筆記、索引、log） | `./.mind/` |
 | 校正結果 | `./.mind/calibration.toml`（覆蓋 `[audio]`，刪掉即恢復手寫值） |
+| 語音引擎 | `[audio] tts_engine`／`asr_engine`，預設 `kokoro`／`sherpa` |
 | socket、pid | `$XDG_RUNTIME_DIR/mind-<hash>.sock` |
 
 刪掉 `.mind/` 就等於完全移除；沒有其他殘留。

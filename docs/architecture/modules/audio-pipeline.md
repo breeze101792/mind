@@ -202,3 +202,23 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 另外，逗號切塊是錯的：Kokoro 文件說短於 10–20 個 token 的片段品質明顯較差，而且每次 `generate()` 都是完整語句，會有句尾語調下墜與重新起音。切塊維持在句子層級。
 
 生產級系統怎麼做：Pipecat 預設句子聚合、LiveKit 用 `StreamAdapter` 逐句合成、ElevenLabs 用 `previous_text` 維持連續性。真正的 token 級串流在 CPU 上沒有可用選項。
+
+
+## 引擎抽換（`audio/engines.py`）
+
+TTS 與 ASR 都透過註冊表取得，核心程式不指名任何模型：
+
+```python
+from mind.audio.engines import create_tts, create_asr
+tts = create_tts(cfg)     # cfg.audio.tts_engine
+asr = create_asr(cfg)     # cfg.audio.asr_engine
+```
+
+| 設定 | 預設 | 說明 |
+| --- | --- | --- |
+| `[audio] tts_engine` | `kokoro` | 合成引擎 |
+| `[audio] asr_engine` | `sherpa` | 辨識引擎 |
+
+新增引擎 = 一個 adapter 模組 + 一行 `register_tts(...)`／`register_asr(...)`。要試新模型時，兩者可以並存：設定換過去、不滿意就換回來，核心與回合流程完全不動。
+
+介面（協定）在 `engines.py`：TTS 需要 `synthesize(text, speaker, speed)`，ASR 需要 `start/accept/partial/is_endpoint/finish/reset`。新增引擎若形狀不符，就是介面需要調整的訊號，不要改呼叫端。

@@ -67,6 +67,8 @@ voice_max_tokens = 0
 tts_speaker = 3
 tts_speed = 1.0
 tts_silence_scale = 1.0
+tts_engine = "kokoro"
+asr_engine = "sherpa"
 aec_delay_ms = 0
 trigger = "continuous"            # continuous | ptt
 input_device = ""                 # empty = ALSA default

@@ -57,6 +57,8 @@ SECTION_KEYS: dict[str, set[str]] = {
         "tts_speaker",
         "tts_speed",
         "tts_silence_scale",
+        "tts_engine",
+        "asr_engine",
         "trigger",
         "input_device",
         "output_device",
@@ -160,6 +162,8 @@ class AudioConfig:
     tts_speaker: int = 3
     tts_speed: float = 1.0
     tts_silence_scale: float = 1.0
+    tts_engine: str = "kokoro"
+    asr_engine: str = "sherpa"
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -436,6 +440,8 @@ def load(path: Path | None = None) -> Config:
         tts_speaker=_int(audio.get("tts_speaker", 3), "audio.tts_speaker"),
         tts_speed=float(audio.get("tts_speed", 1.0)),
         tts_silence_scale=float(audio.get("tts_silence_scale", 1.0)),
+        tts_engine=str(audio.get("tts_engine", "kokoro")),
+        asr_engine=str(audio.get("asr_engine", "sherpa")),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),

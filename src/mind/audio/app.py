@@ -70,23 +70,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _tts(cfg):
-    from .tts import KokoroTTS
+    from .engines import create_tts
 
-    return KokoroTTS(
-        Path(cfg.audio.tts_model_dir),
-        threads=cfg.audio.tts_threads,
-        silence_scale=cfg.audio.tts_silence_scale,
-    )
+    return create_tts(cfg)
 
 
 def _asr(cfg):
-    from .asr import StreamingASR
+    from .engines import create_asr
 
-    return StreamingASR(
-        Path(cfg.audio.asr_model_dir),
-        sample_rate=cfg.audio.sample_rate,
-        threads=cfg.audio.asr_threads,
-    )
+    return create_asr(cfg)
 
 
 def _say(cfg, args) -> int:
