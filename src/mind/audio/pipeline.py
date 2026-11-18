@@ -27,10 +27,11 @@ class VoicePipeline:
         on_partial: Callable[[str], None] | None = None,
         trigger: str = "continuous",
         pre_roll_ms: int = 300,
-        tail_pad_ms: int = 300,
+        tail_pad_ms: int = 600,
         sample_rate: int = 16000,
         frame_ms: int = 32,
-        end_silence_ms: int = 800,
+        end_silence_ms: int = 1200,
+        vad_threshold: float = 0.02,
     ) -> None:
         self._vad = vad
         self._asr = asr
@@ -44,11 +45,15 @@ class VoicePipeline:
         # buffered head are needed to keep the first word.
         self._lead_silence = [0.0] * int(sample_rate * pre_roll_ms / 1000)
         self._end_silence_ms = end_silence_ms
+        self._stable_before_end_ms = min(end_silence_ms, 300)
+        self._vad_threshold = vad_threshold
+        self._low_energy_ms = 0
         self._tail_pad_frames = max(1, tail_pad_ms // max(frame_ms, 1))
         self._pre_roll: deque[list[float]] = deque(
             maxlen=max(1, pre_roll_ms // max(frame_ms, 1))
         )
         self._quiet_ms = 0
+        self._vad_ended = False
         self._partials: list[str] = []
         self._last_partial = ""
         if self._capturing:
@@ -85,13 +90,21 @@ class VoicePipeline:
         if self._trigger == "ptt":
             return None
 
-        # End the utterance when the *transcript* stops changing, not when the
-        # energy drops. Energy dips inside sentences; the transcript does not.
+        # End on silence *and* a stable transcript. Silence alone cut sentences
+        # at quiet syllables; transcript staleness alone split them at natural
+        # pauses, because the decoder only updates in chunks.
         if self._last_partial == before:
             self._quiet_ms += self._frame_ms
         else:
             self._quiet_ms = 0
-        if self._quiet_ms >= self._end_silence_ms:
+        self._vad.feed(frame)
+        # Measure silence here rather than reading VAD events: END is an edge,
+        # and SPEECH covers both speech and hangover.
+        if _rms(frame) < self._vad_threshold:
+            self._low_energy_ms += self._frame_ms
+        else:
+            self._low_energy_ms = 0
+        if self._low_energy_ms >= self._end_silence_ms and self._quiet_ms >= self._stable_before_end_ms:
             return self._finalize()
         return None
 
@@ -120,3 +133,9 @@ class VoicePipeline:
             self._partials.append(text)
             if self._on_partial is not None:
                 self._on_partial(text)
+
+
+def _rms(samples: list[float]) -> float:
+    if not samples:
+        return 0.0
+    return (sum(value * value for value in samples) / len(samples)) ** 0.5

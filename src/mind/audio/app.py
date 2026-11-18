@@ -117,6 +117,11 @@ def _listen(cfg, path: Path, realtime: bool) -> int:
         asr=_asr(cfg),
         on_partial=lambda text: print(f"\r… {text}", end="", file=sys.stderr),
         trigger="continuous",
+        pre_roll_ms=cfg.audio.pre_roll_ms,
+        tail_pad_ms=cfg.audio.tail_pad_ms,
+        frame_ms=cfg.audio.frame_ms,
+        end_silence_ms=cfg.audio.end_silence_ms,
+        vad_threshold=cfg.audio.vad_threshold,
     )
     count = 0
     for chunk in wav_frames(path, vad.frame_samples, realtime=realtime, rate=cfg.audio.sample_rate):
@@ -178,6 +183,11 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
         asr=_asr(cfg),
         on_partial=lambda text: print(f"\r… {text}", end="", file=sys.stderr),
         trigger=cfg.audio.trigger,
+        pre_roll_ms=cfg.audio.pre_roll_ms,
+        tail_pad_ms=cfg.audio.tail_pad_ms,
+        frame_ms=cfg.audio.frame_ms,
+        end_silence_ms=cfg.audio.end_silence_ms,
+        vad_threshold=cfg.audio.vad_threshold,
     )
     if wav is not None:
         stream = wav_frames(wav, vad.frame_samples, realtime=False, rate=cfg.audio.sample_rate)
@@ -190,6 +200,12 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
     aec = EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms) if cfg.audio.aec else None
     try:
         for chunk in stream:
+            if far_active.is_set():
+                # While we are speaking, captured audio is our own voice: AEC
+                # attenuates it by ~2 dB on speech, which is not enough to keep
+                # VAD from starting a new turn. Drop it instead of looping.
+                reference.read(len(chunk))
+                continue
             if aec is not None:
                 chunk = apply_to_chunk(aec, chunk, reference, far_active)
             utter = pipeline.feed(chunk)
