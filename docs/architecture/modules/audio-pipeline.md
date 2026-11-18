@@ -189,3 +189,16 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 結論：英文優先的版本用 310 MB 的英文模型。它同時解決了「低訊噪比時雙語模型選錯語言」與「小模型掉首字」兩個問題。代價是模型大了 180 MB、只支援英文——與 ADR-0009 的範圍一致。
 
 實機（喇叭 35%、麥克風約 1 公尺、訊噪比約 10 dB）目前的限制是開頭：`LIST THE FILES…` 會變成 `DEFILES…`。這是音量與距離造成的，不是模型選錯。
+
+
+## 為什麼聽起來機械（2026-11-18 查證）
+
+三件事同時造成，來源見 `research/kokoro-naturalness-2026.md`：
+
+1. **音色**：預設 `sid=0` 是 `af_alloy`；Kokoro 自己的評分裡最好的是 `af_heart`（`sid=3`，A 級）。現在預設 3。
+2. **停頓被吃掉**：`silence_scale` 預設 0.2，同一段文字從 9.50 秒縮到 7.12 秒——等於砍掉 2.4 秒的停頓。現在預設 1.0。
+3. **數字被靜音丟棄**：sherpa-onnx 2.0.1 的英文前端改成純詞典制，不認得的詞直接跳過（issue #4139）。實測「The budget is 1969 dollars」與「The budget is dollars」長度一樣。現在合成前把數字念成英文詞（`sanitize.numbers_to_words`）。
+
+另外，逗號切塊是錯的：Kokoro 文件說短於 10–20 個 token 的片段品質明顯較差，而且每次 `generate()` 都是完整語句，會有句尾語調下墜與重新起音。切塊維持在句子層級。
+
+生產級系統怎麼做：Pipecat 預設句子聚合、LiveKit 用 `StreamAdapter` 逐句合成、ElevenLabs 用 `previous_text` 維持連續性。真正的 token 級串流在 CPU 上沒有可用選項。

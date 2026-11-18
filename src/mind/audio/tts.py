@@ -38,13 +38,14 @@ class Spoken:
 class KokoroTTS:
     """One engine per language; the multi-language model needs a lexicon and FST rules."""
 
-    def __init__(self, model_dir: Path, *, threads: int = DEFAULT_THREADS) -> None:
+    def __init__(self, model_dir: Path, *, threads: int = DEFAULT_THREADS, silence_scale: float = 1.0) -> None:
         directory = Path(model_dir)
         for name in (MODEL_NAME, VOICES_NAME, TOKENS_NAME):
             if not (directory / name).exists():
                 raise FileNotFoundError(f"{name} not found in {directory}")
         self._dir = directory
         self._threads = threads
+        self._silence_scale = silence_scale
         self._engines: dict[str, object] = {}
 
     def _engine(self, language: str):
@@ -72,6 +73,7 @@ class KokoroTTS:
                 provider="cpu",
             ),
             rule_fsts=",".join(rules) if rules else "",
+            silence_scale=self._silence_scale,
         )
         return sherpa_onnx.OfflineTts(config)
 

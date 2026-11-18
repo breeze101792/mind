@@ -56,6 +56,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "voice_max_tokens",
         "tts_speaker",
         "tts_speed",
+        "tts_silence_scale",
         "trigger",
         "input_device",
         "output_device",
@@ -156,8 +157,9 @@ class AudioConfig:
     tts_threads: int = 8
     asr_threads: int = 4
     voice_max_tokens: int = 200
-    tts_speaker: int = 0
+    tts_speaker: int = 3
     tts_speed: float = 1.0
+    tts_silence_scale: float = 1.0
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -431,8 +433,9 @@ def load(path: Path | None = None) -> Config:
         tts_threads=_int(audio.get("tts_threads", 8), "audio.tts_threads"),
         asr_threads=_int(audio.get("asr_threads", 4), "audio.asr_threads"),
         voice_max_tokens=_int(audio.get("voice_max_tokens", 200), "audio.voice_max_tokens"),
-        tts_speaker=_int(audio.get("tts_speaker", 0), "audio.tts_speaker"),
+        tts_speaker=_int(audio.get("tts_speaker", 3), "audio.tts_speaker"),
         tts_speed=float(audio.get("tts_speed", 1.0)),
+        tts_silence_scale=float(audio.get("tts_silence_scale", 1.0)),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),

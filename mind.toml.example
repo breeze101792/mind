@@ -64,8 +64,9 @@ aec = true
 tts_threads = 8
 asr_threads = 4
 voice_max_tokens = 200
-tts_speaker = 0
+tts_speaker = 3
 tts_speed = 1.0
+tts_silence_scale = 1.0
 aec_delay_ms = 0
 trigger = "continuous"            # continuous | ptt
 input_device = ""                 # empty = ALSA default

@@ -61,4 +61,12 @@ def test_identifiers_and_quotes_are_not_spoken():
     spoken = sanitize_for_speech('The file "largest.txt" is 01M7Q75CYMZ80B3P67BTKWZRK4, size 4.')
     assert "01M7Q75CYMZ80B3P67BTKWZRK4" not in spoken
     assert '"' not in spoken
-    assert "size 4" in spoken
+    assert "size four" in spoken
+
+
+def test_numbers_are_spelled_out():
+    spoken = sanitize_for_speech("The budget is 1969 dollars, up 12.5% from 1,200.")
+    assert "1969" not in spoken
+    assert "one thousand nine hundred sixty nine" in spoken
+    assert "twelve point five percent" in spoken
+    assert "one thousand two hundred" in spoken

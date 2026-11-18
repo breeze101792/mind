@@ -78,7 +78,9 @@
 | — | `operations/agent-config.md` | 要貼進 AGENTS.md／CLAUDE.md 的條文 | draft |
 | — | `research/voice-agent-cpu-zh-en.md` | 語音模型與延遲的事實 | 完成 |
 | — | `research/mcp-facts.md` | MCP 2026-07-28 的規格事實 | 完成 |
+| — | `research/kokoro-naturalness-2026.md` | 串流 TTS 與 Kokoro 音色、參數、缺陷 | 完成 |
 | — | `research/barge-in.md` | 打斷（barge-in）機制、AEC 門檻與 soundbar 事實 | draft |
+| — | `research/kokoro-naturalness-2026.md` | Kokoro 2.0.1 自然度、分塊與替代模型事實 | draft |
 
 未建立：`ui/`（唯一介面是純文字 CLI，其契約在 `contracts/cli.md`；無視覺設計需求）、`security/`（併入 `architecture/modules/tool-gateway.md` 與 `toolshell.md` 的路徑與權限章節）、`reference/`（尚無程式碼）、`hardware/`（跑既有工作站，無自製板卡）。
 

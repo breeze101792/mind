@@ -72,7 +72,11 @@ def main(argv: list[str] | None = None) -> int:
 def _tts(cfg):
     from .tts import KokoroTTS
 
-    return KokoroTTS(Path(cfg.audio.tts_model_dir), threads=cfg.audio.tts_threads)
+    return KokoroTTS(
+        Path(cfg.audio.tts_model_dir),
+        threads=cfg.audio.tts_threads,
+        silence_scale=cfg.audio.tts_silence_scale,
+    )
 
 
 def _asr(cfg):
