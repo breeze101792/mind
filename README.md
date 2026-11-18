@@ -113,6 +113,10 @@ uv run mind-audio calibrate --yes
 ## 開發
 
 ```bash
+uv run python scripts/prompt_eval.py   # 用真實模型替候選提示詞評分
+```
+
+```bash
 uv run pytest -q              # 92 個
 uv run pytest -m model        # 需要本機 Ollama 與模型
 ```

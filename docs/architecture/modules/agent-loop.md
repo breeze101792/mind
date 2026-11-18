@@ -169,3 +169,17 @@ def state(self, session_id: str) -> AgentState
 | 環境每回合更新 | 單元 | T-AGT-07 |
 | 每回合至多一則記憶 | 單元 | T-AGT-08 |
 | 報告與使用者回合不交錯 | 整合 | T-AGT-09 |
+
+
+## 提示詞的選擇方式（2026-11-18）
+
+`core/prompts.py` 放候選提示詞，`scripts/prompt_eval.py` 用真實模型跑六個對話案例並機械評分：符號、句數、字數、是否答到重點。評分規則在 `score()`，有單元測試，所以換提示詞是「跑一次、看表」，不是「感覺一下」。
+
+第一輪結果：四個候選都是 600/600，差別只在語氣。選 `warm_short`：
+
+> You are a calm, competent assistant speaking out loud with one person.
+> Answer in the shortest complete way: one sentence, at most two...
+
+理由：它同時滿足「像對話」與「不帶格式」，而且對「怎麼啟動 daemon」這類容易冒出程式碼區塊的問題，仍然只回一句話。
+
+`agent.py` 現在直接引用 `prompts.WARM_SHORT`，提示詞只有一個來源。
