@@ -57,7 +57,10 @@ class VoicePipeline:
         self._partials: list[str] = []
         self._last_partial = ""
         if self._capturing:
+            # Push-to-talk has no VAD to trigger start(), so it must prime the
+            # recogniser itself; without the lead silence it returns nothing.
             self._asr.start()
+            self._asr.accept(self._lead_silence)
 
     @property
     def capturing(self) -> bool:

@@ -35,6 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     listen.add_argument("wav", type=Path)
     listen.add_argument("--realtime", action="store_true")
 
+    calibrate = sub.add_parser("calibrate", help="measure this room and write .mind/calibration.toml")
+    calibrate.add_argument("--yes", action="store_true", help="actually play audio")
+    calibrate.add_argument("--dry-run", action="store_true", help="measure but do not write the file")
+
     session = sub.add_parser("session", help="talk to the daemon through the microphone and speakers")
     session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone")
     session.add_argument("--out", type=Path, default=None, help="write spoken answers here instead of playing")
@@ -58,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         return _transcribe(cfg, args.wav)
     if args.command == "listen":
         return _listen(cfg, args.wav, args.realtime)
+    if args.command == "calibrate":
+        return _calibrate(cfg, yes=args.yes, dry_run=args.dry_run)
     return _session(cfg, args.wav, args.out)
 
 
@@ -137,6 +143,28 @@ def _listen(cfg, path: Path, realtime: bool) -> int:
     return 0 if count else 1
 
 
+def _calibrate(cfg, *, yes: bool, dry_run: bool) -> int:
+    from .calibrate import build_stimulus, run_measurements, write
+
+    if not yes:
+        print("This plays audio through the speakers twice (~6 s). Re-run with --yes.", file=sys.stderr)
+        return 2
+    out_dir = cfg.data_dir / "calibration"
+    stimulus = build_stimulus(_tts(cfg), out_dir)
+    calibration = run_measurements(stimulus=stimulus, out_dir=out_dir)
+    print(f"noise floor : {calibration.noise_floor_rms:.5f}")
+    print(f"speech level: {calibration.speech_level_rms:.5f}")
+    print(f"echo delay  : {calibration.delay_ms} ms")
+    print(f"echo ERLE   : {calibration.echo_erle_db:.1f} dB")
+    print(f"vad threshold: {calibration.vad_threshold}")
+    print(f"barge-in mode: {calibration.barge_in}")
+    if dry_run:
+        return 0
+    path = write(calibration, cfg.data_dir)
+    print(f"wrote {path}")
+    return 0
+
+
 def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
     try:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -200,10 +228,10 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
     aec = EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms) if cfg.audio.aec else None
     try:
         for chunk in stream:
-            if far_active.is_set():
+            if far_active.is_set() and cfg.barge_in == "half-duplex":
                 # While we are speaking, captured audio is our own voice: AEC
-                # attenuates it by ~2 dB on speech, which is not enough to keep
-                # VAD from starting a new turn. Drop it instead of looping.
+                # attenuates it by a couple of dB on speech, which is not enough
+                # for the VAD. Calibration decides whether we may listen anyway.
                 reference.read(len(chunk))
                 continue
             if aec is not None:

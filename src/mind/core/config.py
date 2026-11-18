@@ -187,6 +187,7 @@ class Config:
     audio: AudioConfig
     memory: MemoryConfig
     servers: tuple[ServerConfig, ...]
+    barge_in: str = "half-duplex"
 
     def decision_for(self, server: str, tool: str, args: dict[str, Any]) -> Decision:
         key = f"{server}.{tool}"
@@ -320,6 +321,19 @@ def _servers(raw: dict[str, Any]) -> tuple[ServerConfig, ...]:
     return tuple(servers)
 
 
+def _calibration_overrides(data_dir: Path) -> dict[str, object]:
+    import tomllib
+
+    path = data_dir / "calibration.toml"
+    if not path.exists():
+        return {}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    return {key: value for key, value in data.items() if key not in ("schema_version", "calibrated_at")}
+
+
 def load(path: Path | None = None) -> Config:
     """Read, validate, and resolve the configuration."""
     candidate = path or Path(os.environ.get("MIND_CONFIG", DEFAULT_CONFIG))
@@ -386,6 +400,29 @@ def load(path: Path | None = None) -> Config:
         for root in server.allowed_roots:
             _require(Path(root).exists(), "ERR-CFG-006", f"mcp.servers.{server.name}.allowed_roots", f"{root} does not exist")
 
+    calibration = _calibration_overrides(data_dir)
+    audio_cfg = AudioConfig(
+        enabled=bool(audio.get("enabled", False)),
+        asr_model_dir=str(_resolve(base, audio.get("asr_model_dir", ""), "audio.asr_model_dir"))
+        if audio.get("asr_model_dir")
+        else "",
+        tts_model_dir=str(_resolve(base, audio.get("tts_model_dir", ""), "audio.tts_model_dir"))
+        if audio.get("tts_model_dir")
+        else "",
+        sample_rate=_int(audio.get("sample_rate", 16000), "audio.sample_rate"),
+        frame_ms=_int(audio.get("frame_ms", 32), "audio.frame_ms"),
+        vad_threshold=float(calibration.get("vad_threshold", audio.get("vad_threshold", 0.02))),
+        end_silence_ms=_int(audio.get("end_silence_ms", 1200), "audio.end_silence_ms"),
+        min_speech_ms=_int(audio.get("min_speech_ms", 200), "audio.min_speech_ms"),
+        pre_roll_ms=_int(audio.get("pre_roll_ms", 500), "audio.pre_roll_ms"),
+        tail_pad_ms=_int(audio.get("tail_pad_ms", 600), "audio.tail_pad_ms"),
+        aec=bool(audio.get("aec", True)),
+        aec_delay_ms=_int(calibration.get("delay_ms", audio.get("aec_delay_ms", 0)), "audio.aec_delay_ms"),
+        trigger=str(audio.get("trigger", "continuous")),
+        input_device=str(audio.get("input_device", "")),
+        output_device=str(audio.get("output_device", "")),
+        quiet_hours=tuple(audio.get("quiet_hours", [])),
+    )
     return Config(
         path=config_path,
         data_dir=data_dir,
@@ -407,28 +444,7 @@ def load(path: Path | None = None) -> Config:
         ),
         permissions=permissions_cfg,
         tools=tools_cfg,
-        audio=AudioConfig(
-            enabled=bool(audio.get("enabled", False)),
-            asr_model_dir=str(_resolve(base, audio.get("asr_model_dir", ""), "audio.asr_model_dir"))
-            if audio.get("asr_model_dir")
-            else "",
-            tts_model_dir=str(_resolve(base, audio.get("tts_model_dir", ""), "audio.tts_model_dir"))
-            if audio.get("tts_model_dir")
-            else "",
-            sample_rate=_int(audio.get("sample_rate", 16000), "audio.sample_rate"),
-            frame_ms=_int(audio.get("frame_ms", 32), "audio.frame_ms"),
-            vad_threshold=float(audio.get("vad_threshold", 0.02)),
-            end_silence_ms=_int(audio.get("end_silence_ms", 500), "audio.end_silence_ms"),
-            min_speech_ms=_int(audio.get("min_speech_ms", 200), "audio.min_speech_ms"),
-            pre_roll_ms=_int(audio.get("pre_roll_ms", 300), "audio.pre_roll_ms"),
-            tail_pad_ms=_int(audio.get("tail_pad_ms", 300), "audio.tail_pad_ms"),
-            aec=bool(audio.get("aec", True)),
-            aec_delay_ms=_int(audio.get("aec_delay_ms", 0), "audio.aec_delay_ms"),
-            trigger=str(audio.get("trigger", "continuous")),
-            input_device=str(audio.get("input_device", "")),
-            output_device=str(audio.get("output_device", "")),
-            quiet_hours=tuple(audio.get("quiet_hours", [])),
-        ),
+        audio=audio_cfg,
         memory=MemoryConfig(
             permanent_budget_tokens=_int(memory.get("permanent_budget_tokens", 2000), "memory.permanent_budget_tokens"),
             retrieval_top_k=_int(memory.get("retrieval_top_k", 8), "memory.retrieval_top_k"),
@@ -436,4 +452,5 @@ def load(path: Path | None = None) -> Config:
             session_retention_days=_int(memory.get("session_retention_days", 0), "memory.session_retention_days"),
         ),
         servers=servers,
+        barge_in=str(calibration.get("barge_in", "half-duplex")),
     )

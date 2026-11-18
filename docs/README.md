@@ -78,6 +78,7 @@
 | — | `operations/agent-config.md` | 要貼進 AGENTS.md／CLAUDE.md 的條文 | draft |
 | — | `research/voice-agent-cpu-zh-en.md` | 語音模型與延遲的事實 | 完成 |
 | — | `research/mcp-facts.md` | MCP 2026-07-28 的規格事實 | 完成 |
+| — | `research/barge-in.md` | 打斷（barge-in）機制、AEC 門檻與 soundbar 事實 | draft |
 
 未建立：`ui/`（唯一介面是純文字 CLI，其契約在 `contracts/cli.md`；無視覺設計需求）、`security/`（併入 `architecture/modules/tool-gateway.md` 與 `toolshell.md` 的路徑與權限章節）、`reference/`（尚無程式碼）、`hardware/`（跑既有工作站，無自製板卡）。
 
@@ -101,7 +102,7 @@
 - 設計文件完成。
 - 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
 - P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、Kokoro TTS、麥克風／喇叭前端；**AEC 未接入**，因此插話與持續監聽的誤觸率尚未驗證（見 `architecture/modules/audio-pipeline.md` 的實作狀態）。
-- AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間語句僅 1.7 dB（OPEN-8，插話不可靠）。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
+- AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間語句僅 1.7–2.9 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式；本機判定為 `half-duplex`。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
 - 未解問題：`requirements.md` 的 OPEN-1～OPEN-5（說話者辨識、中文 TTS、記憶漂移、800 ms 斷差、子代理摘要損失）。
 - 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。

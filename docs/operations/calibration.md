@@ -126,3 +126,45 @@ AEC 的呼叫順序是 `process(capture, reference)`。這個順序是實驗確�
 `I NEED YOU TO CHECK THE BUILD LOGS THEN TELL ME WHICH TEST BROKE IN SUMMARIZE THE CAUSE`，回答為英文，沒有第二個自我觸發的回合。
 
 代價寫清楚：**插話目前不可用**。要恢復插話，得先讓 AEC 對語句有效（OPEN-8），或用 double-talk 偵測當閘門。
+
+
+## 10. 自動校正（`mind-audio calibrate`）
+
+手動量測已包成一個子命令，因為這些值全部依設備而變。
+
+```bash
+uv run mind-audio calibrate --yes      # 會播放兩次音訊，約 6 秒
+uv run mind-audio calibrate --yes --dry-run   # 只量測，不寫檔
+```
+
+量四件事：
+
+| 量測 | 方法 | 用途 |
+| --- | --- | --- |
+| 噪音底 | 靜音 1.5 s | `vad_threshold` 的下限 |
+| 語句音量 | 播放固定句子時麥克風收到的音量 | `vad_threshold` 的上限（不超過語音的 1/4） |
+| 回音延遲 | 播放與收音的互相關 | `aec_delay_ms` |
+| 語句 ERLE | 同一段錄音跑 AEC | 決定插話模式 |
+
+結果寫進 `.mind/calibration.toml`，**不覆寫 `mind.toml`**（保留註解），載入設定時覆蓋 `[audio]` 的 `vad_threshold`、`aec_delay_ms`，以及 `barge_in`。
+
+插話模式的判定：
+
+| 語句 ERLE | 模式 | 行為 |
+| --- | --- | --- |
+| ≥ 15 dB | `aec` | 播放中照常收音，靠 AEC |
+| 6–15 dB | `transcript` | 需要文字比對閘門（尚未實作，目前退回半雙工） |
+| < 6 dB | `half-duplex` | 播放中丟棄收音 |
+
+本機 2026-11-18 的實測：
+
+```
+noise floor : 0.00050
+speech level: 0.04908
+echo delay  : 1203 ms
+echo ERLE   : 2.9 dB
+vad threshold: 0.008
+barge-in mode: half-duplex
+```
+
+也就是說：這組設備被自動判定為半雙工，插話不可用。換耳機或換線性度更好的喇叭再跑一次，模式會跟著變——這就是校正程式存在的理由。
