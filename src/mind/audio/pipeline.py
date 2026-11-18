@@ -130,6 +130,12 @@ class VoicePipeline:
         self._capturing = self._trigger == "ptt"
         self._partials = []
         self._last_partial = ""
+        # These counters belong to one utterance. Leaving them set made the next
+        # capture end on its first frame: the first sentence vanished and the
+        # second was cut into pieces.
+        self._quiet_ms = 0
+        self._low_energy_ms = 0
+        self._vad_ended = False
         if self._trigger == "continuous":
             self._vad.reset()
         else:
