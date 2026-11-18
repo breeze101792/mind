@@ -67,9 +67,9 @@ voice_max_tokens = 0
 tts_speaker = 14
 tts_speed = 1.0
 tts_silence_scale = 1.0
-tts_engine = "kokoro"
+tts_engine = "edge"
 asr_engine = "sherpa"
-edge_voice = "en-US-AriaNeural"
+edge_voice = "en-US-GuyNeural"
 edge_rate = "+0%"
 edge_pitch = "+0Hz"
 
