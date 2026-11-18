@@ -288,6 +288,33 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
     )
 
 
+class PlaybackGate:
+    """Keeps the microphone closed until the queued audio has actually played.
+
+    Writing a chunk to the player returns immediately; the sound lasts for the
+    chunk's duration. Clearing the gate at write time is what let the assistant
+    hear itself, so the gate owns the end time instead of the writer.
+    """
+
+    def __init__(self, active: threading.Event) -> None:
+        self._active = active
+        self._until = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._active.is_set()
+
+    def mark(self, duration_s: float) -> None:
+        self._until = max(self._until, time.monotonic() + duration_s)
+        self._active.set()
+
+    def tick(self) -> bool:
+        if self._active.is_set() and time.monotonic() >= self._until:
+            self._active.clear()
+            return True
+        return False
+
+
 def _sentence_end(text: str) -> int | None:
     # Commas count: a clause is enough to start speaking, and waiting for a
     # long sentence is exactly the delay the user hears.
@@ -380,6 +407,15 @@ def _speak_loop(
         print(f"\n[tts] warmed up in {time.monotonic()-t:.2f}s", file=sys.stderr, flush=True)
     index = 0
     speaker: Speaker | None = None
+    gate = PlaybackGate(far_active) if far_active is not None else None
+
+    def watch_playback() -> None:
+        while not stop.is_set():
+            if gate is not None:
+                gate.tick()
+            time.sleep(0.05)
+
+    threading.Thread(target=watch_playback, daemon=True).start()
     while not stop.is_set():
         try:
             text = speech.get(timeout=0.5)
@@ -403,17 +439,13 @@ def _speak_loop(
         else:
             if reference is not None:
                 reference.push(spoken.samples)
-            if far_active is not None:
-                far_active.set()
-            try:
-                if speaker is None or speaker.rate != spoken.sample_rate:
-                    if speaker is not None:
-                        speaker.close()
-                    speaker = Speaker(spoken.sample_rate, device=cfg.audio.output_device)
-                speaker.write(spoken.samples)
-            finally:
-                if far_active is not None:
-                    far_active.clear()
+            if gate is not None:
+                gate.mark(spoken.duration_s)
+            if speaker is None or speaker.rate != spoken.sample_rate:
+                if speaker is not None:
+                    speaker.close()
+                speaker = Speaker(spoken.sample_rate, device=cfg.audio.output_device)
+            speaker.write(spoken.samples)
         if speech.empty():
             idle.set()
     if speaker is not None:

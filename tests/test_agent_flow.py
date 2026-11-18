@@ -176,3 +176,23 @@ async def test_budget_exhaustion_still_says_something(cfg, mcp_server):
     assert end.payload["reason"] == "budget"
     assistant = next(event for event in events if event.type == "assistant.end")
     assert assistant.payload["spoken_text"].strip()
+
+
+async def test_voice_turn_sends_no_token_cap_by_default(cfg, mcp_server):
+    from dataclasses import replace
+
+    from mind.core.llm.mock import MockProvider
+
+    provider = MockProvider([Script(["ok"])])
+    no_cap = replace(cfg, audio=replace(cfg.audio, voice_max_tokens=0))
+    async with agent_stack(no_cap, mcp_server, provider=provider) as stack:
+        collecting = asyncio.create_task(
+            _collect(stack.bus, "s10", lambda event: event.type == "turn.end")
+        )
+        await asyncio.sleep(0)
+        await stack.agent.handle_input(text="hi", source="voice", session_id="s10")
+        await collecting
+
+    assert provider.kwargs[0]["max_tokens"] is None, (
+        "a thinking model spends the cap on reasoning and returns an empty answer"
+    )
