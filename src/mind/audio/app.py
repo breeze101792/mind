@@ -268,7 +268,11 @@ def _drain(speech: "queue.Queue[str]", idle: threading.Event, *, timeout_s: floa
 
 
 def _send_input(connection: socket.socket, utter: Utterance) -> None:
-    print(utter.text)
+    # Partials already streamed on this line; erase it so the finished sentence
+    # appears once instead of looking like the same speech was printed twice.
+    if sys.stdout.isatty():
+        sys.stdout.write("\r\033[K")
+    print(f"you › {utter.text}", flush=True)
     connection.sendall(
         (json.dumps({"type": "input.text", "id": "audio", "text": utter.text, "source": "voice"}) + "\n").encode()
     )
