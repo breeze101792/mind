@@ -1,0 +1,21 @@
+# User-facing spoken phrases live here as data, not as code literals.
+
+[ack]
+read = "我看一下。"
+search = "我查一下。"
+run = "我跑一下這個。"
+analyze = "我整理一下。"
+
+[progress]
+default = "還在處理，快好了。"
+
+[permission]
+ask = "我需要你同意才能繼續，可以嗎？"
+denied = "那我先跳過。"
+
+[report]
+empty = "剛剛那件事沒有產生結果。"
+
+[error]
+llm = "我這邊連不上模型，先這樣。"
+budget = "我先講到這裡。"

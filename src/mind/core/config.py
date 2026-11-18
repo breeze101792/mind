@@ -1,0 +1,362 @@
+"""Configuration loading, validation, and permission policy."""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import os
+import re
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG = "./mind.toml"
+VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
+ALLOWED_ACTIONS = ("allow", "ask", "deny")
+TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+
+TOP_KEYS = {"schema_version", "daemon", "llm", "narration", "permissions", "tools", "memory", "mcp", "voice"}
+SECTION_KEYS: dict[str, set[str]] = {
+    "daemon": {"socket_path", "log_level", "data_dir"},
+    "llm": {
+        "provider",
+        "model",
+        "base_url",
+        "first_token_budget_ms",
+        "request_timeout_ms",
+        "context_budget_tokens",
+    },
+    "narration": {
+        "ack_threshold_ms",
+        "progress_threshold_ms",
+        "progress_interval_ms",
+        "report_coalesce_ms",
+        "quiet_hours",
+    },
+    "permissions": {"default", "timeout_text_ms", "timeout_voice_ms", "reask_max_per_turn", "rules"},
+    "tools": {"result_max_bytes", "retry_max", "denial_max_per_turn", "max_tool_rounds"},
+    "memory": {
+        "permanent_budget_tokens",
+        "retrieval_top_k",
+        "retrieval_max_bytes",
+        "session_retention_days",
+    },
+    "mcp": {"servers"},
+    "voice": {"enabled", "quiet_hours"},
+}
+SERVER_KEYS = {"transport", "command", "args", "url", "allowed_commands", "allowed_roots"}
+
+
+class ConfigError(Exception):
+    """A configuration problem that must stop startup."""
+
+    def __init__(self, code: str, field: str, reason: str) -> None:
+        super().__init__(f"{code}: {field}: {reason}")
+        self.code = code
+        self.field = field
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str
+    rule_id: str | None = None
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    provider: str = "ollama"
+    model: str = "qwen3:14b"
+    base_url: str = "http://127.0.0.1:11434"
+    first_token_budget_ms: int = 1000
+    request_timeout_ms: int = 120000
+    context_budget_tokens: int = 24000
+
+
+@dataclass(frozen=True)
+class NarrationConfig:
+    ack_threshold_ms: int = 800
+    progress_threshold_ms: int = 20000
+    progress_interval_ms: int = 60000
+    report_coalesce_ms: int = 1500
+    quiet_hours: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PermissionRule:
+    name: str
+    action: str
+    arg_match: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PermissionsConfig:
+    default: str = "deny"
+    timeout_text_ms: int = 120000
+    timeout_voice_ms: int = 10000
+    reask_max_per_turn: int = 1
+    rules: tuple[PermissionRule, ...] = ()
+
+
+@dataclass(frozen=True)
+class ToolsConfig:
+    result_max_bytes: int = 32768
+    retry_max: int = 2
+    denial_max_per_turn: int = 2
+    max_tool_rounds: int = 8
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    permanent_budget_tokens: int = 2000
+    retrieval_top_k: int = 8
+    retrieval_max_bytes: int = 16384
+    session_retention_days: int = 0
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    name: str
+    transport: str
+    command: str | None = None
+    args: tuple[str, ...] = ()
+    url: str | None = None
+    allowed_commands: tuple[str, ...] = ()
+    allowed_roots: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Config:
+    path: Path
+    data_dir: Path
+    socket_path: Path
+    log_level: str
+    llm: LLMConfig
+    narration: NarrationConfig
+    permissions: PermissionsConfig
+    tools: ToolsConfig
+    memory: MemoryConfig
+    servers: tuple[ServerConfig, ...]
+
+    def decision_for(self, server: str, tool: str, args: dict[str, Any]) -> Decision:
+        key = f"{server}.{tool}"
+        result = Decision(self.permissions.default)
+        for rule in self.permissions.rules:
+            if not fnmatch.fnmatchcase(key, rule.name):
+                continue
+            if not _args_match(rule.arg_match, args):
+                continue
+            result = Decision(rule.action, rule.name)
+        return result
+
+
+def _args_match(expected: dict[str, str], args: dict[str, Any]) -> bool:
+    for name, pattern in expected.items():
+        value = args.get(name)
+        if not isinstance(value, str) or not fnmatch.fnmatchcase(value, pattern):
+            return False
+    return True
+
+
+def _expand(value: str, field_name: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name == "MIND_PYTHON":
+            return sys.executable
+        resolved = os.environ.get(name, "")
+        if not resolved:
+            raise ConfigError("ERR-CFG-005", field_name, f"environment variable {name} is empty")
+        return resolved
+
+    return VAR_PATTERN.sub(replace, value)
+
+
+def _require(condition: bool, code: str, field_name: str, reason: str) -> None:
+    if not condition:
+        raise ConfigError(code, field_name, reason)
+
+
+def _check_keys(table: dict[str, Any], allowed: set[str], prefix: str) -> None:
+    for key in table:
+        if key not in allowed:
+            name = f"{prefix}.{key}" if prefix else key
+            raise ConfigError("ERR-CFG-003", name, "unknown key")
+
+
+def _int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError("ERR-CFG-004", field_name, f"expected integer, got {type(value).__name__}")
+    return value
+
+
+def _str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError("ERR-CFG-004", field_name, f"expected string, got {type(value).__name__}")
+    return value
+
+
+def _resolve(base: Path, value: str, field_name: str) -> Path:
+    expanded = Path(_expand(value, field_name)).expanduser()
+    return expanded if expanded.is_absolute() else (base / expanded)
+
+
+def _socket_path(raw: str, base: Path, config_path: Path) -> Path:
+    if raw:
+        return _resolve(base, raw, "daemon.socket_path")
+    digest = hashlib.sha256(str(config_path).encode()).hexdigest()[:8]
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / f"mind-{digest}.sock"
+    return Path("/tmp") / f"mind-{os.getuid()}-{digest}.sock"
+
+
+def _rules(raw: dict[str, Any]) -> tuple[PermissionRule, ...]:
+    rules: list[PermissionRule] = []
+    for name, value in raw.items():
+        if isinstance(value, str):
+            action, arg_match = value, {}
+        elif isinstance(value, dict):
+            _check_keys(value, {"action", "arg_match"}, f"permissions.rules.{name}")
+            action = value.get("action")
+            arg_match = value.get("arg_match", {})
+            if not isinstance(arg_match, dict):
+                raise ConfigError("ERR-CFG-004", f"permissions.rules.{name}.arg_match", "expected table")
+        else:
+            raise ConfigError("ERR-CFG-004", f"permissions.rules.{name}", "expected string or table")
+        if action not in ALLOWED_ACTIONS:
+            raise ConfigError("ERR-CFG-007", f"permissions.rules.{name}", f"invalid action {action!r}")
+        if not TOOL_NAME_PATTERN.match(name.replace("*", "x")):
+            raise ConfigError("ERR-CFG-004", f"permissions.rules.{name}", "invalid tool name pattern")
+        rules.append(PermissionRule(name, action, dict(arg_match)))
+    return tuple(rules)
+
+
+def _servers(raw: dict[str, Any]) -> tuple[ServerConfig, ...]:
+    servers: list[ServerConfig] = []
+    for name, value in raw.items():
+        if not isinstance(value, dict):
+            raise ConfigError("ERR-CFG-004", f"mcp.servers.{name}", "expected table")
+        _check_keys(value, SERVER_KEYS, f"mcp.servers.{name}")
+        transport = _str(value.get("transport"), f"mcp.servers.{name}.transport")
+        if transport not in ("stdio", "http"):
+            raise ConfigError("ERR-CFG-004", f"mcp.servers.{name}.transport", "expected stdio or http")
+        command = args = url = None
+        allowed_commands: tuple[str, ...] = ()
+        allowed_roots: tuple[str, ...] = ()
+        if transport == "stdio":
+            command = _expand(_str(value.get("command"), f"mcp.servers.{name}.command"), f"mcp.servers.{name}.command")
+            raw_args = value.get("args", [])
+            if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
+                raise ConfigError("ERR-CFG-004", f"mcp.servers.{name}.args", "expected list of strings")
+            args = tuple(_expand(a, f"mcp.servers.{name}.args") for a in raw_args)
+            allowed_commands = tuple(value.get("allowed_commands", []))
+        else:
+            url = _str(value.get("url"), f"mcp.servers.{name}.url")
+        raw_roots = value.get("allowed_roots", [])
+        if not isinstance(raw_roots, list):
+            raise ConfigError("ERR-CFG-004", f"mcp.servers.{name}.allowed_roots", "expected list")
+        roots = tuple(str(_resolve(Path.cwd(), str(r), f"mcp.servers.{name}.allowed_roots")) for r in raw_roots)
+        servers.append(
+            ServerConfig(
+                name=name,
+                transport=transport,
+                command=command,
+                args=args or (),
+                url=url,
+                allowed_commands=allowed_commands,
+                allowed_roots=allowed_roots or roots,
+            )
+        )
+    return tuple(servers)
+
+
+def load(path: Path | None = None) -> Config:
+    """Read, validate, and resolve the configuration."""
+    candidate = path or Path(os.environ.get("MIND_CONFIG", DEFAULT_CONFIG))
+    config_path = Path(candidate).expanduser().resolve()
+    if not config_path.exists():
+        raise ConfigError("ERR-CFG-001", str(config_path), "configuration file not found")
+    try:
+        raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError("ERR-CFG-002", str(config_path), str(exc)) from exc
+
+    _check_keys(raw, TOP_KEYS, "")
+    for section in SECTION_KEYS:
+        if section in raw:
+            _require(isinstance(raw[section], dict), "ERR-CFG-004", section, "expected table")
+            _check_keys(raw[section], SECTION_KEYS[section], section)
+
+    base = config_path.parent
+    daemon = raw.get("daemon", {})
+    llm = raw.get("llm", {})
+    narration = raw.get("narration", {})
+    permissions = raw.get("permissions", {})
+    tools = raw.get("tools", {})
+    memory = raw.get("memory", {})
+
+    data_dir = _resolve(base, daemon.get("data_dir") or ".mind", "daemon.data_dir")
+    socket_path = _socket_path(daemon.get("socket_path", ""), base, config_path)
+
+    narration_cfg = NarrationConfig(
+        ack_threshold_ms=_int(narration.get("ack_threshold_ms", 800), "narration.ack_threshold_ms"),
+        progress_threshold_ms=_int(narration.get("progress_threshold_ms", 20000), "narration.progress_threshold_ms"),
+        progress_interval_ms=_int(narration.get("progress_interval_ms", 60000), "narration.progress_interval_ms"),
+        report_coalesce_ms=_int(narration.get("report_coalesce_ms", 1500), "narration.report_coalesce_ms"),
+        quiet_hours=tuple(narration.get("quiet_hours", [])),
+    )
+    _require(
+        1 <= narration_cfg.ack_threshold_ms < narration_cfg.progress_threshold_ms < narration_cfg.progress_interval_ms,
+        "ERR-CFG-004",
+        "narration",
+        "expected 1 <= ack < progress < interval",
+    )
+
+    tools_cfg = ToolsConfig(
+        result_max_bytes=_int(tools.get("result_max_bytes", 32768), "tools.result_max_bytes"),
+        retry_max=_int(tools.get("retry_max", 2), "tools.retry_max"),
+        denial_max_per_turn=_int(tools.get("denial_max_per_turn", 2), "tools.denial_max_per_turn"),
+        max_tool_rounds=_int(tools.get("max_tool_rounds", 8), "tools.max_tool_rounds"),
+    )
+    _require(tools_cfg.result_max_bytes >= 1024, "ERR-CFG-004", "tools.result_max_bytes", "expected >= 1024")
+
+    permissions_cfg = PermissionsConfig(
+        default=_str(permissions.get("default", "deny"), "permissions.default"),
+        timeout_text_ms=_int(permissions.get("timeout_text_ms", 120000), "permissions.timeout_text_ms"),
+        timeout_voice_ms=_int(permissions.get("timeout_voice_ms", 10000), "permissions.timeout_voice_ms"),
+        reask_max_per_turn=_int(permissions.get("reask_max_per_turn", 1), "permissions.reask_max_per_turn"),
+        rules=_rules(permissions.get("rules", {})),
+    )
+    _require(permissions_cfg.default in ALLOWED_ACTIONS, "ERR-CFG-007", "permissions.default", "invalid action")
+
+    servers = _servers(raw.get("mcp", {}).get("servers", {}))
+    for server in servers:
+        for root in server.allowed_roots:
+            _require(Path(root).exists(), "ERR-CFG-006", f"mcp.servers.{server.name}.allowed_roots", f"{root} does not exist")
+
+    return Config(
+        path=config_path,
+        data_dir=data_dir,
+        socket_path=socket_path,
+        log_level=_str(daemon.get("log_level", "info"), "daemon.log_level"),
+        llm=LLMConfig(
+            provider=_str(llm.get("provider", "ollama"), "llm.provider"),
+            model=_str(llm.get("model", "qwen3:14b"), "llm.model"),
+            base_url=_str(llm.get("base_url", "http://127.0.0.1:11434"), "llm.base_url"),
+            first_token_budget_ms=_int(llm.get("first_token_budget_ms", 1000), "llm.first_token_budget_ms"),
+            request_timeout_ms=_int(llm.get("request_timeout_ms", 120000), "llm.request_timeout_ms"),
+            context_budget_tokens=_int(llm.get("context_budget_tokens", 24000), "llm.context_budget_tokens"),
+        ),
+        narration=narration_cfg,
+        permissions=permissions_cfg,
+        tools=tools_cfg,
+        memory=MemoryConfig(
+            permanent_budget_tokens=_int(memory.get("permanent_budget_tokens", 2000), "memory.permanent_budget_tokens"),
+            retrieval_top_k=_int(memory.get("retrieval_top_k", 8), "memory.retrieval_top_k"),
+            retrieval_max_bytes=_int(memory.get("retrieval_max_bytes", 16384), "memory.retrieval_max_bytes"),
+            session_retention_days=_int(memory.get("session_retention_days", 0), "memory.session_retention_days"),
+        ),
+        servers=servers,
+    )

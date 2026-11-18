@@ -1,0 +1,116 @@
+# MOD-0001 `daemon/`
+
+**用途**：行程生命週期（啟動順序、關閉順序、訊號）與 Unix socket 轉接（NDJSON 進出）。它是唯一知道「前端存在」的地方。
+**不得做**：不含業務邏輯；不判斷權限；不決定播報；不解析模型輸出。前端斷線不得影響核心。
+**依賴方向**：`daemon → core.{agent, jobs, gateway, narration, memory, mcp, bus, config}`。**任何 core 模組不得 import `daemon`**（以 import-linter 強制）。daemon 是組裝點，只有它可以同時看到所有模組；這也是它唯一比其他模組多知道的事。
+**擁有的狀態**：連線集合、每個連線的訂閱、pid 檔、socket 檔。生命週期 = 行程。
+**可見性**：公開模組（行程外邊界）。
+
+## PROVIDES（`daemon/main.py`）
+
+### `async def run`
+
+```python
+async def run(cfg: Config) -> None
+```
+
+啟動順序（任何一步失敗即結束並回報）：
+
+1. `config.load()` 已完成（由 `__main__` 傳入）。
+2. `memory.ensure_index()`，必要時重建。
+3. 載入永久記憶（`preference`、`routing` 全量）。
+4. `mcp.start(cfg)` → `StartupReport`。
+5. 建 socket、寫 pid。
+6. `jobs.recover()` → 對 `orphaned` 產生補報。
+7. 發 `notice`：server 數、工具數、失敗項、待回報事項。
+8. 進入服務迴圈直到 SIGINT／SIGTERM。
+
+關閉順序（反向，且每步有逾時）：
+
+1. 停止接受新連線。
+2. `agent.cancel_all()`（進行中回合）。
+3. `jobs.cancel_all()`，等 `shutdown_grace_ms`（5 s）。
+4. `narration.drain()`（把已定稿但未送出的句子寫入 session，不強制播出）。
+5. `memory.flush()`（DB 佇列排空、WAL checkpoint）。
+6. `mcp.stop()`：先對所有進行中的 `tools/call` 送取消（`ERR-MCP-006`），等 2 s，再 SIGTERM，2 s 後 SIGKILL。
+7. 移除 socket 與 pid。
+
+## PROVIDES（`daemon/server.py`）
+
+### 連線處理
+
+```python
+async def handle_connection(reader: StreamReader, writer: StreamWriter, ctx: ServerContext) -> None
+```
+
+| 欄位 | 內容 |
+| --- | --- |
+| 用途 | 握手 → 訂閱 bus → 雙向泵送（輸入指令 / 輸出事件） |
+| 前條件 | 第一行必須是 `hello`；10 s 內未收到即斷線 |
+| 後條件 | 連線結束時一定取消訂閱、釋放 session 主控權、取消其未決權限詢問 |
+| 錯誤 | 版本不符回 `hello.reject` 後關閉；行過長（>1 MiB）斷線並記 log |
+| 上下文 | 每連線兩個協程（讀、寫） |
+
+### 指令分派
+
+| 輸入 | 動作 |
+| --- | --- |
+| `input.text` | `agent.handle_input()` |
+| `permission.answer` | `gateway.resolve_permission()` |
+| `turn.cancel` | `agent.cancel()` |
+| `job.cancel` | `jobs.cancel()` |
+| `session.new` / `session.resume` | 換 session（僅主控連線） |
+| `ping` | 回 `pong` |
+
+分派表是**封閉集合**：未列出的 `type` 回 `error(bad_request)`。新增指令需改此表與 `contracts/schemas.md`。
+
+連線生命週期同時是**前端存在狀態**的來源：連上時 `publish(frontend.state, connected=n)`，斷線時同樣發布。`agent` 與 `narration` 據此決定報告要送前端還是進 outbox。daemon 不判斷「該不該播」，只提供事實。
+
+事件投遞：每條連線的訂閱以它綁定的 session 建立（`bus.subscribe(session_id)`）。`session_id` 非 `None` 的事件（所有 `permission.*`）只投給該 session 的連線；重連後新連線綁到同一 session 即重新收到。其他事件廣播。
+
+## REQUIRES
+
+`agent`、`jobs`、`gateway`、`narration`、`memory`、`mcp`、`bus`、`config`。
+
+## OWNS
+
+`connections`、`main_controller: session_id -> connection`、pid 檔、socket 檔。
+
+## INVARIANTS
+
+1. 核心模組永不 import `daemon`（無環）。
+2. 同一 session 只有一條 `mode=interactive` 連線；第二條直接拒絕（P1 不提供觀察者模式，避免第二條連線能回答權限詢問）。
+3. 前端斷線 ⇒ 其權限詢問以 `cancelled` 收尾，任務續跑。
+4. 寫入端不得因慢速前端而阻塞核心：每連線有界佇列，滿則依 `bus` 的丟棄規則。
+5. 輸出必為單行 JSON；序列化失敗記 error 並丟棄該事件，不得中斷連線。
+
+## ERRORS
+
+| 碼 | 條件 | 行為 |
+| --- | --- | --- |
+| `ERR-DMN-001` | socket 已存在且有人監聽 | 拒絕啟動，提示已在執行 |
+| `ERR-DMN-002` | socket 存在但無人監聽 | 移除殘留檔後繼續 |
+| `ERR-DMN-003` | 握手逾時／版本不符 | 關閉連線 |
+| `ERR-DMN-004` | 行過長或非法 JSON | 回 `error` 或斷線 |
+| `ERR-DMN-005` | 關閉時任務未在寬限期結束 | 強制取消並記 warn |
+
+## CONCURRENCY
+
+- 事件迴圈；`asyncio.start_unix_server`。
+- 每連線一個讀取協程與一個寫入協程；事件由 bus 訂閱取得。
+- 訊號處理以 `loop.add_signal_handler`，只設定停止事件。
+
+## RESOURCES
+
+每連線兩個緩衝（各 64 KB）；連線上限定義於設定（預設 4）。
+
+## VERIFICATION
+
+| 條款 | 方法 | 測試 |
+| --- | --- | --- |
+| 無 import 環 | 靜態 | T-DMN-01 |
+| 握手與版本拒絕 | 整合 | T-DMN-02 |
+| 斷線取消權限詢問 | 整合 | T-DMN-03 |
+| 關閉順序與逾時 | 整合 | T-DMN-04 |
+| 慢速前端不阻塞核心 | 整合（慢讀者） | T-DMN-05 |
+| 殘留 socket 處理 | 整合 | T-DMN-06 |

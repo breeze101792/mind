@@ -1,0 +1,102 @@
+"""Command-line entry point."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from .core import config as config_module
+from .daemon import main as daemon_main
+from .frontends import cli
+
+EXIT_OK = 0
+EXIT_CONFIG = 4
+EXIT_NO_DAEMON = 3
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mind", description="local personal assistant")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--json", action="store_true", help="emit raw events as JSON lines")
+    parser.add_argument("--session", dest="session_id", default=None)
+    parser.add_argument("--new", action="store_true")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("daemon", help="run the daemon in the foreground")
+    sub.add_parser("status", help="show daemon and configuration status")
+    sub.add_parser("sessions", help="list recorded sessions")
+    sub.add_parser("tools", help="list configured MCP tool servers")
+    sub.add_parser("version", help="print the version")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        cfg = config_module.load(args.config)
+    except config_module.ConfigError as exc:
+        print(f"{exc.code} {exc.field}: {exc.reason}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    if args.command == "version":
+        print("mind 0.1.0")
+        return EXIT_OK
+    if args.command == "daemon":
+        try:
+            asyncio.run(daemon_main.run(cfg))
+        except KeyboardInterrupt:
+            pass
+        return EXIT_OK
+    if args.command == "status":
+        return _status(cfg)
+    if args.command == "sessions":
+        return _sessions(cfg)
+    if args.command == "tools":
+        return _tools(cfg)
+    return asyncio.run(cli.run(cfg, json_mode=args.json, session_id=args.session_id, new=args.new))
+
+
+def _status(cfg: config_module.Config) -> int:
+    print(f"config      {cfg.path}")
+    print(f"data        {cfg.data_dir}")
+    print(f"socket      {cfg.socket_path} ({'present' if cfg.socket_path.exists() else 'absent'})")
+    print(f"model       {cfg.llm.provider}/{cfg.llm.model}")
+    print(f"servers     {', '.join(server.name for server in cfg.servers) or '(none)'}")
+    active = len(list((cfg.data_dir / "sessions").glob("*.jsonl"))) if (cfg.data_dir / "sessions").exists() else 0
+    print(f"sessions    {active}")
+    return EXIT_OK
+
+
+def _sessions(cfg: config_module.Config) -> int:
+    directory = cfg.data_dir / "sessions"
+    if not directory.exists():
+        return EXIT_OK
+    for path in sorted(directory.glob("*.jsonl"))[-20:]:
+        first = ""
+        count = 0
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                record = json.loads(line)
+                count += 1
+                if not first and record.get("role") == "user":
+                    first = str(record.get("text", ""))[:60]
+        except Exception:
+            continue
+        print(f"{path.stem}  {count:4d}  {first}")
+    return EXIT_OK
+
+
+def _tools(cfg: config_module.Config) -> int:
+    for server in cfg.servers:
+        target = server.command if server.transport == "stdio" else server.url
+        print(f"{server.name:12s} {server.transport:6s} {target}")
+        for command in server.allowed_commands:
+            decision = cfg.decision_for(server.name, command, {})
+            print(f"  {command:16s} {decision.action}")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

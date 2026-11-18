@@ -1,0 +1,195 @@
+# 訊息與設定 schema
+
+狀態：draft · 更新：2026-11-18 · 傳輸細節見 `protocols.md`
+
+所有訊息為單行 JSON。必填欄位缺漏或型別錯誤即回 `error`（`code = "bad_request"`）。未列出的欄位一律忽略，以保留向前相容。
+
+## 1. 前端 → daemon
+
+### `hello`
+
+```json
+{"type":"hello","protocol":1,"client":"cli","frontend":"cli","session_id":null,"mode":"interactive"}
+```
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `protocol` | int | 目前為 1 |
+| `frontend` | string | `cli` / `voice`；決定權限逾時與輸出模式 |
+| `session_id` | string? | null 表示新建 |
+| `mode` | string | P1 只接受 `interactive`；其他值一律回 `hello.reject`（不提供觀察者模式） |
+
+### `input.text`
+
+```json
+{"type":"input.text","id":"c-01","text":"幫我看一下 /tmp 有什麼","source":"cli"}
+```
+
+### `permission.answer`
+
+```json
+{"type":"permission.answer","id":"c-02","request_id":"01JEX...","decision":"allow"}
+```
+
+`decision` 為 `allow` / `deny`。其他字串一律視為 `deny`。
+
+### `turn.cancel`
+
+```json
+{"type":"turn.cancel","id":"c-03","turn_id":"01JEX..."}
+```
+
+取消進行中的回合一：關閉 LLM 串流；已開始的工具呼叫依 `job` 規則處理（見 `modules/agent-loop.md` 與 `modules/jobs.md`）。
+
+### `job.cancel`
+
+```json
+{"type":"job.cancel","id":"c-04","job_id":"01JEX..."}
+```
+
+### `session.new` / `session.resume`
+
+```json
+{"type":"session.resume","id":"c-05","session_id":"01JEX..."}
+```
+
+### `ping`
+
+```json
+{"type":"ping","id":"c-06"}
+```
+
+## 2. daemon → 前端
+
+### 連線與狀態
+
+| `type` | 用途 | 主要欄位 |
+| --- | --- | --- |
+| `hello.ok` | 握手成功 | `protocol`、`version`、`session_id`、`servers[]`、`tool_count` |
+| `hello.reject` | 版本或模式不符 | `code`、`message` |
+| `pong` | 心跳回應 | `id` |
+| `ack` | 請求受理（`input.text` 回 `turn_id`） | `id`、`turn_id`／`accepted` |
+| `frontend.state` | 前端連線數變化 | `connected`（int） |
+| `notice` | 非回合的系統訊息（啟動自檢、待回報事項） | `level`（`info`/`warn`）、`text` |
+| `error` | 請求層錯誤 | `code`、`message`、`retryable`、`ref`（對應請求 `id`） |
+
+### 回合
+
+| `type` | 用途 | 主要欄位 |
+| --- | --- | --- |
+| `turn.start` | 回合開始 | `turn_id`、`session_id`、`seq` |
+| `assistant.delta` | 文字增量 | `turn_id`、`text` |
+| `assistant.end` | 回合結束 | `turn_id`、`kind`（`user`/`report`）、`display_text`、`spoken_text`、`interrupted`、`spoken_chars` |
+| `turn.end` | 回合收尾（含工具摘要） | `turn_id`、`reason`（`complete`/`interrupted`/`error`/`budget`/`suspended`）、`tool_calls`、`duration_ms` |
+
+`assistant.delta` 是**顯示**串流；`spoken_text` 在 `assistant.end` 一次給定，前端不得自行推導。
+
+### 工具與權限
+
+| `type` | 用途 | 主要欄位 |
+| --- | --- | --- |
+| `tool.call` | 即將呼叫工具 | `turn_id`、`call_id`、`server`、`tool`、`args`、`decision` |
+| `tool.result` | 工具回傳 | `call_id`、`ok`、`bytes`、`summary`、`duration_ms` |
+| `permission.request` | 需要使用者決定（帶 `session_id`，只送該 session） | `request_id`、`call_id`、`server`、`tool`、`args`、`expires_at` |
+| `permission.resolved` | 決定已產生 | `request_id`、`decision`、`source`（`rule`/`user`/`timeout`/`cancelled`） |
+
+### 任務與播報
+
+| `type` | 用途 | 主要欄位 |
+| --- | --- | --- |
+| `job.update` | 任務狀態變化 | `job_id`、`title`、`state`、`elapsed_ms`、`steps_used` |
+| `narration` | 實際講出的播報句 | `job_id`（可 null）、`turn_id`、`kind`（`ack`/`progress`）、`text` |
+| `job.report` | 任務結果報告（新回合一） | `job_ids`（array）、`turn_id`、`text` |
+
+`job_ids` 為陣列：`report_coalesce_ms` 內完成的多個任務合併成一則報告，此時一則報告涵蓋多個 `job_id`（由 `agent` 執行合併，見 `modules/agent-loop.md`）。
+
+`narration` 與 `job.report` 分開，是因為前者是模板產生、不經模型；後者是真正的模型回合，有自己的 `turn_id` 與記憶紀錄。
+
+### 語音（P2，先定義不實作）
+
+| `type` | 用途 | 主要欄位 |
+| --- | --- | --- |
+| `audio.state` | 麥克風／播放狀態 | `state`（`idle`/`listening`/`thinking`/`speaking`） |
+| `asr.partial` | 部分辨識結果，僅顯示 | `text`、`stability` |
+| `asr.final` | 定稿，觸發回合 | `text`、`confidence` |
+
+## 3. 設定檔 `./mind.toml`
+
+```toml
+schema_version = 1
+
+[daemon]
+socket_path = ""                 # 空字串 = $XDG_RUNTIME_DIR/mind-<hash8>.sock
+log_level = "info"
+data_dir = ""                    # 空字串 = .mind（相對設定檔所在目錄）
+
+[llm]
+provider = "ollama"
+model = "qwen3:14b"
+base_url = "http://127.0.0.1:11434"
+first_token_budget_ms = 1000
+request_timeout_ms = 120000
+context_budget_tokens = 24000
+
+[narration]
+ack_threshold_ms = 800
+progress_threshold_ms = 20000
+progress_interval_ms = 60000
+report_coalesce_ms = 1500
+
+[permissions]
+default = "deny"
+timeout_text_ms = 120000
+timeout_voice_ms = 10000
+reask_max_per_turn = 1
+
+[tools]
+result_max_bytes = 32768
+retry_max = 2
+denial_max_per_turn = 2
+
+[memory]
+permanent_budget_tokens = 2000
+retrieval_top_k = 8
+retrieval_max_bytes = 16384
+session_retention_days = 0
+
+[subagent]
+max_steps = 20
+timeout_ms = 300000
+token_budget = 100000
+
+[mcp.servers.shell]
+transport = "stdio"
+command = "${MIND_PYTHON}"        # 由 daemon 以 sys.executable 解析；不寫死 "python"
+args = ["-m", "mind.toolshell"]
+allowed_commands = ["ls", "cat", "grep", "find"]
+allowed_roots = ["/tmp", "${HOME}/projects"]
+
+[mcp.servers.notes]
+transport = "http"
+url = "http://127.0.0.1:8765/mcp"
+default_decision = "ask"
+
+[voice]                          # P2 才讀取
+enabled = false
+quiet_hours = ["23:00-08:00"]    # 由 narration 讀取（不只語音使用）
+```
+
+規則：
+
+- 未知的鍵視為錯誤並拒絕啟動，指出鍵名；缺少的鍵補預設值。
+- `${VAR}` 展開環境變數；展開後為空即視為設定錯誤。
+- `allowed_roots` 必須是絕對路徑且存在，否則拒絕啟動。
+- 權限規則在 `[permissions.rules]` 下以 `"<server>.<tool>"` 為鍵，值為 `allow`/`ask`/`deny`，可選 `arg_match` 做參數比對；最後符合者勝出。
+
+## 4. 事件不變量
+
+1. `turn.start` 與 `assistant.end` 必定成對，且 `turn_id` 相同。
+2. `tool.call` 必有對應 `tool.result`（失敗亦然），`call_id` 相同。
+3. `permission.request` 必有對應 `permission.resolved`，即使逾時。
+4. `job.update` 的 `state` 只能前進：`queued → running → {done,failed,cancelled}`；`waiting_permission` 可由 `running` 進入並回到 `running`。
+5. 每個 `job_id` 恰好出現在一則 `job.report` 的 `job_ids` 中。
+6. 任何 `narration` 都必須同時出現在該回合的 `spoken_text` 中；反之不成立（最終答案不必是 narration）。
+7. `turn.end.reason` 必為五者之一，且 `interrupted` 僅在 `turn.cancel` 或插話後出現。
+8. 所有 `permission.*` 事件帶 `session_id`，只送給綁定該 session 的連線；重連後仍可回答。

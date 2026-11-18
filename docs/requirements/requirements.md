@@ -1,0 +1,129 @@
+# 需求
+
+狀態：draft · 更新：2026-11-18 · 編號一旦發布不再重用
+
+每條需求必須可被單獨驗證。`V` 欄為驗證方法：`U` 單元測試、`I` 整合測試、`H` 實機／硬體測試、`R` 人工檢視。測試編號見 `../testing/cases.md`。
+
+## 對話（CONV）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-CONV-001 | 使用者輸入一段文字後，daemon 在 1.0 s 內送出第一個 `assistant.delta`（暖機、p95、參考工作站）。冷啟動另計，不得算作通過。 | I |
+| REQ-CONV-002 | 純對話回合（無工具）逐字串流顯示，結束時送出 `assistant.end`。 | I |
+| REQ-CONV-003 | 每回合同時寫入 `display_text` 與 `spoken_text`；中斷時 `spoken_text` 止於切斷點，並記錄 `spoken_chars`。 | U |
+| REQ-CONV-004 | 下一回合的 context 含上一回合的 `spoken_text` 與切斷標記，模型可據此避免重複。 | I |
+| REQ-CONV-005 | session 記錄 append-only；同一筆記錄重讀時位元組相同。 | U |
+| REQ-CONV-006 | 每筆記錄帶 `schema_version`；未知的主要版本跳過並記 warning，不崩潰。 | U |
+| REQ-CONV-007 | 使用者可取消進行中的回合（`turn.cancel`），LLM 串流在 1 s 內關閉。 | I |
+| REQ-CONV-008 | 回合結束事件帶 `reason`：`complete`／`interrupted`／`error`／`budget`／`suspended`。`suspended` 表示工具已轉為背景任務，結果稍後以新回合報告。 | I |
+
+## 工具與權限（TOOL）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-TOOL-001 | 每個工具呼叫在送出 `tools/call` 前經過同一個 gateway；無其他路徑可呼叫工具。 | U |
+| REQ-TOOL-002 | 無符合規則的呼叫回 `deny`，且不向使用者顯示任何提示。 | U |
+| REQ-TOOL-003 | 文字模式的 `ask` 顯示一次提示；非肯定輸入即 deny。 | I |
+| REQ-TOOL-004 | 語音模式的 `ask` 以口語提問，10 s 內未答即 deny，並講一句結果。 | H |
+| REQ-TOOL-005 | 每次決策寫入稽核：工具、決策、來源（`rule`／`user`／`timeout`／`cancelled`）。 | U |
+| REQ-TOOL-006 | 被拒絕的呼叫以結構化結果回給模型，模型仍須給使用者可行答案。 | I |
+| REQ-TOOL-007 | 同一回合內對同一工具的重複 `ask` 不再提示；首次決策沿用；重問上限 `reask_max_per_turn`。 | U |
+| REQ-TOOL-008 | 工具參數可出現在畫面，永不進入 `spoken_text`。 | I |
+| REQ-TOOL-009 | 同一工具在同一回合被拒 `denial_max_per_turn` 次後，本回合一律 deny 並告知模型停止嘗試。 | U |
+| REQ-TOOL-010 | shell 工具以 argv 陣列執行，不經 shell；路徑須落在 `allowed_roots` 內，拒絕 `..` 與 symlink 逃逸。 | U |
+| REQ-TOOL-011 | 工具結果超過 `result_max_bytes` 即截斷，並在回給模型的內容中標記截斷。 | U |
+| REQ-TOOL-012 | 工具定義變更（`tools/list` 雜湊改變）後，該工具下次呼叫強制 `ask`。 | U |
+| REQ-TOOL-013 | 權限詢問只送給發起該回合的連線；其他連線看不到也無法回答。無前端連線時的文字模式直接 `deny`。 | I |
+
+## 任務（JOB）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-JOB-001 | 任務有 id、標題、狀態；狀態只能 `queued → running → {done,failed,cancelled,orphaned}`，`waiting_permission` 可往返 `running`。 | U |
+| REQ-JOB-002 | 任務在背景執行，不阻塞對話回合；同時最多 `max_concurrent_jobs`（預設 3）。 | I |
+| REQ-JOB-003 | 每個任務恰好出現在一則報告中；同一報告可涵蓋多個同時完成的任務。 | I |
+| REQ-JOB-004 | 取消任務在 2 s 內停止執行，最終報告標明未完成並說明已產出什麼。 | I |
+| REQ-JOB-005 | 任務狀態變化即寫入 `jobs/<job_id>.json`；重啟後執行中的任務標記 `orphaned` 並回報一次，不得無聲消失。 | I |
+| REQ-JOB-006 | 任務失敗時以使用者語言報告原因與一個可行的下一步，不含堆疊或結束碼。 | I |
+| REQ-JOB-007 | 超過 `timeout_ms` 或 token 預算即終止並回報部分結果。 | U |
+| REQ-JOB-008 | 兩個任務同時完成時，報告中各自有獨立標籤並依完成順序排列；可在同一則報告內，但句子不得交錯。 | I |
+
+## 播報（NARR）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-NARR-001 | 動作在 `ack_threshold_ms`（800 ms）內完成者，不產生任何確認語，直接給結果。 | U |
+| REQ-NARR-002 | 超過門檻者，每個（回合，工具）恰好一句確認，由任務類型決定措辭模板。 | U |
+| REQ-NARR-003 | 執行中除非權限請求或進度門檻，否則不發聲。 | U |
+| REQ-NARR-004 | 進度播報在 `progress_threshold_ms`（20 s）後首次，之後至少間隔 `progress_interval_ms`（60 s）；90 s 的任務最多三句。 | U |
+| REQ-NARR-005 | 播報文字由模板產生，經同一條朗讀佇列輸出；不得與最終答案重複。 | U |
+| REQ-NARR-006 | 使用者正在說話時，任何播報或報告排隊等待，不插話。 | H |
+| REQ-NARR-007 | `quiet_hours` 內不發聲，改寫入 outbox 並於下次啟動回報。 | I |
+
+## 記憶（MEM）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-MEM-001 | 三個儲存實體分離：session JSONL（append-only）、永久記憶 markdown、筆記 markdown。 | U |
+| REQ-MEM-002 | 檢索回傳有上限的片段，每段帶記錄 id；回合中引用記憶時須帶 id。 | I |
+| REQ-MEM-003 | 永久記憶衝突時，兩則都檢索，採時間較新者，並在回覆中用一個子句說明採用哪一則。 | U |
+| REQ-MEM-004 | 永久記憶與筆記可整批刪除；session 記錄需另一個指令才刪。兩者都不可由工具呼叫在無 `ask` 情況下觸及。 | I |
+| REQ-MEM-005 | 記憶寫入只在回合結束發生，單筆原子；回合崩潰則不寫入。 | U |
+| REQ-MEM-006 | 檢索對首字延遲的增量 ≤150 ms（p95）。 | I |
+| REQ-MEM-007 | 永久記憶每則必帶 `reason` 與 `source_session`；缺任一者拒絕寫入。 | U |
+| REQ-MEM-008 | 索引可由檔案完整重建；索引損毀不得導致資料遺失。 | I |
+| REQ-MEM-009 | 中文檢索可用：以「筆記」「專案」等**兩字詞**與「編輯器」等三字詞查詢，皆能命中對應記錄。實作以單字＋二字組斷詞索引，不得依賴 `unicode61` 或 `trigram` 的字詞切分。 | I |
+| REQ-MEM-010 | 永久記憶或筆記的 schema 版本未知時拒絕啟動並指出檔案；session 記錄則跳過該筆並記 warning。兩者政策不同，不得混用。 | I |
+
+## Subagent（SUB，P1.1）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-SUB-001 | 子 session 的 context 只含任務簡報，不含父對話。 | U |
+| REQ-SUB-002 | 子 session 的有效權限為父 session 的子集；子層 `ask` 向上呈報。 | U |
+| REQ-SUB-003 | 步數、時間、token 任一超限即終止，回傳標記為部分結果的摘要。 | U |
+| REQ-SUB-004 | 父層只收到結構化摘要（結論／證據／未解問題），大小有上限；原始逐字稿不進入父 context。 | U |
+| REQ-SUB-005 | 子 session 失敗只產生一行回報，不終止父回合。 | I |
+| REQ-SUB-006 | P1 建置不含任何 subagent 入口。 | R |
+
+## 語音（VOICE，P2）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-VOICE-001 | 端到端首音延遲 ≤2.0 s（p95、CPU 參考機、暖機、開場句 ≤12 詞）。1.2 s 為理想值，達不到不算失敗，但須記錄實測。 | H |
+| REQ-VOICE-002 | 插話在 300 ms 內停止 TTS，切斷點依 REQ-CONV-003 記錄。 | H |
+| REQ-VOICE-003 | 串流中的部分辨識結果只顯示，不觸發回合、不被朗讀。 | I |
+| REQ-VOICE-004 | 按鍵說話：放開後 300 ms 內產生定稿。 | H |
+| REQ-VOICE-005 | 持續監聽：電視／廣播播放測試下，誤觸 ≤1 次／30 分鐘。 | H |
+| REQ-VOICE-006 | 朗讀只念 `spoken_text`；程式碼區塊、表格、URL 以替代句說明，不逐字念。 | I |
+| REQ-VOICE-007 | 純中文語句在第一版產生明確的「目前只支援英文語音」回覆，不得對著錯的轉錄自信回答。 | I |
+| REQ-VOICE-008 | 播放中 AEC 生效；10 分鐘播放測試中，自身聲音觸發回合次數為 0。 | H |
+| REQ-VOICE-009 | 三種觸發模式共用同一輸入介面；切換不需改核心。 | R |
+| REQ-VOICE-010 | 語音層可整層停用，文字功能不受影響。 | I |
+
+## 系統（SYS）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-SYS-001 | daemon 正常結束後重啟，session 無遺失；載入時遇到被截斷的最後一行即丟棄並記 warning。 | I |
+| REQ-SYS-002 | LLM 不可達時 3 s 內給出一句明確訊息，不重試迴圈、不無聲懸置。 | I |
+| REQ-SYS-003 | 預設 log 不含音訊與工具內容本文；工具輸出中的疑似秘密在寫入 log 前遮蔽。 | U |
+| REQ-SYS-004 | 啟動 ≤2 s，否則指出缺少哪個依賴與原因。 | I |
+| REQ-SYS-005 | 啟動自檢以 `notice` 回報：server 數、工具數、失敗項、待回報事項。 | I |
+| REQ-SYS-006 | 每次 LLM 請求注入環境：時間、日期、時區、工作目錄、OS、使用者名稱。 | U |
+| REQ-SYS-007 | 每 session 統計 token 與估計費用，可由 `/whoami` 查詢。 | I |
+| REQ-SYS-008 | 設定不合法時拒絕啟動，指出鍵名；未知鍵視為錯誤。 | U |
+| REQ-SYS-009 | 前端斷線不影響任務；重連後可看到期間產生的事件摘要。 | I |
+| REQ-SYS-010 | 所有對外呼叫（LLM、MCP）有明確逾時；無任何無限等待的路徑。 | R |
+| REQ-SYS-011 | 持久資料只寫入 `.mind/`；刪除 `.mind/` 後不留下任何使用者資料。socket 與 pid 等執行期檔案放 `$XDG_RUNTIME_DIR`（未設則 `/tmp`），正常關閉時刪除。 | I |
+| REQ-SYS-012 | 不安裝 systemd unit、不寫入 `~/.local/bin`、不做自動背景啟動；CLI 連不上 daemon 時以結束碼 3 結束並印出啟動指令。 | I |
+
+## 待決與已知不足
+
+| # | 事項 | 影響 |
+| --- | --- | --- |
+| OPEN-1 | 持續監聽缺說話者辨識，無法區分使用者與電視 | REQ-VOICE-005 可能無法達標；緩解為喚醒詞或按鍵 |
+| OPEN-2 | 中英混說的第一版 TTS 只做英文 | 對中文使用者不是可用功能，屬 demo（ADR-0009） |
+| OPEN-3 | 永久記憶無人工審核，會漂移 | REQ-MEM-003 只解衝突，不解錯誤；需定期自我整理，尚未設計 |
+| OPEN-4 | 800 ms 門檻造成 790／850 ms 的體驗斷差 | 接受；以實測決定是否改為自適應 |
+| OPEN-5 | 子代理摘要的資訊損失不可稽核 | 屬 P1.1，屆時需保留子逐字稿供人工查看 |

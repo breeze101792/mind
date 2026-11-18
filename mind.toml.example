@@ -1,0 +1,45 @@
+schema_version = 1
+
+[daemon]
+socket_path = ""                 # empty = $XDG_RUNTIME_DIR/mind-<hash8>.sock
+log_level = "info"
+data_dir = ""                    # empty = .mind, relative to this file
+
+[llm]
+provider = "ollama"
+model = "qwen3:14b"
+base_url = "http://127.0.0.1:11434"
+first_token_budget_ms = 1000
+request_timeout_ms = 120000
+context_budget_tokens = 24000
+
+[narration]
+ack_threshold_ms = 800
+progress_threshold_ms = 20000
+progress_interval_ms = 60000
+report_coalesce_ms = 1500
+quiet_hours = []
+
+[permissions]
+default = "deny"
+timeout_text_ms = 120000
+timeout_voice_ms = 10000
+reask_max_per_turn = 1
+
+[tools]
+result_max_bytes = 32768
+retry_max = 2
+denial_max_per_turn = 2
+max_tool_rounds = 8
+
+[memory]
+permanent_budget_tokens = 2000
+retrieval_top_k = 8
+retrieval_max_bytes = 16384
+session_retention_days = 0
+
+[mcp.servers.shell]
+transport = "stdio"
+command = "${MIND_PYTHON}"
+args = ["-m", "mind.toolshell", "--root", "${HOME}/projects"]
+allowed_commands = ["fs_list", "fs_read", "fs_find", "grep"]

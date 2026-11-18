@@ -1,0 +1,99 @@
+# MOD-0011 `audio/`（P2）
+
+**用途**：語音的輸入與輸出。擷取、AEC、VAD、ASR、TTS，並提供三種觸發模式。
+**不得做**：不做對話邏輯；不決定播報內容（只播放 narration 給的句子）；不呼叫工具；不寫 session（由核心寫）。
+**依賴方向**：與核心以 UDS + NDJSON 通訊，**不 import 任何 core 模組**。訂閱 `narration`、`speech.*`，發布 `asr.final`、`asr.partial`、`audio.state`、`speech.interrupted`。
+**擁有的狀態**：音訊裝置、環形緩衝、模型常駐記憶體、播放佇列。生命週期 = 獨立行程。
+**可見性**：行程邊界。
+
+## 為什麼是獨立行程
+
+AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。放在 daemon 的事件迴圈會造成串流斷續，放在執行緒會與 LLM 串流搶 GIL。獨立行程也讓「語音層可整層停用」成為事實（REQ-VOICE-010）。
+
+## 管線
+
+```
+麥克風 ──► 環形緩衝 ──► AEC3（扣除播放中的參考訊號）──► VAD
+                                                          │
+                        ┌─────────────────────────────────┤
+                        ▼                                 ▼
+                 串流 ASR（partials）            端點判定（hangover）
+                        │                                 │
+                  asr.partial（只顯示）          SenseVoice 定稿
+                                                          │
+                                                     asr.final ──► 核心
+核心 ──► narration 句子 ──► 逐句切分 ──► Kokoro 串流合成 ──► 播放 ──► 環形緩衝（AEC 參考）
+```
+
+## 模型選型（依 `research/voice-agent-cpu-zh-en.md`）
+
+| 用途 | 選型 | 理由 |
+| --- | --- | --- |
+| AEC | WebRTC AEC3（`pywebrtc-audio`） | 有 Linux x86_64 wheel、釋放 GIL、100 ms 音框 622 µs |
+| VAD | Silero（ONNX，32 ms） | MIT；TEN VAD 有 Agora 競業條款 |
+| 串流 ASR | sherpa-onnx streaming Zipformer（中英雙語） | 唯一在 CPU 可用成本下提供 partials |
+| 定稿 ASR | SenseVoice-Small | 中英混說 MER 6.71%，四者最佳 |
+| TTS | Kokoro-82M | Apache-2.0、CPU RTF < 1 |
+
+## PROVIDES（協定事件）
+
+| 事件 | 方向 | 觸發 |
+| --- | --- | --- |
+| `asr.partial` | audio → core | 每個解碼週期，`stability` 由最近兩次假設是否相同決定 |
+| `asr.final` | audio → core | VAD 端點（hangover `endpoint_hangover_ms`，預設 400 ms）或按鍵放開 |
+| `audio.state` | audio → core | `idle`/`listening`/`thinking`/`speaking` |
+| `speech.interrupted` | audio → core | 播放中偵測到使用者語音且通過 AEC 判定 |
+| `narration` | core → audio | 一句要播的文字（含 `speakable`） |
+| `speech.finished` | audio → core | 一句播完，附 `utterance_id` |
+
+## 三種觸發模式
+
+| 模式 | 開回合條件 | 備註 |
+| --- | --- | --- |
+| 按鍵（PTT） | 按鍵按下開始擷取，放開即定稿 | 最可靠；不做 VAD 端點 |
+| 喚醒詞 | 偵測到喚醒詞後進入 `listening`，下一次端點成回合 | 需額外模型；誤觸率最低 |
+| 持續監聽 | VAD 端點即回合 | 使用者首要目標；需 AEC 與誤觸調校 |
+
+模式可切換，核心看到的都是 `asr.final`（`source=voice`）。
+
+## INVARIANTS
+
+1. 播放中，AEC 的遠端參考必須與實際播放樣本時間對齊（`stream_delay_ms` 由實測校正）。
+2. `asr.partial` 永不觸發回合、永不朗讀。
+3. 插話判定到停止播放 ≤ 300 ms。
+4. 朗讀只念 `spoken_text`；程式碼、表格、URL 以替代句（「我貼在畫面上」）處理。
+5. `quiet_hours` 或 `speakable=false` 時不出聲，音訊行程不得自行決定發聲。
+6. 音訊行程崩潰時，核心必須在 5 s 內偵測並降級為純文字，不阻塞回合。
+
+## 資源與延遲預算（CPU 參考機）
+
+| 階段 | 預算（p95） |
+| --- | --- |
+| VAD 端點判定 | 300–500 ms（最大單項） |
+| ASR 定稿 | 150–400 ms |
+| LLM 首字 | ≤ 1000 ms |
+| TTS 首音 | 300–700 ms |
+| **端到端** | **1.2–2.0 s**；實測 ≥2.0 s 不算失敗，但 2.0 s 是規格上限 |
+
+常駐記憶體估算：ASR 串流＋定稿約 700 MB、TTS 約 500 MB、音訊緩衝 <50 MB。
+
+## ERRORS
+
+| 碼 | 條件 | 行為 |
+| --- | --- | --- |
+| `ERR-AUD-001` | 裝置無法開啟 | 回報核心，降級純文字 |
+| `ERR-AUD-002` | 模型載入失敗 | 同上，指出缺哪個檔 |
+| `ERR-AUD-003` | 播放 underrun | 記錄，續播下一句，不重播 |
+| `ERR-AUD-004` | 行程崩潰 | 核心 5 s 內偵測，降級 |
+
+## VERIFICATION
+
+| 條款 | 方法 | 測試 |
+| --- | --- | --- |
+| 首音 ≤2.0 s | 實機（量測） | T-AUD-01 |
+| 插話 300 ms 內停 | 實機 | T-AUD-02 |
+| partial 不觸發回合 | 整合 | T-AUD-03 |
+| 電視誤觸 ≤1/30 min | 實機（錄音重放） | T-AUD-04 |
+| 自身回音零觸發 | 實機 | T-AUD-05 |
+| 崩潰降級 | 整合 | T-AUD-06 |
+| 純中文語句明確拒答 | 整合 | T-AUD-07 |
