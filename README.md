@@ -58,6 +58,8 @@ daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不�
 | `uv run pytest -m model` | 真的語音模型與 LLM，8 個 | 否 |
 | `uv run pytest -m hardware -s` | 房間回音與 AEC 量測 | **是**（約 6 秒） |
 
+**每一輪交付前必跑**：`uv run pytest -m model tests/test_conversation.py -s`。它跑三輪真實對話（記住偏好、追問、再追問），確認回合同時具備「有回答、上下文延續」；這是唯一能代表「它還像在對話」的檢查。
+
 ## 檔案位置
 
 | 內容 | 路徑 |

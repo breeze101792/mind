@@ -156,7 +156,7 @@ class AudioConfig:
     aec_delay_ms: int = 0
     tts_threads: int = 8
     asr_threads: int = 4
-    voice_max_tokens: int = 200
+    voice_max_tokens: int = 0
     tts_speaker: int = 3
     tts_speed: float = 1.0
     tts_silence_scale: float = 1.0
@@ -432,7 +432,7 @@ def load(path: Path | None = None) -> Config:
         aec_delay_ms=_int(calibration.get("delay_ms", audio.get("aec_delay_ms", 0)), "audio.aec_delay_ms"),
         tts_threads=_int(audio.get("tts_threads", 8), "audio.tts_threads"),
         asr_threads=_int(audio.get("asr_threads", 4), "audio.asr_threads"),
-        voice_max_tokens=_int(audio.get("voice_max_tokens", 200), "audio.voice_max_tokens"),
+        voice_max_tokens=_int(audio.get("voice_max_tokens", 0), "audio.voice_max_tokens"),
         tts_speaker=_int(audio.get("tts_speaker", 3), "audio.tts_speaker"),
         tts_speed=float(audio.get("tts_speed", 1.0)),
         tts_silence_scale=float(audio.get("tts_silence_scale", 1.0)),

@@ -245,7 +245,10 @@ class Agent:
         try:
             while True:
                 tool_calls_seen = None
-                max_tokens = self._cfg.audio.voice_max_tokens if request.source == "voice" else None
+                # A thinking model spends the cap on reasoning and returns an
+                # empty answer, so 0 means "no cap"; brevity is the prompt's job.
+                cap = self._cfg.audio.voice_max_tokens
+                max_tokens = cap if request.source == "voice" and cap > 0 else None
                 async for event in self._llm.stream(
                     messages, tools, cancel=context.cancel, max_tokens=max_tokens
                 ):
