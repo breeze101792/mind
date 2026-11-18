@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Set the project up from nothing. Safe to re-run: finished steps are skipped and
+# interrupted downloads resume.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+WITH_GPT=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-gpt-sovits) WITH_GPT=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+MODELS="$ROOT/.mind/models"
+DOWNLOADS="$ROOT/.mind/downloads"
+ASR_DIR="$MODELS/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+KOKORO_DIR="$MODELS/kokoro-multi-lang-v1_0"
+mkdir -p "$MODELS" "$DOWNLOADS"
+
+# Slow links are the norm here: 60 Mbps with variance. Be patient and resumable.
+# No time limit on purpose: downloads are allowed to take as long as the link needs.
+# Stop them with Ctrl-C; a rerun resumes where it stopped.
+CURL=(curl -fL -C - --retry 20 --retry-delay 5 --retry-all-errors)
+
+fetch_model() {
+  local name="$1" url="$2" target="$3"
+  if [ -d "$target" ]; then
+    echo "✓ $name already present"
+    return
+  fi
+  local archive="$DOWNLOADS/$name.tar.bz2"
+  echo "↓ $name ($(basename "$url"))"
+  "${CURL[@]}" -o "$archive" "$url"
+  echo "  extracting"
+  tar xjf "$archive" -C "$MODELS"
+  rm -f "$archive"
+  echo "✓ $name"
+}
+
+echo "== python dependencies"
+uv sync
+
+echo "== speech models"
+fetch_model sherpa-onnx-streaming-zipformer-en-2023-06-26 \
+  "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2" \
+  "$ASR_DIR"
+
+fetch_model kokoro-multi-lang-v1_0 \
+  "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2" \
+  "$KOKORO_DIR"
+
+if [ "$WITH_GPT" = "1" ]; then
+  echo "== GPT-SoVITS (optional engine)"
+  GPT="$ROOT/.mind/engines/gpt-sovits"
+  if [ ! -d "$GPT" ]; then
+    git clone --depth 1 https://github.com/RVC-Boss/GPT-SoVITS "$GPT"
+  fi
+  # The repo lives on the project mount; the venv must not. A CUDA venv is ~7 GB
+  # of many small files, and copying that over a network mount takes minutes.
+  VENV="${MIND_GPT_VENV:-$HOME/.local/share/mind/gpt-sovits-venv}"
+  if [ ! -d "$VENV" ]; then
+    uv venv "$VENV" --python 3.10
+  fi
+  # Several GB of CUDA wheels. The timeout below is a per-request stall
+  # detector, not a deadline for the whole download; nothing is killed on a clock.
+  UV_HTTP_TIMEOUT=300 UV_CONCURRENT_DOWNLOADS=1 UV_LINK_MODE=copy \
+    uv pip install --python "$VENV/bin/python" torch torchaudio \
+    --index-url https://download.pytorch.org/whl/cu128
+  if [ ! -d "$GPT/pretrained_models" ]; then
+    archive="$DOWNLOADS/pretrained_models.zip"
+    "${CURL[@]}" -o "$archive" \
+      "https://huggingface.co/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/pretrained_models.zip"
+    (cd "$GPT" && unzip -q -o "$archive")
+    rm -f "$archive"
+  fi
+  if [ ! -d "$GPT/nltk_data" ]; then
+    archive="$DOWNLOADS/nltk_data.zip"
+    "${CURL[@]}" -o "$archive" \
+      "https://huggingface.co/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/nltk_data.zip"
+    (cd "$GPT" && unzip -q -o "$archive")
+    rm -f "$archive"
+  fi
+  echo "✓ GPT-SoVITS (start it with [audio] gpt_sovits_autostart = true)"
+fi
+
+if [ ! -f "$ROOT/mind.toml" ]; then
+  cp "$ROOT/mind.toml.example" "$ROOT/mind.toml"
+  echo "✓ created mind.toml from the example"
+fi
+
+cat <<'DONE'
+
+Setup done.
+
+  uv run mind daemon            # terminal A
+  uv run mind                   # terminal B (text)
+  uv run mind-audio session     # terminal B (voice)
+
+If the microphone is in a different room than the speaker, run
+`uv run mind-audio calibrate --yes` once.
+DONE

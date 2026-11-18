@@ -4,6 +4,9 @@
 
 ## 前置
 
+> 下載不設時限。慢就慢，讓它跑完；要中止由你決定，不是計時器決定。中斷後重跑會續傳。
+
+
 ```bash
 uv sync                       # 安裝依賴
 cp mind.toml.example mind.toml  # 第一次：建立設定（mind.toml 不進版控）
