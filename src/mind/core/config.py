@@ -65,6 +65,10 @@ SECTION_KEYS: dict[str, set[str]] = {
         "gpt_sovits_prompt_lang",
         "gpt_sovits_text_lang",
         "gpt_sovits_streaming",
+        "gpt_sovits_autostart",
+        "gpt_sovits_repo",
+        "gpt_sovits_python",
+        "gpt_sovits_config",
         "trigger",
         "input_device",
         "output_device",
@@ -176,6 +180,10 @@ class AudioConfig:
     gpt_sovits_prompt_lang: str = "en"
     gpt_sovits_text_lang: str = "en"
     gpt_sovits_streaming: int = 0
+    gpt_sovits_autostart: bool = False
+    gpt_sovits_repo: str = ""
+    gpt_sovits_python: str = "python3"
+    gpt_sovits_config: str = ""
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -460,6 +468,10 @@ def load(path: Path | None = None) -> Config:
         gpt_sovits_prompt_lang=str(audio.get("gpt_sovits_prompt_lang", "en")),
         gpt_sovits_text_lang=str(audio.get("gpt_sovits_text_lang", "en")),
         gpt_sovits_streaming=_int(audio.get("gpt_sovits_streaming", 0), "audio.gpt_sovits_streaming"),
+        gpt_sovits_autostart=bool(audio.get("gpt_sovits_autostart", False)),
+        gpt_sovits_repo=str(audio.get("gpt_sovits_repo", "")),
+        gpt_sovits_python=str(audio.get("gpt_sovits_python", "python3")),
+        gpt_sovits_config=str(audio.get("gpt_sovits_config", "")),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),

@@ -78,6 +78,10 @@ gpt_sovits_prompt_text = ""
 gpt_sovits_prompt_lang = "en"
 gpt_sovits_text_lang = "en"
 gpt_sovits_streaming = 0
+gpt_sovits_autostart = false       # true: the frontend starts the server itself
+gpt_sovits_repo = ""               # path to the cloned GPT-SoVITS checkout
+gpt_sovits_python = "python3"      # interpreter inside that checkout's venv
+gpt_sovits_config = "GPT_SoVITS/configs/tts_infer.yaml"
 aec_delay_ms = 0
 trigger = "continuous"            # continuous | ptt
 input_device = ""                 # empty = ALSA default

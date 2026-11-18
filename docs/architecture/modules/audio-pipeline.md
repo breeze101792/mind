@@ -248,6 +248,8 @@ gpt_sovits_text_lang = "en"
 gpt_sovits_streaming = 0                          # 0 品質最好，3 最快
 ```
 
-**已驗證**：請求欄位、回傳 wav 解碼、缺少參考音檔時提早報錯（`tests/test_tts_gpt_sovits.py`，對本機假伺服器）。
+**由 daemon 監管啟動**（`audio/supervisor.py`）：設 `gpt_sovits_autostart = true` 與 `gpt_sovits_repo` 之後，`mind-audio session` 會自己用 `api_v2.py` 拉起引擎，等它開始回應才繼續，結束時關掉。啟動失敗會把最後 20 行輸出一起報出來，不會留下半死的行程。
+
+**已驗證**：請求欄位、回傳 wav 解碼、缺少參考音檔時提早報錯、子行程起停與健康檢查失敗時的回滾（`tests/test_tts_gpt_sovits.py`、`tests/test_audio_supervisor.py`）。
 
 **未驗證**：模型實際音質與延遲，因為權重不在這台機器上。這是唯一需要你跑一次才知道的部分。

@@ -10,10 +10,12 @@ import socket
 import time
 import sys
 import threading
+from urllib.parse import urlparse
 from pathlib import Path
 
 from ..core import config as config_module
 from .aec import EchoCanceller, ReferenceBuffer, apply_to_chunk
+from .supervisor import ManagedEngine, Supervisor
 from .devices import Speaker, microphone_frames, play, wav_frames
 from .pipeline import Utterance, VoicePipeline
 from .sanitize import sanitize_for_speech
@@ -167,12 +169,43 @@ def _calibrate(cfg, *, yes: bool, dry_run: bool) -> int:
     return 0
 
 
+def _supervise(cfg) -> Supervisor:
+    """Start an engine that runs as its own process, if the config asks for it."""
+    supervisor = Supervisor()
+    if cfg.audio.tts_engine == "gpt_sovits" and cfg.audio.gpt_sovits_autostart:
+        if not cfg.audio.gpt_sovits_repo:
+            raise SystemExit("gpt_sovits_autostart needs [audio] gpt_sovits_repo")
+        port = urlparse(cfg.audio.gpt_sovits_url).port or 9880
+        supervisor.manage(
+            ManagedEngine(
+                name="gpt_sovits",
+                command=[
+                    cfg.audio.gpt_sovits_python,
+                    "api_v2.py",
+                    "-a",
+                    "127.0.0.1",
+                    "-p",
+                    str(port),
+                    "-c",
+                    cfg.audio.gpt_sovits_config or "GPT_SoVITS/configs/tts_infer.yaml",
+                ],
+                cwd=Path(cfg.audio.gpt_sovits_repo),
+                health_url=cfg.audio.gpt_sovits_url,
+                startup_timeout_s=300,
+            )
+        )
+    return supervisor
+
+
 def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
+    supervisor = _supervise(cfg)
+    supervisor.start_all()
     try:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.connect(str(cfg.socket_path))
     except OSError:
         print("daemon 未啟動。請先另開終端執行：\n  uv run mind daemon", file=sys.stderr)
+        supervisor.stop_all()
         return 3
 
     connection.sendall(
@@ -256,6 +289,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
     finally:
         stop.set()
         connection.close()
+        supervisor.stop_all()
     return 0
 
 
