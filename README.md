@@ -1,0 +1,113 @@
+# mind
+
+本機的個人助理：中文對話、英文程式；文字介面與語音介面共用同一個常駐 daemon。設計文件在 `docs/README.md`，這份只放怎麼用。
+
+## 前置
+
+```bash
+uv sync                       # 安裝依賴
+cp mind.toml.example mind.toml  # 第一次：建立設定（mind.toml 不進版控）
+```
+
+模型放在 `.mind/models/`，不進版控：
+
+```
+.mind/models/sherpa-onnx-streaming-zipformer-en-2023-06-26   語音辨識（英文，310 MB）
+.mind/models/kokoro-multi-lang-v1_0                         語音合成
+```
+
+## 兩個終端
+
+```bash
+# 終端 A：daemon（前景執行，Ctrl-C 停止）
+uv run mind daemon
+
+# 終端 B：文字對話
+uv run mind
+
+# 終端 B（另一種）：語音對話
+uv run mind-audio session
+```
+
+daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不做自動啟動**。
+
+## 常用指令
+
+| 指令 | 用途 |
+| --- | --- |
+| `uv run mind` | 文字對話 |
+| `uv run mind daemon` | 前景執行 daemon |
+| `uv run mind status` | 設定、資料目錄、socket、模型、server 數 |
+| `uv run mind sessions` | 最近的 session 與首句 |
+| `uv run mind tools` | 已設定的 MCP server 與工具權限 |
+| `uv run mind version` | 版本 |
+| `uv run mind --json` | 事件以 JSON 逐行輸出（測試、腳本用） |
+| `uv run mind-audio session` | 語音對話（麥克風 ↔ 喇叭） |
+| `uv run mind-audio calibrate --yes` | 量測房間並寫 `.mind/calibration.toml`（會播放約 6 秒） |
+| `uv run mind-audio say "text" --out x.wav` | 只做語音合成 |
+| `uv run mind-audio transcribe x.wav` | 只做語音辨識 |
+| `uv run mind-audio listen x.wav` | 辨識並用 VAD 切成一句一句 |
+
+對話中的指令：`/exit`、`/new`、`/jobs`、`/help`；`Ctrl-C` 取消目前回合。
+
+## 測試
+
+| 指令 | 內容 | 會出聲 |
+| --- | --- | --- |
+| `uv run pytest` | 單元與整合，92 個 | 否 |
+| `uv run pytest -m model` | 真的語音模型與 LLM，8 個 | 否 |
+| `uv run pytest -m hardware -s` | 房間回音與 AEC 量測 | **是**（約 6 秒） |
+
+## 檔案位置
+
+| 內容 | 路徑 |
+| --- | --- |
+| 設定 | `./mind.toml`（`--config` 或 `$MIND_CONFIG` 可覆寫） |
+| 資料（session、記憶、筆記、索引、log） | `./.mind/` |
+| 校正結果 | `./.mind/calibration.toml`（覆蓋 `[audio]`，刪掉即恢復手寫值） |
+| socket、pid | `$XDG_RUNTIME_DIR/mind-<hash>.sock` |
+
+刪掉 `.mind/` 就等於完全移除；沒有其他殘留。
+
+## 校正
+
+喇叭、麥克風、房間都會影響判定，所以不要手調：
+
+```bash
+uv run mind-audio calibrate --yes
+```
+
+它會量噪音底、語句音量、回音延遲、語句 ERLE，然後決定：
+
+| 語句 ERLE | 插話模式 |
+| --- | --- |
+| ≥ 15 dB | `aec`：播放中照常收音 |
+| 6–15 dB | `transcript`：需要文字比對（尚未實作，目前退回半雙工） |
+| < 6 dB | `half-duplex`：播放中不收音 |
+
+## 疑難排解
+
+| 症狀 | 原因與處理 |
+| --- | --- |
+| `mind` 結束碼 3 | daemon 沒開；先跑 `uv run mind daemon` |
+| `another daemon is already listening` | 已經有一個在跑，直接用它；`uv run mind status` 看 pid |
+| daemon 完全沒輸出 | 檢查 `.mind/logs/mind.log`；啟動第一行 log 會立刻寫出 |
+| 沒有聲音 | `pactl get-default-sink`；確認音量與裝置 |
+| 開頭掉字 | 麥克風收到的語音太小；`calibrate` 的 `speech_level_rms` 低於 0.02 就是餘裕不足 |
+| 它自己插話 | 舊版行為；現在依校正結果決定，`half-duplex` 時不會 |
+| 中文回答聽不懂 | 已知限制：中文 TTS 可懂度不足，目前以英文為主 |
+
+## 目前的限制
+
+- 語音以**英文**為主；中英雙語模型在低訊噪比下會選錯語言。
+- 插話依校正結果決定，這台機器判定為 `half-duplex`，因此**播放時不能插話**。
+- 尚未實作：Silero VAD、`asr.partial` 上報 daemon、ruff／mypy。
+
+## 開發
+
+```bash
+uv run pytest -q              # 92 個
+uv run pytest -m model        # 需要本機 Ollama 與模型
+```
+
+設計與契約：`docs/README.md`。改行為前先讀它，程式與文件不一致時以文件為規格。

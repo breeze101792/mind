@@ -16,6 +16,7 @@ from mind.audio.wavfile import read_wav, write_wav
 
 pytestmark = [pytest.mark.model, pytest.mark.slow]
 
+ENGLISH = "The build finished and the tests passed."
 CHINESE = "今天天氣很好"
 ESPEAK_WAV = Path("/tmp/opencode/mind-espeak.wav")
 
@@ -43,6 +44,10 @@ def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= char <= "\u9fff" for char in text)
 
 
+def _words(text: str) -> list[str]:
+    return [word for word in text.upper().split() if word.isalpha()]
+
+
 def test_kokoro_speaks_chinese(audio_cfg, tmp_path):
     tts = KokoroTTS(Path(audio_cfg.audio.tts_model_dir))
     spoken = tts.synthesize(CHINESE)
@@ -54,8 +59,10 @@ def test_kokoro_speaks_chinese(audio_cfg, tmp_path):
 
 
 def test_tts_to_asr_roundtrip(audio_cfg, tmp_path):
+    # The ASR model is English-only by decision (ADR-0009), so the round trip is
+    # measured on English; the Chinese synthesis test above stays separate.
     tts = KokoroTTS(Path(audio_cfg.audio.tts_model_dir))
-    spoken = tts.synthesize(CHINESE)
+    spoken = tts.synthesize(ENGLISH)
     path = tmp_path / "roundtrip.wav"
     write_wav(path, spoken.samples, spoken.sample_rate)
 
@@ -67,7 +74,7 @@ def test_tts_to_asr_roundtrip(audio_cfg, tmp_path):
         asr.accept(samples[index : index + step])
     transcript = asr.finish().text
     assert transcript, "the recogniser returned nothing"
-    assert _has_cjk(transcript)
+    assert len(_words(transcript)) >= 3, transcript
 
 
 def test_espeak_speech_is_recognised(audio_cfg):
@@ -75,7 +82,7 @@ def test_espeak_speech_is_recognised(audio_cfg):
         pytest.skip("espeak-ng is not installed")
     ESPEAK_WAV.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["espeak-ng", "-v", "cmn", "-s", "150", "-w", str(ESPEAK_WAV), CHINESE],
+        ["espeak-ng", "-v", "en", "-s", "150", "-w", str(ESPEAK_WAV), ENGLISH],
         check=True,
         timeout=60,
     )
@@ -86,12 +93,12 @@ def test_espeak_speech_is_recognised(audio_cfg):
     for index in range(0, len(samples), step):
         asr.accept(samples[index : index + step])
     transcript = asr.finish().text
-    assert _has_cjk(transcript)
+    assert len(_words(transcript)) >= 3, transcript
 
 
 def test_pipeline_splits_a_real_utterance(audio_cfg, tmp_path):
     tts = KokoroTTS(Path(audio_cfg.audio.tts_model_dir))
-    spoken = tts.synthesize(CHINESE)
+    spoken = tts.synthesize(ENGLISH)
     path = tmp_path / "pipeline.wav"
     write_wav(path, spoken.samples, spoken.sample_rate)
 
@@ -118,7 +125,7 @@ def test_pipeline_splits_a_real_utterance(audio_cfg, tmp_path):
         tail = pipeline.finish()
         if tail.text:
             found.append(tail.text)
-    assert found and _has_cjk(found[0])
+    assert found and len(_words(found[0])) >= 3, found
 
 
 def test_silence_produces_no_utterance(audio_cfg):
