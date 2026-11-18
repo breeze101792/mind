@@ -190,7 +190,7 @@ class AudioConfig:
     gpt_sovits_config: str = ""
     edge_voice: str = "en-US-GuyNeural"
     edge_voice_zh: str = "zh-CN-YunxiNeural"
-    edge_rate: str = "+0%"
+    edge_rate: str = "+20%"
     edge_pitch: str = "+0Hz"
     trigger: str = "continuous"
     input_device: str = ""
@@ -482,7 +482,7 @@ def load(path: Path | None = None) -> Config:
         gpt_sovits_config=str(audio.get("gpt_sovits_config", "")),
         edge_voice=str(audio.get("edge_voice", "en-US-GuyNeural")),
         edge_voice_zh=str(audio.get("edge_voice_zh", "zh-CN-YunxiNeural")),
-        edge_rate=str(audio.get("edge_rate", "+0%")),
+        edge_rate=str(audio.get("edge_rate", "+20%")),
         edge_pitch=str(audio.get("edge_pitch", "+0Hz")),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),

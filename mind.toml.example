@@ -71,7 +71,7 @@ tts_engine = "edge"
 asr_engine = "sherpa"
 edge_voice = "en-US-GuyNeural"
 edge_voice_zh = "zh-CN-YunxiNeural"
-edge_rate = "+0%"
+edge_rate = "+20%"
 edge_pitch = "+0Hz"
 
 # Second engine, off by default. Start a GPT-SoVITS api_v2 server first, then

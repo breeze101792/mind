@@ -16,6 +16,7 @@ from pathlib import Path
 from ..core import config as config_module
 from .aec import EchoCanceller, ReferenceBuffer, apply_to_chunk
 from .supervisor import ManagedEngine, Supervisor
+from .tts_edge import CONVERT_RATE
 from .devices import Speaker, microphone_frames, play, wav_frames
 from .pipeline import Utterance, VoicePipeline
 from .sanitize import sanitize_for_speech
@@ -581,6 +582,29 @@ def _speak_loop(
             continue
         idle.clear()
         queued_at = time.monotonic()
+        if hasattr(tts, "stream") and out is None:
+            # Engines that can stream start playing after the first chunk; the
+            # gate is marked per chunk so the microphone stays closed for the
+            # whole clip without waiting for it to finish downloading.
+            streamed: list[float] = []
+            speaker_rate = None
+            for chunk in tts.stream(speakable, speed=cfg.audio.tts_speed):
+                if speaker is None:
+                    speaker = Speaker(CONVERT_RATE, device=cfg.audio.output_device)
+                    speaker_rate = CONVERT_RATE
+                speaker.write(chunk)
+                if gate is not None:
+                    gate.mark(len(chunk) / (speaker_rate or CONVERT_RATE))
+                streamed.extend(chunk)
+            synth_s = time.monotonic() - queued_at
+            if os.environ.get("MIND_AUDIO_DEBUG"):
+                print(f"\n[tts] streamed {synth_s:.2f}s for {len(streamed)/CONVERT_RATE:.2f}s audio",
+                      file=sys.stderr, flush=True)
+            if reference is not None:
+                reference.push(streamed)
+            if speech.empty():
+                idle.set()
+            continue
         spoken = tts.synthesize(speakable, speaker=cfg.audio.tts_speaker, speed=cfg.audio.tts_speed)
         synth_s = time.monotonic() - queued_at
         if os.environ.get("MIND_AUDIO_DEBUG"):

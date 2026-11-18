@@ -52,6 +52,62 @@ class EdgeTTS:
     def warmup(self) -> None:
         return None
 
+    def stream(self, text: str, *, speed: float = 1.0):
+        """Yield samples as they arrive instead of waiting for the whole clip.
+
+        The mp3 is piped straight into ffmpeg and the PCM is read back in
+        chunks, so playback can start after the first few hundred milliseconds
+        rather than after the full sentence has been downloaded and decoded.
+        """
+        import subprocess
+        import threading
+
+        rate = self._rate if speed == 1.0 else f"{(speed - 1.0) * 100:+.0f}%"
+        voice = self._voice_zh if any("\u4e00" <= ch <= "\u9fff" for ch in text) else self._voice
+        decoder = subprocess.Popen(
+            ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-f", "s16le", "-ar", str(CONVERT_RATE),
+             "-ac", "1", "pipe:1"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert decoder.stdin is not None and decoder.stdout is not None
+
+        async def feed() -> None:
+            import edge_tts
+
+            communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=self._pitch)
+            try:
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio" and chunk.get("data"):
+                        decoder.stdin.write(chunk["data"])
+                        decoder.stdin.flush()
+            finally:
+                try:
+                    decoder.stdin.close()
+                except OSError:
+                    pass
+
+        def run_feed() -> None:
+            try:
+                asyncio.run(feed())
+            except Exception:
+                pass
+
+        feeder = threading.Thread(target=run_feed, daemon=True)
+        feeder.start()
+        try:
+            while True:
+                raw = decoder.stdout.read(8192)
+                if not raw:
+                    break
+                samples = [value / 32768.0 for value in _decode16(raw)]
+                if samples:
+                    yield samples
+        finally:
+            decoder.stdout.close()
+            decoder.wait(timeout=10)
+            feeder.join(timeout=2)
+
     def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Spoken:
         rate = self._rate if speed == 1.0 else f"{(speed - 1.0) * 100:+.0f}%"
         # One fixed voice cannot read both scripts: an English voice mangles CJK.
@@ -83,3 +139,14 @@ class EdgeTTS:
             check=True,
             timeout=60,
         )
+
+
+def _decode16(raw: bytes):
+    import array
+    import sys
+
+    values = array.array("h")
+    values.frombytes(raw[: len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        values.byteswap()
+    return values
