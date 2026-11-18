@@ -17,7 +17,7 @@ VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 ALLOWED_ACTIONS = ("allow", "ask", "deny")
 TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
-TOP_KEYS = {"schema_version", "daemon", "llm", "narration", "permissions", "tools", "memory", "mcp", "voice"}
+TOP_KEYS = {"schema_version", "daemon", "llm", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice"}
 SECTION_KEYS: dict[str, set[str]] = {
     "daemon": {"socket_path", "log_level", "data_dir"},
     "llm": {
@@ -38,6 +38,20 @@ SECTION_KEYS: dict[str, set[str]] = {
     "permissions": {"default", "timeout_text_ms", "timeout_voice_ms", "reask_max_per_turn", "rules"},
     "tools": {"result_max_bytes", "retry_max", "denial_max_per_turn", "max_tool_rounds"},
     "subagent": {"max_steps", "timeout_ms", "token_budget"},
+    "audio": {
+        "enabled",
+        "asr_model_dir",
+        "tts_model_dir",
+        "sample_rate",
+        "frame_ms",
+        "vad_threshold",
+        "end_silence_ms",
+        "min_speech_ms",
+        "trigger",
+        "input_device",
+        "output_device",
+        "quiet_hours",
+    },
     "memory": {
         "permanent_budget_tokens",
         "retrieval_top_k",
@@ -117,6 +131,22 @@ class SubagentConfig:
 
 
 @dataclass(frozen=True)
+class AudioConfig:
+    enabled: bool = False
+    asr_model_dir: str = ""
+    tts_model_dir: str = ""
+    sample_rate: int = 16000
+    frame_ms: int = 32
+    vad_threshold: float = 0.02
+    end_silence_ms: int = 500
+    min_speech_ms: int = 200
+    trigger: str = "continuous"
+    input_device: str = ""
+    output_device: str = ""
+    quiet_hours: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class MemoryConfig:
     permanent_budget_tokens: int = 2000
     retrieval_top_k: int = 8
@@ -146,6 +176,7 @@ class Config:
     permissions: PermissionsConfig
     tools: ToolsConfig
     subagent: SubagentConfig
+    audio: AudioConfig
     memory: MemoryConfig
     servers: tuple[ServerConfig, ...]
 
@@ -305,6 +336,7 @@ def load(path: Path | None = None) -> Config:
     permissions = raw.get("permissions", {})
     tools = raw.get("tools", {})
     subagent = raw.get("subagent", {})
+    audio = raw.get("audio", {})
     memory = raw.get("memory", {})
 
     data_dir = _resolve(base, daemon.get("data_dir") or ".mind", "daemon.data_dir")
@@ -367,6 +399,24 @@ def load(path: Path | None = None) -> Config:
         ),
         permissions=permissions_cfg,
         tools=tools_cfg,
+        audio=AudioConfig(
+            enabled=bool(audio.get("enabled", False)),
+            asr_model_dir=str(_resolve(base, audio.get("asr_model_dir", ""), "audio.asr_model_dir"))
+            if audio.get("asr_model_dir")
+            else "",
+            tts_model_dir=str(_resolve(base, audio.get("tts_model_dir", ""), "audio.tts_model_dir"))
+            if audio.get("tts_model_dir")
+            else "",
+            sample_rate=_int(audio.get("sample_rate", 16000), "audio.sample_rate"),
+            frame_ms=_int(audio.get("frame_ms", 32), "audio.frame_ms"),
+            vad_threshold=float(audio.get("vad_threshold", 0.02)),
+            end_silence_ms=_int(audio.get("end_silence_ms", 500), "audio.end_silence_ms"),
+            min_speech_ms=_int(audio.get("min_speech_ms", 200), "audio.min_speech_ms"),
+            trigger=str(audio.get("trigger", "continuous")),
+            input_device=str(audio.get("input_device", "")),
+            output_device=str(audio.get("output_device", "")),
+            quiet_hours=tuple(audio.get("quiet_hours", [])),
+        ),
         memory=MemoryConfig(
             permanent_budget_tokens=_int(memory.get("permanent_budget_tokens", 2000), "memory.permanent_budget_tokens"),
             retrieval_top_k=_int(memory.get("retrieval_top_k", 8), "memory.retrieval_top_k"),

@@ -48,3 +48,16 @@ transport = "stdio"
 command = "${MIND_PYTHON}"
 args = ["-m", "mind.toolshell", "--root", "${HOME}/projects"]
 allowed_commands = ["fs_list", "fs_read", "fs_find", "grep"]
+
+[audio]
+enabled = false                   # P2; needs the models below and a microphone
+asr_model_dir = ".mind/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+tts_model_dir = ".mind/models/kokoro-multi-lang-v1_0"
+sample_rate = 16000
+frame_ms = 32
+vad_threshold = 0.02
+end_silence_ms = 500
+min_speech_ms = 200
+trigger = "continuous"            # continuous | ptt
+input_device = ""                 # empty = ALSA default
+output_device = ""

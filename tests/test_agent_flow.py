@@ -158,3 +158,21 @@ async def test_long_job_speaks_one_progress_line(cfg, mcp_server):
         event for event in events if event.type == "narration" and event.payload.get("kind") == "progress"
     ]
     assert 1 <= len(progress) <= 2
+
+
+async def test_budget_exhaustion_still_says_something(cfg, mcp_server):
+    from mind.core.llm.mock import MockProvider
+
+    looping = MockProvider([Script([ScriptToolCall("t.echo", {"x": "1"})])])
+    async with agent_stack(cfg, mcp_server, provider=looping) as stack:
+        collecting = asyncio.create_task(
+            _collect(stack.bus, "s9", lambda event: event.type == "turn.end")
+        )
+        await asyncio.sleep(0)
+        await stack.agent.handle_input(text="loop", source="voice", session_id="s9")
+        events = await collecting
+
+    end = next(event for event in events if event.type == "turn.end")
+    assert end.payload["reason"] == "budget"
+    assistant = next(event for event in events if event.type == "assistant.end")
+    assert assistant.payload["spoken_text"].strip()

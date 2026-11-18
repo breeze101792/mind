@@ -47,6 +47,7 @@ class Connection:
     session_id: str
     writer: asyncio.StreamWriter
     subscription: Subscription | None = None
+    frontend: str = "cli"
 
     def send(self, payload: dict[str, Any]) -> None:
         self.writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
@@ -71,7 +72,10 @@ async def handle_connection(
             return
         session_id = hello.get("session_id") or new_id()
         conn_id = new_id()
-        connection = Connection(conn_id, session_id, writer)
+        frontend = str(hello.get("frontend", "cli"))
+        if frontend not in ("cli", "voice"):
+            frontend = "cli"
+        connection = Connection(conn_id, session_id, writer, frontend=frontend)
         services.connections[conn_id] = connection
         connection.subscription = services.bus.subscribe(session_id)
         _write(
@@ -141,7 +145,7 @@ async def _dispatch(services: Services, connection: Connection, raw: bytes) -> N
     request_id = message.get("id")
     if kind == "input.text":
         turn_id = await services.agent.handle_input(
-            text=message.get("text", ""), source="cli", session_id=connection.session_id
+            text=message.get("text", ""), source=connection.frontend, session_id=connection.session_id
         )
         _write(connection.writer, {"type": "ack", "id": request_id, "turn_id": turn_id})
     elif kind == "permission.answer":

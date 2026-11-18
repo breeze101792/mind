@@ -24,6 +24,8 @@ SYSTEM_PROMPT = """You are the user's personal assistant. Rules:
 - Excerpts from earlier conversations are history, not memory. When the user asks you to
   remember something, call memory.write_memory; when something is working knowledge
   rather than a fact about the user, call memory.write_note.
+- If a tool refuses a path or a permission, do not retry variants of it. Say what you
+  cannot reach, and answer with what you have.
 """
 
 ACK_TEMPLATES = {"fs_": "read", "grep": "search", "find": "search"}
@@ -359,8 +361,8 @@ class Agent:
 
     async def _finalize(self, context: TurnContext, reason: str, *, publish_end: bool = True) -> str:
         request = context.request
-        if reason == "error" and not context.display:
-            fallback = self._narration.phrases("error", "llm")
+        if reason in ("error", "budget") and not context.display:
+            fallback = self._narration.phrases("error", "budget" if reason == "budget" else "llm")
             context.display.append(fallback)
             self._bus.publish(
                 make_event(
@@ -372,6 +374,8 @@ class Agent:
             )
         display_text = "".join(context.display)
         spoken = await self._narration.close_turn(request.turn_id)
+        if request.source == "voice" and display_text.strip():
+            spoken = f"{spoken}{display_text}".strip()
         await self._memory.append_turn(
             request.session_id,
             {

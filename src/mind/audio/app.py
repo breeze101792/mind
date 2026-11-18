@@ -1,0 +1,293 @@
+"""Voice frontend: microphone in, speech out, daemon in between."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import queue
+import socket
+import sys
+import threading
+from pathlib import Path
+
+from ..core import config as config_module
+from .devices import microphone_frames, play, wav_frames
+from .pipeline import Utterance, VoicePipeline
+from .sanitize import sanitize_for_speech
+from .vad import EnergyVad
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mind-audio", description="voice frontend")
+    parser.add_argument("--config", type=Path, default=None)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    say = sub.add_parser("say", help="synthesize text to a wav file")
+    say.add_argument("text")
+    say.add_argument("--out", type=Path, required=True)
+    say.add_argument("--speed", type=float, default=1.0)
+
+    transcribe = sub.add_parser("transcribe", help="run streaming ASR over a wav file")
+    transcribe.add_argument("wav", type=Path)
+
+    listen = sub.add_parser("listen", help="VAD plus ASR over a wav file, one line per utterance")
+    listen.add_argument("wav", type=Path)
+    listen.add_argument("--realtime", action="store_true")
+
+    session = sub.add_parser("session", help="talk to the daemon through the microphone and speakers")
+    session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone")
+    session.add_argument("--out", type=Path, default=None, help="write spoken answers here instead of playing")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        cfg = config_module.load(args.config)
+    except config_module.ConfigError as exc:
+        print(f"{exc.code} {exc.field}: {exc.reason}", file=sys.stderr)
+        return 4
+    if not cfg.audio.enabled and args.command != "say":
+        print("audio is disabled in mind.toml: set [audio] enabled = true", file=sys.stderr)
+        return 4
+
+    if args.command == "say":
+        return _say(cfg, args)
+    if args.command == "transcribe":
+        return _transcribe(cfg, args.wav)
+    if args.command == "listen":
+        return _listen(cfg, args.wav, args.realtime)
+    return _session(cfg, args.wav, args.out)
+
+
+def _tts(cfg):
+    from .tts import KokoroTTS
+
+    return KokoroTTS(Path(cfg.audio.tts_model_dir))
+
+
+def _asr(cfg):
+    from .asr import StreamingASR
+
+    return StreamingASR(Path(cfg.audio.asr_model_dir), sample_rate=cfg.audio.sample_rate)
+
+
+def _say(cfg, args) -> int:
+    from .wavfile import duration_s, rms, write_wav
+
+    spoken = _tts(cfg).synthesize(args.text, speed=args.speed)
+    write_wav(args.out, spoken.samples, spoken.sample_rate)
+    print(
+        f"wrote {args.out} · {duration_s(spoken.samples, spoken.sample_rate):.2f}s "
+        f"@ {spoken.sample_rate} Hz · rms {rms(spoken.samples):.3f}"
+    )
+    return 0
+
+
+def _transcribe(cfg, path: Path) -> int:
+    from .wavfile import read_wav
+
+    asr = _asr(cfg)
+    frame = int(cfg.audio.sample_rate * cfg.audio.frame_ms / 1000)
+    asr.start()
+    for chunk in wav_frames(path, frame, realtime=False, rate=cfg.audio.sample_rate):
+        asr.accept(chunk)
+    transcript = asr.finish()
+    print(transcript.text)
+    return 0 if transcript.text else 1
+
+
+def _listen(cfg, path: Path, realtime: bool) -> int:
+    vad = EnergyVad(
+        sample_rate=cfg.audio.sample_rate,
+        frame_ms=cfg.audio.frame_ms,
+        threshold=cfg.audio.vad_threshold,
+        end_silence_ms=cfg.audio.end_silence_ms,
+        min_speech_ms=cfg.audio.min_speech_ms,
+    )
+    pipeline = VoicePipeline(
+        vad=vad,
+        asr=_asr(cfg),
+        on_partial=lambda text: print(f"\r… {text}", end="", file=sys.stderr),
+        trigger="continuous",
+    )
+    count = 0
+    for chunk in wav_frames(path, vad.frame_samples, realtime=realtime, rate=cfg.audio.sample_rate):
+        utter = pipeline.feed(chunk)
+        if utter is not None and utter.text:
+            count += 1
+            print(utter.text)
+    if pipeline.capturing:
+        tail = pipeline.finish()
+        if tail.text:
+            count += 1
+            print(tail.text)
+    return 0 if count else 1
+
+
+def _session(cfg, wav: Path | None = None, out: Path | None = None) -> int:
+    try:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.connect(str(cfg.socket_path))
+    except OSError:
+        print("daemon 未啟動。請先另開終端執行：\n  uv run mind daemon", file=sys.stderr)
+        return 3
+
+    connection.sendall(
+        (
+            json.dumps(
+                {
+                    "type": "hello",
+                    "protocol": 1,
+                    "client": "mind-audio",
+                    "frontend": "voice",
+                    "session_id": None,
+                    "mode": "interactive",
+                }
+            )
+            + "\n"
+        ).encode()
+    )
+
+    speech: "queue.Queue[str]" = queue.Queue()
+    stop = threading.Event()
+    finished = threading.Event()
+    idle = threading.Event()
+    idle.set()
+    threading.Thread(target=_read_events, args=(connection, speech, stop, finished), daemon=True).start()
+    threading.Thread(target=_speak_loop, args=(cfg, speech, stop, idle, out), daemon=True).start()
+
+    vad = EnergyVad(
+        sample_rate=cfg.audio.sample_rate,
+        frame_ms=cfg.audio.frame_ms,
+        threshold=cfg.audio.vad_threshold,
+        end_silence_ms=cfg.audio.end_silence_ms,
+        min_speech_ms=cfg.audio.min_speech_ms,
+    )
+    pipeline = VoicePipeline(
+        vad=vad,
+        asr=_asr(cfg),
+        on_partial=lambda text: print(f"\r… {text}", end="", file=sys.stderr),
+        trigger=cfg.audio.trigger,
+    )
+    if wav is not None:
+        stream = wav_frames(wav, vad.frame_samples, realtime=False, rate=cfg.audio.sample_rate)
+    else:
+        stream = microphone_frames(
+            rate=cfg.audio.sample_rate,
+            frame_samples=vad.frame_samples,
+            device=cfg.audio.input_device,
+        )
+    try:
+        for chunk in stream:
+            utter = pipeline.feed(chunk)
+            if utter is not None and utter.text:
+                _send_input(connection, utter)
+        if pipeline.capturing:
+            utter = pipeline.finish()
+            if utter.text:
+                _send_input(connection, utter)
+        if wav is not None:
+            finished.wait(timeout=cfg.llm.request_timeout_ms / 1000)
+            _drain(speech, idle, timeout_s=90)
+    except KeyboardInterrupt:
+        if pipeline.capturing:
+            utter = pipeline.finish()
+            if utter.text:
+                _send_input(connection, utter)
+    finally:
+        stop.set()
+        connection.close()
+    return 0
+
+
+def _drain(speech: "queue.Queue[str]", idle: threading.Event, *, timeout_s: float) -> None:
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if speech.empty() and idle.is_set():
+            return
+        time.sleep(0.1)
+
+
+def _send_input(connection: socket.socket, utter: Utterance) -> None:
+    print(utter.text)
+    connection.sendall(
+        (json.dumps({"type": "input.text", "id": "audio", "text": utter.text, "source": "voice"}) + "\n").encode()
+    )
+
+
+def _read_events(
+    connection: socket.socket,
+    speech: "queue.Queue[str]",
+    stop: threading.Event,
+    finished: threading.Event,
+) -> None:
+    buffer = b""
+    while not stop.is_set():
+        try:
+            chunk = connection.recv(65536)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buffer += chunk
+        while b"\n" in buffer:
+            line, buffer = buffer.split(b"\n", 1)
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = event.get("type")
+            if kind == "narration" and event.get("speakable", False):
+                if event.get("text"):
+                    speech.put(event["text"])
+            elif kind == "assistant.end":
+                spoken = event.get("spoken_text") or ""
+                if spoken.strip():
+                    speech.put(spoken)
+            elif kind == "job.report" and event.get("text"):
+                speech.put(event["text"])
+            elif kind == "turn.end" and event.get("reason") != "suspended":
+                # A suspended turn is normal here: the answer arrives later as a report.
+                finished.set()
+
+
+def _speak_loop(
+    cfg,
+    speech: "queue.Queue[str]",
+    stop: threading.Event,
+    idle: threading.Event,
+    out: Path | None = None,
+) -> None:
+    from .wavfile import write_wav
+
+    tts = _tts(cfg)
+    index = 0
+    while not stop.is_set():
+        try:
+            text = speech.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        speakable = sanitize_for_speech(text)
+        if not speakable:
+            idle.set()
+            continue
+        idle.clear()
+        spoken = tts.synthesize(speakable)
+        if out is not None:
+            path = out.with_name(f"{out.stem}-{index}{out.suffix or '.wav'}")
+            write_wav(path, spoken.samples, spoken.sample_rate)
+            print(f"spoke -> {path}", file=sys.stderr)
+            index += 1
+        else:
+            play(spoken.samples, spoken.sample_rate, device=cfg.audio.output_device)
+        if speech.empty():
+            idle.set()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

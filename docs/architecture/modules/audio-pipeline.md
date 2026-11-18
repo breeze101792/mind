@@ -97,3 +97,40 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 自身回音零觸發 | 實機 | T-AUD-05 |
 | 崩潰降級 | 整合 | T-AUD-06 |
 | 純中文語句明確拒答 | 整合 | T-AUD-07 |
+
+## 實作狀態（2026-11-18）
+
+已實作，可獨立測試：
+
+| 元件 | 檔案 | 狀態 |
+| --- | --- | --- |
+| 音框與時間基準 | `audio/wavfile.py`、`audio/devices.py` | 完成：wav 讀寫、線性重取樣、`arecord`／`aplay` 子行程 |
+| VAD | `audio/vad.py` | **能量式**，自適應噪聲底、hangover、最短語音長度 |
+| 端點與觸發 | `audio/pipeline.py` | 完成：`continuous` 與 `ptt` 共用同一條管線 |
+| 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`，逐段解碼、partials、定稿 |
+| TTS | `audio/tts.py` | sherpa-onnx `OfflineTts`（Kokoro） |
+| 前端 | `audio/app.py` | `say`、`transcribe`、`listen`、`session`（麥克風→daemon→喇叭） |
+
+**與設計的差異，以及原因**
+
+1. **VAD 是能量式，不是 Silero**。先讓端點邏輯可測；Silero 需要 onnxruntime 與模型，等誤觸率實測不足再換。`REQ-VOICE-005` 目前視為未驗證。
+2. **沒有 AEC**。`session` 在播放時仍在收音，自己會聽到自己。設計要求的 AEC3（`pywebrtc-audio`）尚未接入，因此 `REQ-VOICE-008` 未驗證，插話也不可靠。
+3. **ASR 單趟，不是雙趟**。只用串流 Zipformer（partials＋定稿），SenseVoice 的第二趟定稿尚未接入；`REQ-VOICE-*` 的準確率數字因此以 Zipformer 為準。
+4. **partials 只在本機顯示**，不送給 daemon。`asr.partial` 事件尚未實作；語音前端目前只有自己看得到中間結果。
+5. **模型放在 `.mind/models/`**（gitignored），是可重新下載的資料，不在設計文件的持久資料清單內。
+
+**可自行驗證的部分**（不需麥克風）：`pytest -m model` 會用 Kokoro 合成中文、寫成 wav、再交給串流 ASR 辨識；也會用 `espeak-ng` 產生另一組語音做交叉驗證。這是目前唯一不靠人耳的端到端證明。
+
+**實測（2026-11-18，本機 CPU）**
+
+| 項目 | 結果 |
+| --- | --- |
+| Kokoro 中文合成 | 3.59 s 音訊，載入＋合成 2.85 s |
+| 串流 ASR | 3.59 s 音訊 1.10 s 解完（約 3.3× 實時） |
+| TTS→ASR 往返 | 「今天天氣很好，我們開始吧」→「今天天气很好我们开」，句尾截斷 |
+| 完整 daemon 迴路（wav 進、wav 出） | 11 s，包含模型、工具、合成 |
+| Kokoro 中文長句 | **可懂度不足**：含路徑、清單、英數混排的長回答，回譯幾乎不可讀。短句可懂 |
+
+品質問題與設計預期一致（`research/voice-agent-cpu-zh-en.md` §2 找不到 Kokoro 中文的可引用數字）。改善方向：換中文 TTS、或先把回答改寫成短句（`audio/sanitize.py` 已做第一層）。
+
+**還缺的三件事**：AEC（`REQ-VOICE-008`）、Silero VAD（`REQ-VOICE-005`）、`asr.partial` 上報 daemon（目前只在本機顯示）。
