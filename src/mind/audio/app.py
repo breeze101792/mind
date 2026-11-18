@@ -302,15 +302,26 @@ def _read_events(
             except json.JSONDecodeError:
                 continue
             kind = event.get("type")
-            if kind == "narration" and event.get("speakable", False):
-                if event.get("text"):
-                    speech.put(event["text"])
+            if kind == "narration":
+                text = event.get("text") or ""
+                if text.strip():
+                    print(f"mind › {text}", flush=True)
+                    if event.get("speakable", False):
+                        speech.put(text)
             elif kind == "assistant.end":
-                spoken = event.get("spoken_text") or ""
-                if spoken.strip():
-                    speech.put(spoken)
-            elif kind == "job.report" and event.get("text"):
-                speech.put(event["text"])
+                # The report turn prints its text through job.report instead, so
+                # the answer is not shown twice.
+                if event.get("kind") == "report":
+                    continue
+                answer = event.get("display_text") or ""
+                if answer.strip():
+                    print(f"mind › {answer}", flush=True)
+                    speech.put(answer)
+            elif kind == "job.report":
+                text = event.get("text") or ""
+                if text.strip():
+                    print(f"mind › {text}", flush=True)
+                    speech.put(text)
             elif kind == "turn.end" and event.get("reason") != "suspended":
                 # A suspended turn is normal here: the answer arrives later as a report.
                 finished.set()
