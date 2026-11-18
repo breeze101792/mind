@@ -148,7 +148,7 @@ class Agent:
                     )
                 )
 
-    def _build_messages(self, request: TurnRequest) -> list[Message]:
+    async def _build_messages(self, request: TurnRequest) -> list[Message]:
         memory_block = self._memory.load_permanent()
         context: list[Message] = [{"role": "system", "content": SYSTEM_PROMPT}]
         context.append(
@@ -162,6 +162,9 @@ class Agent:
         )
         if memory_block:
             context.append({"role": "system", "content": f"Permanent memory:\n{memory_block}"})
+        retrieved = await self._retrieve(request)
+        if retrieved:
+            context.append({"role": "system", "content": retrieved})
         context.extend(self._memory.load_recent(request.session_id, 40))
         if request.kind == "user":
             context.append({"role": "user", "content": request.text})
@@ -175,6 +178,27 @@ class Agent:
                 }
             )
         return context
+
+    async def _retrieve(self, request: TurnRequest) -> str:
+        query = request.text
+        if request.kind == "report":
+            query = " ".join(
+                job.title for job_id in request.job_ids if (job := self._jobs.get(job_id)) is not None
+            )
+        if not query.strip():
+            return ""
+        passages = await asyncio.to_thread(self._memory.search, query)
+        lines: list[str] = []
+        used = 0
+        for passage in passages:
+            line = f"[{passage.doc_id}] {passage.snippet}"
+            used += len(line.encode())
+            if used > self._cfg.memory.retrieval_max_bytes:
+                break
+            lines.append(line)
+        if not lines:
+            return ""
+        return "Relevant memory. Cite the id when you rely on it:\n" + "\n".join(lines)
 
     def _report_payload(self, job_ids: list[str]) -> str:
         chunks = []
@@ -194,7 +218,11 @@ class Agent:
         self._bus.publish(
             make_event("turn.start", session_id=request.session_id, turn_id=request.turn_id, kind=request.kind)
         )
-        messages = self._build_messages(request)
+        await self._memory.append_turn(
+            request.session_id,
+            {"role": "user", "ts": now_iso(), "text": request.text, "source": request.source},
+        )
+        messages = await self._build_messages(request)
         tools = self._gateway.tool_specs_for_model(request.turn_id)
         reason = "complete"
         try:
@@ -295,7 +323,7 @@ class Agent:
             make_event("turn.start", session_id=request.session_id, turn_id=request.turn_id, kind=request.kind)
         )
         reason = "complete"
-        messages = self._build_messages(request)
+        messages = await self._build_messages(request)
         try:
             async for event in self._llm.stream(messages, None, cancel=context.cancel):
                 if isinstance(event, TextDelta):

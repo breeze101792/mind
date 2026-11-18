@@ -35,7 +35,7 @@ async def gateway_stack(cfg, server):
 
 
 @asynccontextmanager
-async def agent_stack(cfg, server, scripts):
+async def agent_stack(cfg, server, scripts=None, provider=None):
     bus = EventBus()
     memory = Memory(cfg)
     memory.ensure_layout()
@@ -47,7 +47,7 @@ async def agent_stack(cfg, server, scripts):
         agent = Agent(
             cfg,
             bus,
-            MockProvider(scripts),
+            provider or MockProvider(scripts),
             gateway,
             jobs,
             narration,

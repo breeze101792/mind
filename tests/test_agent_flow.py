@@ -81,3 +81,36 @@ async def test_suspended_record_contains_ack(cfg, mcp_server):
         records = (cfg.data_dir / "sessions" / "s4.jsonl").read_text(encoding="utf-8")
         assert '"spoken_text":"' in records
         assert '"reason":"suspended"' in records
+
+
+async def test_user_turn_is_persisted_before_the_answer(cfg, mcp_server):
+    async with agent_stack(cfg, mcp_server, [Script(["ok"])]) as stack:
+        collecting = asyncio.create_task(
+            _collect(stack.bus, "s5", lambda event: event.type == "turn.end")
+        )
+        await asyncio.sleep(0)
+        await stack.agent.handle_input(text="remember this", source="cli", session_id="s5")
+        await collecting
+        records = (cfg.data_dir / "sessions" / "s5.jsonl").read_text(encoding="utf-8").splitlines()
+        assert '"role":"user"' in records[0]
+        assert '"role":"assistant"' in records[-1]
+
+
+async def test_retrieved_memory_reaches_the_model(cfg, mcp_server):
+    from mind.core.llm.mock import MockProvider
+
+    provider = MockProvider([Script(["noted"])])
+    async with agent_stack(cfg, mcp_server, provider=provider) as stack:
+        stack.memory.write_note("tools", "編輯器", "使用者固定用 neovim。")
+        collecting = asyncio.create_task(
+            _collect(stack.bus, "s6", lambda event: event.type == "turn.end")
+        )
+        await asyncio.sleep(0)
+        await stack.agent.handle_input(text="我的編輯器是什麼", source="cli", session_id="s6")
+        await collecting
+
+    first_call = provider.calls[0]
+    memory_blocks = [m["content"] for m in first_call if m["role"] == "system"]
+    assert any("Relevant memory" in block for block in memory_blocks)
+    assert any("neovim" in block for block in memory_blocks)
+    assert any("note:tools" in block for block in memory_blocks)

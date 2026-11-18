@@ -118,12 +118,16 @@ async def handle_connection(
 
 
 async def _pump(connection: Connection) -> None:
-    assert connection.subscription is not None
     while True:
-        try:
-            event = await connection.subscription.next_event()
-        except SubscriptionClosed:
+        subscription = connection.subscription
+        if subscription is None:
             return
+        try:
+            event = await subscription.next_event()
+        except SubscriptionClosed:
+            if connection.subscription is subscription:
+                return
+            continue
         connection.send(envelope(event))
 
 
@@ -150,10 +154,11 @@ async def _dispatch(services: Services, connection: Connection, raw: bytes) -> N
     elif kind == "job.cancel":
         await services.jobs.cancel(message.get("job_id", ""), reason="user")
     elif kind == "session.new":
+        previous = connection.subscription
         connection.session_id = new_id()
-        if connection.subscription:
-            services.bus.unsubscribe(connection.subscription)
         connection.subscription = services.bus.subscribe(connection.session_id)
+        if previous is not None:
+            services.bus.unsubscribe(previous)
         _write(connection.writer, {"type": "ack", "id": request_id, "session_id": connection.session_id})
     elif kind == "ping":
         _write(connection.writer, {"type": "pong", "id": request_id})

@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 from ..config import Config
 from ..llm.base import Message
+from .index import DocRecord, Index, Passage
 
 SCHEMA_VERSION = 1
 ID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -31,10 +32,15 @@ class Memory:
     def __init__(self, cfg: Config) -> None:
         self._cfg = cfg
         self._root = cfg.data_dir
+        self._index = Index(self._root / "index.db")
 
     def ensure_layout(self) -> None:
         for name in ("sessions", "memory/permanent", "notes", "audit", "jobs", "outbox", "logs"):
             (self._root / name).mkdir(parents=True, exist_ok=True)
+        self._index.ensure()
+
+    def close(self) -> None:
+        self._index.close()
 
     def session_path(self, session_id: str) -> Path:
         return self._root / "sessions" / f"{session_id}.jsonl"
@@ -48,6 +54,9 @@ class Memory:
         line = _dumps(record) + "\n"
         with path.open("a", encoding="utf-8") as handle:
             handle.write(line)
+        indexed = _indexable(session_id, seq, record)
+        if indexed is not None:
+            self._index.upsert(indexed)
         return seq
 
     def _last_seq(self, path: Path) -> int:
@@ -128,6 +137,17 @@ class Memory:
             "",
         ]
         path.write_text("\n".join(front), encoding="utf-8")
+        self._index.upsert(
+            DocRecord(
+                doc_id=f"mem:{memory_id}",
+                kind="memory",
+                ref=str(path.name),
+                session_id=source_session,
+                ts=stamp,
+                title=f"{kind} {' '.join(tags)}".strip(),
+                body=body.strip(),
+            )
+        )
         return memory_id
 
     def load_permanent(self) -> str:
@@ -138,6 +158,58 @@ class Memory:
         for path in sorted(directory.glob("*.md")):
             chunks.append(path.read_text(encoding="utf-8"))
         return "\n\n".join(chunks).strip()
+
+    def search(self, query: str, *, top_k: int | None = None, kinds: set[str] | None = None) -> list[Passage]:
+        return self._index.search(
+            query, top_k=top_k or self._cfg.memory.retrieval_top_k, kinds=kinds
+        )
+
+    def write_note(self, slug: str, title: str, body: str) -> None:
+        self.ensure_layout()
+        directory = self._root / "notes"
+        path = directory / f"{slug}.md"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        path.write_text(
+            "\n".join(
+                ["---", f"schema_version: {SCHEMA_VERSION}", f"title: {title}", f"updated: {stamp}", "---", "", body, ""]
+            ),
+            encoding="utf-8",
+        )
+        self._index.upsert(
+            DocRecord(f"note:{slug}", "note", str(path.name), None, stamp, title, body)
+        )
+
+    def delete_note(self, slug: str) -> None:
+        path = self._root / "notes" / f"{slug}.md"
+        if not path.exists():
+            return
+        trash = self._root / "notes" / ".trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        path.replace(trash / path.name)
+        self._index.delete(f"note:{slug}")
+
+    def rebuild_index(self) -> int:
+        records: list[DocRecord] = []
+        sessions = self._root / "sessions"
+        if sessions.exists():
+            for path in sorted(sessions.glob("*.jsonl")):
+                for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        record = _loads(line)
+                    except Exception:
+                        continue
+                    indexed = _indexable(path.stem, int(record.get("seq", 0)), record)
+                    if indexed is not None:
+                        records.append(indexed)
+        for path in sorted((self._root / "memory" / "permanent").glob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            memory_id = path.name.split("-", 1)[0]
+            body = text.split("---", 2)[-1].strip()
+            records.append(DocRecord(f"mem:{memory_id}", "memory", path.name, None, "", path.stem, body))
+        for path in sorted((self._root / "notes").glob("*.md")):
+            slug = path.stem
+            records.append(DocRecord(f"note:{slug}", "note", path.name, None, "", slug, path.read_text(encoding="utf-8")))
+        return self._index.rebuild(records)
 
     def _next_memory_number(self) -> int:
         directory = self._root / "memory" / "permanent"
@@ -172,6 +244,22 @@ def _read_tail(path: Path) -> str:
             handle.readline()
         data = handle.read()
     return data.decode("utf-8", errors="replace")
+
+
+def _indexable(session_id: str, seq: int, record: dict[str, Any]) -> DocRecord | None:
+    role = record.get("role")
+    stamp = str(record.get("ts", ""))
+    if role == "user":
+        body = str(record.get("text", ""))
+        title = "user"
+    elif role == "assistant":
+        body = str(record.get("display_text", ""))
+        title = f"assistant {record.get('reason', '')}".strip()
+    else:
+        return None
+    if not body.strip():
+        return None
+    return DocRecord(f"sess:{session_id}:{seq}", "session", f"{session_id}.jsonl", session_id, stamp, title, body)
 
 
 def _slugify(text: str) -> str:
