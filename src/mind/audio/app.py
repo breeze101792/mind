@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import socket
+import time
 import sys
 import threading
 from pathlib import Path
@@ -283,8 +285,10 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
 
 
 def _sentence_end(text: str) -> int | None:
+    # Commas count: a clause is enough to start speaking, and waiting for a
+    # long sentence is exactly the delay the user hears.
     for index, char in enumerate(text):
-        if char in "。！？.!?\n":
+        if char in "。！？.!?\n,，;；:：":
             return index
     return None
 
@@ -364,7 +368,12 @@ def _speak_loop(
 ) -> None:
     from .wavfile import write_wav
 
-    tts = _tts(cfg)
+    t=time.monotonic(); tts = _tts(cfg)
+    # Kokoro builds its engine on the first call (~1.5 s). Do that now, while the
+    # user is still talking, instead of when the first reply is ready.
+    tts.synthesize("ok")
+    if os.environ.get("MIND_AUDIO_DEBUG"):
+        print(f"\n[tts] warmed up in {time.monotonic()-t:.2f}s", file=sys.stderr, flush=True)
     index = 0
     while not stop.is_set():
         try:
@@ -376,7 +385,11 @@ def _speak_loop(
             idle.set()
             continue
         idle.clear()
+        queued_at = time.monotonic()
         spoken = tts.synthesize(speakable)
+        synth_s = time.monotonic() - queued_at
+        if os.environ.get("MIND_AUDIO_DEBUG"):
+            print(f"\n[tts] synth={synth_s:.2f}s audio={spoken.duration_s:.2f}s", file=sys.stderr, flush=True)
         if out is not None:
             path = out.with_name(f"{out.stem}-{index}{out.suffix or '.wav'}")
             write_wav(path, spoken.samples, spoken.sample_rate)
