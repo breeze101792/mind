@@ -25,8 +25,8 @@ def test_barge_in_decision_follows_measured_erle():
 
 
 def test_vad_threshold_scales_with_noise_and_speech():
-    assert decide_vad_threshold(0.0005, 0.05) == 0.008
-    assert decide_vad_threshold(0.004, 0.10) == 0.024
+    assert decide_vad_threshold(0.0005, 0.20) == 0.004
+    assert decide_vad_threshold(0.006, 0.10) == 0.036
     # Never above a quarter of the measured speech level; the floor still wins
     # when speech is quiet, so a silent room does not make the VAD trigger-happy.
     assert decide_vad_threshold(0.004, 0.02) == 0.008

@@ -21,7 +21,7 @@ from .wavfile import read_wav, write_wav
 
 RATE = 16000
 WARMUP_CAPTURE_SECONDS = 0.4
-DEFAULT_NOISE_FLOOR = 0.0005
+DEFAULT_NOISE_FLOOR = 0.005
 NOISE_SECONDS = 1.5
 SPEECH_SECONDS = 2.5
 LEAD_SECONDS = 1.0
@@ -29,10 +29,10 @@ TAIL_SECONDS = 0.8
 WARMUP_SECONDS = 0.6
 MEASURE_SECONDS = 1.4
 
-VAD_FLOOR = 0.008
+VAD_FLOOR = 0.004
 VAD_CEILING = 0.15
 VAD_NOISE_FACTOR = 6.0
-VAD_SPEECH_FRACTION = 0.25
+VAD_SPEECH_FRACTION = 0.4
 
 ERLE_AEC_DB = 15.0
 ERLE_TRANSCRIPT_DB = 6.0
@@ -85,6 +85,12 @@ def decide_barge_in(erle_db: float) -> str:
 
 
 def decide_vad_threshold(noise_floor: float, speech_level: float) -> float:
+    """A threshold between the noise and the speech, never above 40% of speech.
+
+    The earlier version clamped to a floor of 0.02 after applying the speech
+    cap, so a quiet microphone produced a threshold above its own speech level
+    and the VAD never fired.
+    """
     threshold = max(noise_floor * VAD_NOISE_FACTOR, VAD_FLOOR)
     if speech_level > 0:
         threshold = min(threshold, speech_level * VAD_SPEECH_FRACTION)

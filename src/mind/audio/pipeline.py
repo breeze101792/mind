@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
@@ -61,6 +62,8 @@ class VoicePipeline:
             # recogniser itself; without the lead silence it returns nothing.
             self._asr.start()
             self._asr.accept(self._lead_silence)
+            if os.environ.get("MIND_AUDIO_DEBUG"):
+                print(f"[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr)
 
     @property
     def capturing(self) -> bool:
@@ -73,6 +76,8 @@ class VoicePipeline:
             self._last_partial = ""
             self._asr.start()
             self._asr.accept(self._lead_silence)
+            if os.environ.get("MIND_AUDIO_DEBUG"):
+                print(f"[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr)
             for buffered in list(self._pre_roll):
                 self._asr.accept(buffered)
             self._pre_roll.clear()
@@ -119,6 +124,8 @@ class VoicePipeline:
         for _ in range(self._tail_pad_frames):
             self._asr.accept(silence)
         transcript = self._asr.finish()
+        if os.environ.get("MIND_AUDIO_DEBUG"):
+            print(f"[finalize] {transcript.text!r}", file=__import__("sys").stderr)
         utter = Utterance(transcript.text.strip(), list(self._partials))
         self._capturing = self._trigger == "ptt"
         self._partials = []
