@@ -27,9 +27,9 @@ class StreamingASR:
         import sherpa_onnx
 
         directory = Path(model_dir)
-        encoder = _pick(directory, ENCODER_CANDIDATES)
-        decoder = _pick(directory, DECODER_CANDIDATES)
-        joiner = _pick(directory, JOINER_CANDIDATES)
+        encoder = _pick(directory, ENCODER_CANDIDATES, "encoder*.int8.onnx", "encoder*.onnx")
+        decoder = _pick(directory, DECODER_CANDIDATES, "decoder*.int8.onnx", "decoder*.onnx")
+        joiner = _pick(directory, JOINER_CANDIDATES, "joiner*.int8.onnx", "joiner*.onnx")
         tokens = directory / "tokens.txt"
         if not tokens.exists():
             raise ModelMissing(f"tokens.txt not found in {directory}")
@@ -84,9 +84,13 @@ class StreamingASR:
         self._stream = None
 
 
-def _pick(directory: Path, candidates: tuple[str, ...]) -> Path:
+def _pick(directory: Path, candidates: tuple[str, ...], *patterns: str) -> Path:
     for name in candidates:
         path = directory / name
         if path.exists():
             return path
+    for pattern in patterns:
+        matches = sorted(directory.glob(pattern))
+        if matches:
+            return matches[0]
     raise ModelMissing(f"none of {candidates} found in {directory}")

@@ -168,3 +168,18 @@ barge-in mode: half-duplex
 ```
 
 也就是說：這組設備被自動判定為半雙工，插話不可用。換耳機或換線性度更好的喇叭再跑一次，模式會跟著變——這就是校正程式存在的理由。
+
+
+## 11. 英文模型與實機現況（2026-11-18）
+
+`[audio] asr_model_dir` 指向 `sherpa-onnx-streaming-zipformer-en-2023-06-26`（310 MB）。選型理由與三個模型的比較在 `architecture/modules/audio-pipeline.md`。
+
+實測（喇叭 35%，麥克風約 1 公尺）：
+
+| 輸入 | 結果 |
+| --- | --- |
+| `transcribe` 乾淨音檔 | `LIST THE FILES`、整句完整 |
+| `listen`（VAD） | 同一句一個 utterance |
+| 實機（喇叭→麥克風） | `DEFILES AND THE CURRENT DIRECTORY …`：開頭掉了 `LIST THE FILES IN`，其餘完整 |
+
+開頭損失的原因是麥克風收到的語音只有 0.017（噪音 0.005，約 10 dB 餘裕）。要改善只有三條：提高音量、麥克風靠近、或換線性度更好的輸出。校正程式會把這個差距量化成 `speech_level_rms`，低於 0.02 就表示餘裕不足。

@@ -108,7 +108,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | VAD | `audio/vad.py` | **能量式**，自適應噪聲底、hangover、最短語音長度 |
 | 端點與觸發 | `audio/pipeline.py` | 完成：`continuous` 與 `ptt` 共用同一條管線 |
 | AEC | `audio/aec.py` | WebRTC AEC3 包裝、遠端參考緩衝、double-talk 閘門；已接入 `session` |
-| 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`，逐段解碼、partials、定稿 |
+| 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`；**英文優先**用 `streaming-zipformer-en-2023-06-26`，模型檔名以 glob 匹配 |
 | TTS | `audio/tts.py` | sherpa-onnx `OfflineTts`（Kokoro） |
 | 前端 | `audio/app.py` | `say`、`transcribe`、`listen`、`session`（麥克風→daemon→喇叭） |
 
@@ -176,3 +176,16 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 取樣格式 | int16 明顯優於 float32：同一段回音 23 dB 對 7 dB |
 
 `REQ-VOICE-008` 因此維持未驗證。程序與判讀方式寫在 `operations/calibration.md`。
+
+
+## ASR 模型的選擇（2026-11-18 實測）
+
+| 模型 | `LIST THE FILES` | 英文在低訊噪比下 | 開頭 |
+| --- | --- | --- | --- |
+| 中英雙語 zipformer（2023-02-20，511 MB） | `THE FILES` | 會用中文字拼英文音（`操你是不是…`） | 正常 |
+| 英文 20M（2023-02-17，128 MB） | `S DEFILES` | — | 連它自己的 `8k.wav` 也掉首字 |
+| **英文 310 MB（2023-06-26）** | `LIST THE FILES` | 正常 | 正常 |
+
+結論：英文優先的版本用 310 MB 的英文模型。它同時解決了「低訊噪比時雙語模型選錯語言」與「小模型掉首字」兩個問題。代價是模型大了 180 MB、只支援英文——與 ADR-0009 的範圍一致。
+
+實機（喇叭 35%、麥克風約 1 公尺、訊噪比約 10 dB）目前的限制是開頭：`LIST THE FILES…` 會變成 `DEFILES…`。這是音量與距離造成的，不是模型選錯。
