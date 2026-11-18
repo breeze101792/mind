@@ -15,6 +15,8 @@ INLINE_CODE = re.compile(r"`[^`]*`")
 URL = re.compile(r"https?://\S+")
 ABS_PATH = re.compile(r"(?<![\w:/])(?:/|~/?)[\w.\-]+(?:/[\w.\-]+)+/?")
 BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+", re.MULTILINE)
+IDENTIFIER = re.compile(r"\b[0-9A-HJKMNP-TV-Z]{26}\b")
+UNSPEAKABLE = re.compile(r'[^\w\s.,!?;:。，！？；：、]', re.UNICODE)
 EMPHASIS = re.compile(r"[*_]{1,3}([^*_]+)[*_]{1,3}")
 TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$", re.MULTILINE)
 
@@ -28,6 +30,8 @@ def sanitize_for_speech(text: str, *, max_chars: int = MAX_SPEECH_CHARS) -> str:
     if not text.strip():
         return ""
     cleaned = CODE_BLOCK.sub("", text)
+    # ULIDs appear when the model cites a record; nobody says those aloud.
+    cleaned = IDENTIFIER.sub("", cleaned)
     cleaned = TABLE_ROW.sub(TABLE_SUBSTITUTE, cleaned)
     cleaned = INLINE_CODE.sub("", cleaned)
     cleaned = URL.sub(LINK_SUBSTITUTE, cleaned)
@@ -36,6 +40,9 @@ def sanitize_for_speech(text: str, *, max_chars: int = MAX_SPEECH_CHARS) -> str:
     cleaned = EMPHASIS.sub(r"\1", cleaned)
     cleaned = cleaned.replace("**", "").replace("__", "")
     cleaned = re.sub(r"[：:，,]\s*[。；]", "。", cleaned)
+    # Anything that is not a letter, digit, CJK character, space, or basic
+    # punctuation is not something a person says out loud.
+    cleaned = UNSPEAKABLE.sub(" ", cleaned)
     lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     spoken = "；".join(lines)
     spoken = re.sub(r"\s+", " ", spoken).strip()

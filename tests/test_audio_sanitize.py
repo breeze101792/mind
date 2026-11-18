@@ -39,3 +39,26 @@ def test_long_answers_are_capped_at_a_boundary():
 
 def test_empty_input_stays_empty():
     assert sanitize_for_speech("   \n ") == ""
+
+
+def test_markdown_and_symbols_are_removed():
+    spoken = sanitize_for_speech("**Done** — the build passed, see `x`.\n- next step | ok")
+    assert "**" not in spoken
+    assert "—" not in spoken
+    assert "`" not in spoken
+    assert "|" not in spoken
+    assert "Done" in spoken and "the build passed" in spoken
+
+
+def test_emoji_and_arrows_are_removed():
+    spoken = sanitize_for_speech("好的 ✅ 我來處理 → 完成")
+    assert "✅" not in spoken
+    assert "→" not in spoken
+    assert "我來處理" in spoken
+
+
+def test_identifiers_and_quotes_are_not_spoken():
+    spoken = sanitize_for_speech('The file "largest.txt" is 01M7Q75CYMZ80B3P67BTKWZRK4, size 4.')
+    assert "01M7Q75CYMZ80B3P67BTKWZRK4" not in spoken
+    assert '"' not in spoken
+    assert "size 4" in spoken
