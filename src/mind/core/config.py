@@ -47,6 +47,10 @@ SECTION_KEYS: dict[str, set[str]] = {
         "vad_threshold",
         "end_silence_ms",
         "min_speech_ms",
+        "pre_roll_ms",
+        "tail_pad_ms",
+        "aec",
+        "aec_delay_ms",
         "trigger",
         "input_device",
         "output_device",
@@ -140,6 +144,10 @@ class AudioConfig:
     vad_threshold: float = 0.02
     end_silence_ms: int = 500
     min_speech_ms: int = 200
+    pre_roll_ms: int = 300
+    tail_pad_ms: int = 300
+    aec: bool = True
+    aec_delay_ms: int = 0
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -412,6 +420,10 @@ def load(path: Path | None = None) -> Config:
             vad_threshold=float(audio.get("vad_threshold", 0.02)),
             end_silence_ms=_int(audio.get("end_silence_ms", 500), "audio.end_silence_ms"),
             min_speech_ms=_int(audio.get("min_speech_ms", 200), "audio.min_speech_ms"),
+            pre_roll_ms=_int(audio.get("pre_roll_ms", 300), "audio.pre_roll_ms"),
+            tail_pad_ms=_int(audio.get("tail_pad_ms", 300), "audio.tail_pad_ms"),
+            aec=bool(audio.get("aec", True)),
+            aec_delay_ms=_int(audio.get("aec_delay_ms", 0), "audio.aec_delay_ms"),
             trigger=str(audio.get("trigger", "continuous")),
             input_device=str(audio.get("input_device", "")),
             output_device=str(audio.get("output_device", "")),

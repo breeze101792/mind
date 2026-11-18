@@ -100,7 +100,7 @@
 - 設計文件完成。
 - 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
 - P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、Kokoro TTS、麥克風／喇叭前端；**AEC 未接入**，因此插話與持續監聽的誤觸率尚未驗證（見 `architecture/modules/audio-pipeline.md` 的實作狀態）。
-- 尚未實作：AEC、Silero VAD、`asr.partial` 上報、ruff／mypy。
+- AEC 模組已實作並有單元測試，但**尚未接入擷取路徑**（OPEN-7）。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
 - 未解問題：`requirements.md` 的 OPEN-1～OPEN-5（說話者辨識、中文 TTS、記憶漂移、800 ms 斷差、子代理摘要損失）。
 - 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。

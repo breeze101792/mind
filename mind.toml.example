@@ -58,6 +58,10 @@ frame_ms = 32
 vad_threshold = 0.02
 end_silence_ms = 500
 min_speech_ms = 200
+pre_roll_ms = 300
+tail_pad_ms = 300
+aec = true
+aec_delay_ms = 0
 trigger = "continuous"            # continuous | ptt
 input_device = ""                 # empty = ALSA default
 output_device = ""

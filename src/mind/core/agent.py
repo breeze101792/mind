@@ -161,7 +161,7 @@ class Agent:
                 "role": "system",
                 "content": (
                     f"Now: {now_iso()}. Working directory: {self._cfg.path.parent}. "
-                    "The user speaks Chinese; answer in Chinese."
+                    "Answer in the language the user used."
                 ),
             }
         )

@@ -90,8 +90,14 @@ def _transcribe(cfg, path: Path) -> int:
     asr = _asr(cfg)
     frame = int(cfg.audio.sample_rate * cfg.audio.frame_ms / 1000)
     asr.start()
+    # The recogniser drops the first and last words without silence around the clip.
+    lead = [0.0] * int(cfg.audio.sample_rate * cfg.audio.pre_roll_ms / 1000)
+    tail = [0.0] * int(cfg.audio.sample_rate * cfg.audio.tail_pad_ms / 1000)
+    first = True
     for chunk in wav_frames(path, frame, realtime=False, rate=cfg.audio.sample_rate):
-        asr.accept(chunk)
+        asr.accept(lead + chunk if first else chunk)
+        first = False
+    asr.accept(tail)
     transcript = asr.finish()
     print(transcript.text)
     return 0 if transcript.text else 1
