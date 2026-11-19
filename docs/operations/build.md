@@ -26,6 +26,7 @@ mind/
 │   ├── daemon/              # socket server、連線管理
 │   ├── core/                # turn、jobs、speech、memory、llm、tools、mcp、subagents
 │   ├── toolshell/           # 自家 MCP server（唯讀 shell）
+│   ├── websearch/           # 自家 MCP server（搜尋與抓頁，MOD-0014）
 │   ├── audio/               # P2
 │   └── frontends/cli.py
 ├── tests/
@@ -44,9 +45,13 @@ uv run mind daemon               # 前景跑 daemon（唯一模式）
 uv run mind                      # 另開終端跑 CLI
 uv run pytest -q                 # 全部測試
 uv run pytest -q -m "not slow"   # 略過慢測試
+uv run pytest -m model -q        # 真模型：串流、工具對話覆蓋（tests/test_live_tools.py）
+uv run pytest -m model -q tests/test_live_tools.py -k fs_find   # 只跑一個工具
 uv run ruff check src tests
 uv run mypy src/mind/core
 ```
+
+`-m model` 需要真的 Ollama 端點；web 相關案例另需 SearXNG。端點來源：`MIND_LIVE_BASE_URL`、`MIND_LIVE_MODEL`、`MIND_LIVE_SEARXNG_URL`；沒設 `MIND_LIVE_SEARXNG_URL` 時讀本機未進版控的 `mind.toml` 的 `[mcp.servers.web]`，兩者都沒有就 skip 那一組。
 
 ## 環境變數
 

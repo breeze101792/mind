@@ -113,7 +113,7 @@ queued ──► running ──► done
   └──────────► cancelled / orphaned
 ```
 
-`delivered` 是 `done` 之後的獨立旗標，在報告回合寫入 session 後設定。
+`delivered` 是 `done` 之後的獨立旗標，在報告回合寫入 session 後設定。`frontend` 記下發起任務的前端（`voice`／`cli`）；報告回合用它決定措辭長度，並決定 `spoken_text` 是否等於報告文字。
 
 ## INVARIANTS
 

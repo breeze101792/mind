@@ -29,6 +29,10 @@ TAIL_SECONDS = 0.8
 WARMUP_SECONDS = 0.6
 MEASURE_SECONDS = 1.4
 
+# PipeWire holds back a capture buffer that never reaches the pipe if the
+# process is terminated first; a short request latency flushes it continuously.
+LATENCY_ARG = "--latency-msec=50"
+
 VAD_FLOOR = 0.004
 VAD_CEILING = 0.15
 VAD_NOISE_FACTOR = 6.0
@@ -39,6 +43,42 @@ ECHO_PATH_FACTOR = 3.0   # echo above this multiple of the noise floor means spe
 ERLE_TRANSCRIPT_DB = 6.0
 
 CALIBRATION_NAME = "calibration.toml"
+
+PLAYBACK_RATE = 24000
+PLAYBACK_TONE_HZ = 440.0
+PLAYBACK_TONE_AMPLITUDE = 0.05
+PLAYBACK_PROBE_SECONDS = 5.0
+PLAYBACK_SETTLE_S = 0.2
+
+
+def _default_speaker():
+    from .devices import Speaker
+
+    return Speaker(PLAYBACK_RATE)
+
+
+def measure_playback_buffer(open_speaker, *, seconds: float = PLAYBACK_PROBE_SECONDS) -> int:
+    """How much audio the playback path accepts before it starts throttling, in ms.
+
+    Writing N seconds takes N minus what the pipe and the sound server hold;
+    `aplay` blocks once that buffer is full. Measured here so the number is not
+    guessed, and because it shows why the microphone gate needs no constant: the
+    write timeline already reconstructs the real end of playback (5 s of audio
+    written in 3.2 s still ends at 5.0 s, measured 2026-11-19).
+    """
+    samples = [
+        PLAYBACK_TONE_AMPLITUDE * math.sin(2 * math.pi * PLAYBACK_TONE_HZ * index / PLAYBACK_RATE)
+        for index in range(int(PLAYBACK_RATE * seconds))
+    ]
+    speaker = open_speaker()
+    try:
+        time.sleep(PLAYBACK_SETTLE_S)
+        started = time.monotonic()
+        speaker.write(samples)
+        elapsed = time.monotonic() - started
+    finally:
+        speaker.close()
+    return int(max(0.0, seconds - elapsed) * 1000)
 
 
 @dataclass
@@ -52,6 +92,7 @@ class Calibration:
     vad_threshold: float
     barge_in: str
     sample_rate: int = RATE
+    playback_buffer_ms: int = 0
 
     def to_toml(self) -> str:
         lines = ["schema_version = 1", ""]
@@ -106,7 +147,7 @@ def decide_vad_threshold(noise_floor: float, speech_level: float) -> float:
 
 def capture(seconds: float) -> np.ndarray:
     process = subprocess.Popen(
-        ["parec", "--raw", "--format=float32le", "--rate", str(RATE), "--channels", "1"],
+        ["parec", "--raw", "--format=float32le", "--rate", str(RATE), "--channels", "1", LATENCY_ARG],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -118,7 +159,7 @@ def capture(seconds: float) -> np.ndarray:
 
 def capture_during_playback(stimulus: Path) -> np.ndarray:
     process = subprocess.Popen(
-        ["parec", "--raw", "--format=float32le", "--rate", str(RATE), "--channels", "1"],
+        ["parec", "--raw", "--format=float32le", "--rate", str(RATE), "--channels", "1", LATENCY_ARG],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -159,7 +200,7 @@ def erle_db(far: np.ndarray, near: np.ndarray, delay_samples: int) -> float:
     return 10 * math.log10(max(_rms(near[window]), 1e-9) / max(_rms(cleaned[window]), 1e-9))
 
 
-def run_measurements(*, stimulus: Path, out_dir: Path) -> Calibration:
+def run_measurements(*, stimulus: Path, out_dir: Path, open_speaker=None) -> Calibration:
     """Plays audio twice: once for noise, once for the echo measurement."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -180,6 +221,7 @@ def run_measurements(*, stimulus: Path, out_dir: Path) -> Calibration:
 
     measured = erle_db(far, near, delay)
     echo_path = speech_level > noise_floor * ECHO_PATH_FACTOR
+    buffer_ms = measure_playback_buffer(open_speaker or _default_speaker)
     return Calibration(
         calibrated_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         noise_floor_rms=round(float(noise_floor), 6),
@@ -187,6 +229,7 @@ def run_measurements(*, stimulus: Path, out_dir: Path) -> Calibration:
         echo_erle_db=round(float(measured), 2),
         echo_path=echo_path,
         delay_ms=int(delay * 1000 / RATE),
+        playback_buffer_ms=buffer_ms,
         vad_threshold=decide_vad_threshold(float(noise_floor), float(speech_level)),
         barge_in=decide_barge_in(float(measured), echo_path=echo_path),
     )

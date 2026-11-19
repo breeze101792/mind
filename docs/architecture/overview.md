@@ -1,6 +1,6 @@
 # 系統架構總覽
 
-狀態：draft · 更新：2026-11-18 · 模組契約見 `modules/`
+狀態：draft · 更新：2026-11-19 · 模組契約見 `modules/`
 
 ## 1. 形狀
 
@@ -49,6 +49,7 @@
 | MOD-0011 `audio/`（P2） | 擷取、AEC、VAD、ASR、TTS | CPU 密集且需獨立行程；與核心的介面現在就定 |
 | MOD-0012 `toolshell/` | 自家 MCP server | 唯讀 shell 需要自己的 argv 與路徑限制，不能放進 daemon |
 | MOD-0013 `core/subagents/` | 子代理：獨立 context、受限工具、預算、摘要 | 模型要能主動把一件自成一體的事外包出去；以 MCP 工具形式提供，路徑與其他工具相同 |
+| MOD-0014 `websearch/` | 自家 MCP server：網頁搜尋與抓取 | 對外取用需要自己的逾時、大小上限與格式分流；端點屬個人設定，不得進版控，因此不能寫進 daemon |
 
 合併與否決：
 
@@ -56,6 +57,7 @@
 - **narration 的佇列故意很笨**：只接受已定稿的句子（優先序、可否插話），不做決策。若佇列也做決策，回合與任務兩個寫入者就會互相搶。
 - **不建 DAO 層**：沒有第二個資料庫，抽象只是繞路。
 - **不建 event-sourcing 框架**：session JSONL 與 job journal 已足夠。
+- **`websearch` 不併入 `toolshell`**：兩者要能分開關。合併後「檔案可讀、網路不可用」就無法用 `mind.toml` 一行表達，權限退化成全開或全關。
 
 ## 3. 依賴方向（必須無環）
 
@@ -71,6 +73,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 - `jobs → gateway`（任務內的工具呼叫）、`jobs → llm`（子代理 runner）。
 - `subagents → {gateway, llm, memory}`；它不 import `jobs` 以外的核心狀態，也不被 `jobs` import（避免兩套預算與取消）。
 - `jobs → agent` 只透過 `on_finished` 回呼（不 import）。
+- `toolshell` 與 `websearch` 是獨立行程，不被任何 core 模組 import；core 只透過 `mcp` 的命名空間看到它們的工具。
 - 以 `import-linter` 在 CI 強制，不是靠自律。
 
 ## 4. 併發模型

@@ -26,6 +26,7 @@ class VoicePipeline:
         vad: EnergyVad,
         asr: StreamingASR,
         on_partial: Callable[[str], None] | None = None,
+        on_speech_start: Callable[[], None] | None = None,
         trigger: str = "continuous",
         pre_roll_ms: int = 300,
         tail_pad_ms: int = 600,
@@ -37,6 +38,7 @@ class VoicePipeline:
         self._vad = vad
         self._asr = asr
         self._on_partial = on_partial
+        self._on_speech_start = on_speech_start
         self._trigger = trigger
         self._capturing = trigger == "ptt"
         self._sample_rate = sample_rate
@@ -90,6 +92,8 @@ class VoicePipeline:
             if self._vad.feed(frame) is VadEvent.START:
                 # start() replays the pre-roll, which already ends with this frame.
                 self.start()
+                if self._on_speech_start is not None:
+                    self._on_speech_start()
                 return None
             return None
 

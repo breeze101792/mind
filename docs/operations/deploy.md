@@ -19,7 +19,7 @@ uv run mind
 CLI 連不上 daemon 時：
 
 ```
-daemon 未啟動。請先另開終端執行：uv run mind daemon
+daemon is not running. start it in another terminal: uv run mind daemon
 ```
 
 結束碼 3。**不做自動背景啟動**：那會留下一個你不知道存在與否的行程，而且要處理 pid 檔、殘留 socket、兩份程式同時啟動的競態。
@@ -99,6 +99,8 @@ cp -a .mind .mind.bak
 | --- | --- |
 | `mind` 結束碼 3 | 終端 A 是否還開著；`$XDG_RUNTIME_DIR/mind-*.sock` 是否殘留（殘留不阻擋啟動） |
 | 工具全部缺失 | `uv run mind tools`；MCP server 啟動時的 stderr 會出現在終端 A |
+| 助理把自己的話當成使用者的話 | `mind-audio session --debug`：看該 utterance 的 `playback_active`；為 `true` 就是自己聽到自己，把 `.mind/calibration.toml` 的 `barge_in` 改回 `"half-duplex"` |
+| 網頁工具存在但模型不用 | 檢查 `[permissions.rules]` 的 `"web.search"`／`"web.fetch"`：沒有 `allow` 規則時工具不會出現在模型的工具清單（預設 `deny`） |
 | 回應變慢 | `.mind/logs/mind.log` 的 `first_token_ms` |
 | 記憶檢索不到 | `.mind/index.db` 是否存在；刪掉它重啟會重建 |
 | 權限一直 deny | `[permissions.rules]` 順序；`mind tools` 顯示的決策 |

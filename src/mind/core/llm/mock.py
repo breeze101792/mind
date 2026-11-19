@@ -32,6 +32,7 @@ class MockProvider:
         self._delay_ms = delay_ms
         self.calls: list[list[Message]] = []
         self.kwargs: list[dict[str, Any]] = []
+        self.tool_sets: list[list[ToolSpec] | None] = []
 
     async def stream(
         self,
@@ -44,6 +45,7 @@ class MockProvider:
     ) -> AsyncIterator[LLMEvent]:
         self.calls.append(list(messages))
         self.kwargs.append({"max_tokens": max_tokens})
+        self.tool_sets.append(list(tools) if tools else None)
         script = self._scripts[min(len(self.calls) - 1, len(self._scripts) - 1)]
         pending: list[ToolCall] = []
         for index, step in enumerate(script.steps):

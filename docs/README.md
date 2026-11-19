@@ -1,6 +1,6 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1 已實作；P2 進行中）· 更新：2026-11-18
+狀態：draft（P1、P1.1 已實作；P2 進行中；P1.2 設計完成、未實作）· 更新：2026-11-19
 
 ## 這是什麼
 
@@ -22,12 +22,12 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 74 條可驗證需求。
-3. `requirements/flows.md` — 十條流程與錯誤行為。
+2. `requirements/requirements.md` — 86 條可驗證需求。
+3. `requirements/flows.md` — 十一條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
 6. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-7. `testing/` — 策略、149 個測試、追溯矩陣。
+7. `testing/` — 策略、191 個測試、追溯矩陣。
 8. `operations/` — 建置、佈署、依賴與授權。
 9. `architecture/decisions/` — 九個決策與被否決的替代方案。
 10. `research/` — 語音與 MCP 的事實查證（含來源）。
@@ -37,7 +37,7 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 74 條需求（CONV／TOOL／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
+| REQ | `requirements/requirements.md` | 86 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
 | — | `requirements/flows.md` | F-01～F-10 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
@@ -54,6 +54,7 @@
 | MOD-0011 | `architecture/modules/audio-pipeline.md` | 音訊管線（P2） | draft |
 | MOD-0012 | `architecture/modules/toolshell.md` | 自家唯讀 shell MCP server | draft |
 | MOD-0013 | `architecture/modules/subagents.md` | 子代理：獨立 context、受限工具、預算、摘要 | draft |
+| MOD-0014 | `architecture/modules/websearch.md` | 自家網頁取用 MCP server：搜尋與抓取 | draft |
 | — | `architecture/data-model.md` | 實體、欄位、儲存、生命週期、遷移 | draft |
 | ADR-0001 | `architecture/decisions/ADR-0001-cascade-voice.md` | 串接式語音而非即時音訊模型 | accepted |
 | ADR-0002 | `architecture/decisions/ADR-0002-daemon-frontend.md` | 常駐 daemon，前端只顯示 | accepted |
@@ -69,7 +70,7 @@
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 149 個測試案例 | draft |
+| T | `testing/cases.md` | 191 個測試案例（含 15 個需真模型的對話案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -77,6 +78,7 @@
 | — | `operations/repos.md` | 依賴、授權、排除清單 | draft |
 | — | `operations/agent-config.md` | 要貼進 AGENTS.md／CLAUDE.md 的條文 | draft |
 | — | `research/voice-agent-cpu-zh-en.md` | 語音模型與延遲的事實 | 完成 |
+| — | `research/whisper-cpp-context-prompt.md` | whisper.cpp 的上下文提示、串流、CPU 成本 | 完成 |
 | — | `research/mcp-facts.md` | MCP 2026-07-28 的規格事實 | 完成 |
 | — | `research/kokoro-naturalness-2026.md` | 串流 TTS 與 Kokoro 音色、參數、缺陷 | 完成 |
 | — | `research/barge-in.md` | 打斷（barge-in）機制、AEC 門檻與 soundbar 事實 | draft |

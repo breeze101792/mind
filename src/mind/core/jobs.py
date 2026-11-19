@@ -54,6 +54,7 @@ class Job:
     waiter_turn_id: str | None = None
     delivered: bool = False
     degraded: bool = False
+    frontend: str = "cli"
 
     @property
     def partial(self) -> bool:
@@ -185,6 +186,7 @@ class JobManager:
             state="queued",
             budget=budget or Budget(),
             created_at=now_iso(),
+            frontend=frontend,
         )
         self._jobs[job.job_id] = job
         self._runners[job.job_id] = runner

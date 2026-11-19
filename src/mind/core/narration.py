@@ -166,7 +166,10 @@ class Narration:
         self._wakeup.set()
 
     def _emit(self, utter: Utterance) -> None:
-        if _too_similar(utter.text, self._recent):
+        # Only the progress line repeats by design. Acks belong to one
+        # (turn, job) and must be spoken even when the same words were used
+        # for an earlier turn; dropping one leaves the turn silent.
+        if utter.kind == "progress" and _too_similar(utter.text, self._recent):
             return
         self._recent.append(_normalise(utter.text))
         self._recent = self._recent[-DEDUPE_WINDOW:]

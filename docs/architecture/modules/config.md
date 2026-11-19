@@ -53,6 +53,10 @@ def decision_for(self, server: str, tool: str, args: dict) -> Decision
 3. `allowed_commands` 為封閉集合，每個元素不含空白與 shell 元字元。
 4. 所有 `allowed_roots` 為絕對路徑且 `Path.exists()` 為真。
 5. `result_max_bytes ≥ 1024`。
+6. `tools.inline` 的每個元素是合法 fnmatch 樣式；不符工具名格式者拒絕啟動。
+7. `0 < tools.inline_timeout_ms`，且應小於 `MCPManager` 的呼叫逾時（30 s）；違反只記 warning，不拒絕啟動。
+8. `websearch` 的載荷預算為 `result_max_bytes` 的 3/4；`result_max_bytes < 32768` 時記 warning（MOD-0014）。
+9. `0 < subagent.timeout_ms`，且應小於 `MCPManager` 的呼叫逾時（30 s）；違反只記 warning，不拒絕啟動。預設 25000。
 
 ## ERRORS
 

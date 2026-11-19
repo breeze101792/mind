@@ -147,6 +147,9 @@ reask_max_per_turn = 1
 result_max_bytes = 32768
 retry_max = 2
 denial_max_per_turn = 2
+max_tool_rounds = 8
+inline = []                      # fnmatch 樣式；符合者不掛起回合（MOD-0003）
+inline_timeout_ms = 25000        # inline 工具的等待上限，須 < MCP 呼叫逾時
 
 [memory]
 permanent_budget_tokens = 2000
@@ -156,7 +159,7 @@ session_retention_days = 0
 
 [subagent]
 max_steps = 20
-timeout_ms = 300000
+timeout_ms = 25000               # 須 < MCP 呼叫逾時（30 s），子代理才回得出部分摘要
 token_budget = 100000
 
 [permissions.rules]
@@ -169,6 +172,11 @@ command = "${MIND_PYTHON}"        # 由 daemon 以 sys.executable 解析；不�
 args = ["-m", "mind.toolshell"]
 allowed_commands = ["ls", "cat", "grep", "find"]
 allowed_roots = ["/tmp", "${HOME}/projects"]
+
+[mcp.servers.web]                # 端點只存在於不進版控的 mind.toml（MOD-0014）
+transport = "stdio"
+command = "${MIND_PYTHON}"
+args = ["-m", "mind.websearch", "--searxng-url", "<endpoint>"]
 
 [mcp.servers.notes]
 transport = "http"

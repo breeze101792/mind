@@ -53,6 +53,23 @@ def test_vad_detects_speech_and_end():
     assert events.index(VadEvent.START) < events.index(VadEvent.END)
 
 
+def test_pipeline_reports_the_moment_speech_starts():
+    starts: list[int] = []
+    vad = EnergyVad(sample_rate=RATE, frame_ms=FRAME_MS, threshold=0.02, end_silence_ms=200, min_speech_ms=100)
+    pipeline = VoicePipeline(
+        vad=vad,
+        asr=FakeASR(),
+        on_speech_start=lambda: starts.append(1),
+        trigger="continuous",
+        sample_rate=RATE,
+        frame_ms=FRAME_MS,
+        end_silence_ms=200,
+    )
+    for chunk in frames(silence(0.2) + tone(0.4) + silence(0.3), vad.frame_samples):
+        pipeline.feed(chunk)
+    assert starts == [1]
+
+
 def test_vad_ignores_short_clicks():
     vad = EnergyVad(sample_rate=RATE, frame_ms=FRAME_MS, threshold=0.02, end_silence_ms=200, min_speech_ms=200)
     events = [vad.feed(frame) for frame in frames(tone(0.05) + silence(0.3), vad.frame_samples)]

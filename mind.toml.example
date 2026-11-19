@@ -31,6 +31,13 @@ result_max_bytes = 32768
 retry_max = 2
 denial_max_per_turn = 2
 max_tool_rounds = 8
+inline = []                       # tools that must finish inside the turn; leave empty for voice
+inline_timeout_ms = 25000         # must stay below the MCP call timeout
+
+[subagent]
+max_steps = 20
+timeout_ms = 25000                # must stay below the MCP call timeout, so the child can still answer
+token_budget = 100000
 
 [memory]
 permanent_budget_tokens = 2000
@@ -48,6 +55,13 @@ transport = "stdio"
 command = "${MIND_PYTHON}"
 args = ["-m", "mind.toolshell", "--root", "${HOME}/projects"]
 allowed_commands = ["fs_list", "fs_read", "fs_find", "grep"]
+
+# Web access is opt-in: uncomment, put your own endpoint in, and allow the two
+# tools in [permissions.rules]. The endpoint never lives in a tracked file.
+# [mcp.servers.web]
+# transport = "stdio"
+# command = "${MIND_PYTHON}"
+# args = ["-m", "mind.websearch", "--searxng-url", "<endpoint>"]
 
 [audio]
 enabled = false                   # P2; needs the models below and a microphone
@@ -87,6 +101,7 @@ gpt_sovits_repo = ""               # path to the cloned GPT-SoVITS checkout
 gpt_sovits_python = "python3"      # interpreter inside that checkout's venv
 gpt_sovits_config = "GPT_SoVITS/configs/tts_infer.yaml"
 aec_delay_ms = 0
+playback_margin_ms = 200        # extra hold before the microphone reopens
 trigger = "continuous"            # continuous | ptt
 input_device = ""                 # empty = ALSA default
 output_device = ""

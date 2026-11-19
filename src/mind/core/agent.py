@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .bus import EventBus, make_event, now_iso
 from .config import Config
-from .jobs import Budget, Job, JobManager, ToolRunner
+from .jobs import ACTIVE_STATES, Budget, Job, JobManager, ToolRunner
 from .llm.base import Done, Message, Provider, TextDelta, ToolCalls, Usage
 from .memory.store import Memory, new_id
 from .narration import Narration
@@ -159,6 +160,17 @@ class Agent:
         retrieved = await self._retrieve(request)
         if retrieved:
             context.append({"role": "system", "content": retrieved})
+        if self._running_jobs(request.session_id):
+            context.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "A background lookup for this session is still running. If the user asks "
+                        "whether it is done, say it is still running and that you will report when it "
+                        "finishes. Do not start another lookup for the same question."
+                    ),
+                }
+            )
         if request.kind == "user":
             language = "English" if _looks_english(request.text) else "Chinese"
             context.append({"role": "system", "content": f"The user's message is in {language}. Reply in {language}."})
@@ -182,6 +194,14 @@ class Agent:
                     "leading with the outcome:\n" + summaries,
                 }
             )
+            if request.source == "voice":
+                context.append(
+                    {
+                        "role": "system",
+                        "content": "This is spoken: say the outcome in one or two short sentences. "
+                        "Drop anything the user does not need to hear.",
+                    }
+                )
         return context
 
     async def _retrieve(self, request: TurnRequest) -> str:
@@ -216,6 +236,9 @@ class Agent:
             state = job.state
             chunks.append(f"- {label} [{state}]: {summary}")
         return "\n".join(chunks) or "(no result)"
+
+    def _running_jobs(self, session_id: str) -> list[Job]:
+        return [job for job in self._jobs.list(states=set(ACTIVE_STATES)) if job.session_id == session_id]
 
     async def _run_turn(self, request: TurnRequest) -> None:
         context = TurnContext(request)
@@ -275,9 +298,30 @@ class Agent:
                 if outcome == "suspended":
                     reason = "suspended"
                     break
+                if outcome == "cancelled":
+                    reason = "interrupted"
+                    break
                 reason = "complete"
         finally:
             await self._finalize(context, reason)
+
+    def _is_inline(self, name: str) -> bool:
+        return any(fnmatch.fnmatchcase(name, pattern) for pattern in self._cfg.tools.inline)
+
+    async def _wait_inline(self, context: TurnContext, job_id: str) -> tuple[Job | None, bool]:
+        waiter = asyncio.create_task(self._jobs.wait(job_id, self._cfg.tools.inline_timeout_ms))
+        stop = asyncio.create_task(context.cancel.wait())
+        cancelled = False
+        try:
+            done, _ = await asyncio.wait({waiter, stop}, return_when=asyncio.FIRST_COMPLETED)
+            cancelled = waiter not in done
+        finally:
+            stop.cancel()
+            if not waiter.done():
+                waiter.cancel()
+        if cancelled:
+            return None, True
+        return waiter.result(), False
 
     async def _run_tools(self, context: TurnContext, messages: list[Message], calls: Any) -> str:
         title = calls[0].name if len(calls) == 1 else f"{calls[0].name} +{len(calls) - 1}"
@@ -299,8 +343,14 @@ class Agent:
                 template_key=template,
                 session_id=context.request.session_id,
             )
-            self._suspended[context.request.turn_id] = job.job_id
-            return "suspended"
+            if self._is_inline(calls[0].name):
+                waited, cancelled = await self._wait_inline(context, job.job_id)
+                if cancelled:
+                    await self._jobs.cancel(job.job_id, reason="turn-cancelled")
+                    return "cancelled"
+            if waited is None:
+                self._suspended[context.request.turn_id] = job.job_id
+                return "suspended"
         messages.append(
             {
                 "role": "assistant",
@@ -442,7 +492,13 @@ class Agent:
         job_ids = self._pending_reports.pop(session_id, [])
         if not job_ids:
             return
-        await self._enqueue(TurnRequest("report", new_id(), session_id, job_ids=job_ids))
+        source = "cli"
+        for job_id in job_ids:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                source = job.frontend
+                break
+        await self._enqueue(TurnRequest("report", new_id(), session_id, job_ids=job_ids, source=source))
 
 
 def _looks_english(text: str) -> bool:

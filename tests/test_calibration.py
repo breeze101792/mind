@@ -48,11 +48,13 @@ def test_calibration_file_roundtrip(tmp_path):
         delay_ms=1203,
         vad_threshold=0.008,
         barge_in="half-duplex",
+        playback_buffer_ms=1865,
     )
     path = write(calibration, tmp_path)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     assert data["delay_ms"] == 1203
     assert data["barge_in"] == "half-duplex"
+    assert data["playback_buffer_ms"] == 1865
     assert data["schema_version"] == 1
 
 

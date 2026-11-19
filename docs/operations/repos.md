@@ -1,13 +1,13 @@
 # 依賴與授權
 
-狀態：draft · 更新：2026-11-18 · 版本以 `uv.lock` 為準，本表記錄**選型理由與授權風險**
+狀態：draft · 更新：2026-11-19 · 版本以 `uv.lock` 為準，本表記錄**選型理由與授權風險**
 
 ## P1（文字核心）
 
 | 依賴 | 用途 | 授權 | 備註 |
 | --- | --- | --- | --- |
 | `mcp` ≥ 2.3.0 | MCP client／server | MIT | v2 API：`MCPServer`，`FastMCP` 已移除（`research/mcp-facts.md`） |
-| `httpx` | LLM provider、遠端 MCP | BSD-3 | 串流以 `client.stream` |
+| `httpx` | LLM provider、遠端 MCP、網頁取用（MOD-0014） | BSD-3 | 串流以 `client.stream`；MOD-0014 只發 GET |
 | `pydantic` | 設定與事件 schema 驗證 | MIT | 只用於邊界，不用於內部資料流 |
 | `tomli-w` / `tomllib` | 設定讀寫 | MIT | 3.11 起讀取用標準庫 |
 | `pytest`、`pytest-asyncio` | 測試 | MIT | 開發依賴 |

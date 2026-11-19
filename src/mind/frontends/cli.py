@@ -94,7 +94,7 @@ async def run(cfg: Config, *, json_mode: bool = False, session_id: str | None = 
     try:
         reader, writer = await asyncio.open_unix_connection(str(cfg.socket_path))
     except (FileNotFoundError, ConnectionRefusedError, OSError):
-        print(f"daemon 未啟動。請先另開終端執行：\n  uv run mind daemon", file=sys.stderr)
+        print("daemon is not running. start it in another terminal:\n  uv run mind daemon", file=sys.stderr)
         log = cfg.data_dir / "logs" / "mind.log"
         if log.exists():
             tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]

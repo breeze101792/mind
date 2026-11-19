@@ -77,6 +77,40 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 常駐記憶體估算：ASR 串流＋定稿約 700 MB、TTS 約 500 MB、音訊緩衝 <50 MB。
 
+## 使用者的狀態提示
+
+半雙工是預設：回答播放期間麥克風是關的，使用者從畫面上看不出它何時重開。因此 `session` 只印三種固定行，全部在麥克風模式下（`--wav` 或 `--out` 不印）：
+
+| 時機 | 文字 | 理由 |
+| --- | --- | --- |
+| 啟動，載入引擎與模型之前 | `starting voice engine...` | 這段可能數秒，沒有這行畫面是全空的 |
+| 收到第一幀音訊（裝置已開） | `listening - talk now (Ctrl-C to quit)` | 使用者唯一能知道麥克風已開的信號；太早印會在裝置開啟失敗時說謊 |
+| 播放結束且該回合已結束 | `listening - your turn` | 麥克風剛重開；錯過它，使用者只能猜 |
+
+確認語（ack）的播放結束時回合仍在執行，那時**不得**出提示——答案還會再來，提示會誘發中途插話。判定條件寫成 `should_cue_turn(turn_active, pending_speech)`。
+
+**開麥時間怎麼算**。`PlaybackGate` 只追一條時間軸：串流合成每收到一個 chunk，就以「樣本數 ÷ 取樣率」推進；非串流引擎用 `Spoken.duration_s`。開麥時刻 = 時間軸終點 + `playback_margin_ms`，沒有第二個常數。
+
+這條時間軸之所以就是播放結束時刻，是因為播放路徑會反壓：管線與聲音伺服器填滿後 `write()` 就阻塞，所以寫入時間軸不會跑在聲音前面。實測（2026-11-19，本機）：5 s 音訊寫入耗時 3.17 s、緩衝 1.83 s，時間軸終點 5.00 s；2 s 音訊耗時 0.11 s、緩衝 1.89 s，終點 2.00 s。
+
+因此**不要**再加「裝置落後量」這種常數：管線裡已經有約 1.85 s 的緩衝，再加一個就是純粹多等。真正會出錯的是把緩衝量放進 `mark()` —— 串流合成每個 chunk 都呼叫它，每框加 0.2 s 的話，43 個音框的答案會多關麥 8.6 s。
+
+| 設定 | 預設 | 意義 |
+| --- | --- | --- |
+| `[audio] playback_margin_ms` | 200 | 時間軸終點之後多等多久才開麥；唯一的可調項 |
+
+`mind-audio calibrate --yes` 會量緩衝量、印出來並寫進 `calibration.toml` 的 `playback_buffer_ms`（本機 1.86 s）。這個數字**每臺機器都不同**（音效卡、PipeWire／PulseAudio 設定都會改變它），所以它屬於校正而不是程式碼常數。開麥判定**不讀它**：時間軸已經吸收了它，讀進來只會重複計算。它的用途是讓人看見那條時間軸為什麼可信，以及換機器後差異有多大。
+
+`mark()` 必須在 `speaker.write()` **之前**呼叫。
+
+**除錯模式**。`mind-audio session --debug`（或 `MIND_AUDIO_DEBUG=1`）把每一行加上 `[HH:MM:SS.mmm]` 時間戳，輸出：載入的 `barge_in`／`vad_threshold`／`aec_delay_ms`／`playback_margin_ms`、引擎啟動、socket 連上、第一幀、**語音起點**（`speech started`，附當下的 `playback_active`）、每個定稿語句（從起點到定稿的秒數，含 `end_silence_ms` 的 hangover、字數、partials、`playback_active`）、送給 daemon、`turn.start`／`turn.end`、首字、TTS 合成與音訊長度、播放結束開麥。
+
+判讀方式：若某個 utterance 的 `playback_active=True`，那就是它聽到了自己 —— 這是判斷「該不該開 barge-in」的唯一可靠證據，不要用 ERLE 推論（見 OPEN-8）。
+
+提示是前端行為，不新增協定事件：`audio.state` 仍未實作，提示不依賴它。
+
+提示文字一律英文：程式碼內的字串（含 UI 文字、log、錯誤）不用中文，只有模型輸出與 `sanitize_for_speech` 的替代詞是中文，因為那些是講給使用者的內容。
+
 ## ERRORS
 
 | 碼 | 條件 | 行為 |
@@ -97,6 +131,9 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 自身回音零觸發 | 實機 | T-AUD-05 |
 | 崩潰降級 | 整合 | T-AUD-06 |
 | 純中文語句明確拒答 | 整合 | T-AUD-07 |
+| 提示只在回合結束後出現 | 單元 | T-AUD-08 |
+| 開麥時間不隨音框數膨脹 | 單元 | T-AUD-09 |
+| 播放緩衝量可量測且寫入會反壓 | 實機 | T-AUD-10 |
 
 ## 實作狀態（2026-11-18）
 

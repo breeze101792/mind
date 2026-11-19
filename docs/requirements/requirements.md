@@ -1,6 +1,6 @@
 # 需求
 
-狀態：draft · 更新：2026-11-18 · 編號一旦發布不再重用
+狀態：draft · 更新：2026-11-19 · 編號一旦發布不再重用
 
 每條需求必須可被單獨驗證。`V` 欄為驗證方法：`U` 單元測試、`I` 整合測試、`H` 實機／硬體測試、`R` 人工檢視。測試編號見 `../testing/cases.md`。
 
@@ -16,6 +16,7 @@
 | REQ-CONV-006 | 每筆記錄帶 `schema_version`；未知的主要版本跳過並記 warning，不崩潰。 | U |
 | REQ-CONV-007 | 使用者可取消進行中的回合（`turn.cancel`），LLM 串流在 1 s 內關閉。 | I |
 | REQ-CONV-008 | 回合結束事件帶 `reason`：`complete`／`interrupted`／`error`／`budget`／`suspended`。`suspended` 表示工具已轉為背景任務，結果稍後以新回合報告。 | I |
+| REQ-CONV-009 | 本 session 有任務仍在執行時，回合的 context 帶一行「查詢進行中」；使用者問起時要說還在查，且不得為同一個問題再啟動一次查詢。 | I |
 
 ## 工具與權限（TOOL）
 
@@ -34,6 +35,22 @@
 | REQ-TOOL-011 | 工具結果超過 `result_max_bytes` 即截斷，並在回給模型的內容中標記截斷。 | U |
 | REQ-TOOL-012 | 工具定義變更（`tools/list` 雜湊改變）後，該工具下次呼叫強制 `ask`。 | U |
 | REQ-TOOL-013 | 權限詢問只送給發起該回合的連線；其他連線看不到也無法回答。無前端連線時的文字模式直接 `deny`。 | I |
+| REQ-TOOL-014 | 名稱符合 `tools.inline` 的工具不掛起回合：超過 `ack_threshold_ms` 仍照樣播一句確認語，然後等到完成（上限 `tools.inline_timeout_ms`），結果在同一回合回饋模型。`inline` 預設為空；需要查資料的工具不得列入，因為它會讓使用者在等待期間無法接話。 | I |
+| REQ-TOOL-015 | 超過 `ack_threshold_ms` 的工具呼叫一律先播確認語再掛起回合；掛起後同一個 session 的下一個 `input.text` 必須立刻開新回合，不得排在原任務之後。 | I |
+
+## 網路取用（WEB）
+
+契約見 `../architecture/modules/websearch.md`（MOD-0014）。
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-WEB-001 | `web.search` 以 `format=json` 呼叫使用者設定的搜尋服務，回傳結構化結果；每筆含 `title`、`url`、`snippet`、`engine`，不把後端原始 JSON 交給模型。 | U |
+| REQ-WEB-002 | `web.fetch` 只接受 `http`／`https`，且拒絕含 userinfo 的 URL；只發 `GET`，請求不帶 cookie 或 `Authorization`。 | U |
+| REQ-WEB-003 | `web.fetch` 依 `Content-Type` 分流：HTML 剥為純文字，文字型別原樣回，其他型別拒絕並回報型別。 | U |
+| REQ-WEB-004 | 兩個工具的輸出都有上限（結果筆數、文字字元數、下載位元組）；超過即截斷並在結果中標記。序列化後的載荷必須 ≤ `tools.result_max_bytes` 的 3/4，讓 gateway 的位元組裁切在正常情況下不會觸發。 | U |
+| REQ-WEB-005 | 程式碼內無預設搜尋端點、無個人服務位址；未提供 `--searxng-url` 即拒絕啟動，且版控檔案不含真實端點。 | U |
+| REQ-WEB-006 | 每次對外呼叫有單一總期限（涵蓋連線、重寫與讀完本文），且小於 MCP 呼叫逾時；後端不可達、逾時、回非 JSON、回 4xx／5xx，一律以 `isError` 回傳，文字含 `ERR-WS-*` 錯誤碼，不得拋出未捕捉例外。 | U |
+| REQ-WEB-007 | 兩個工具與其他 MCP 工具走同一條路徑：經 gateway 的權限決策、結果截斷與稽核，無旁路。 | S |
 
 ## 任務（JOB）
 
@@ -53,7 +70,7 @@
 | ID | 需求 | V |
 | --- | --- | --- |
 | REQ-NARR-001 | 動作在 `ack_threshold_ms`（800 ms）內完成者，不產生任何確認語，直接給結果。 | U |
-| REQ-NARR-002 | 超過門檻者，每個（回合，工具）恰好一句確認，由任務類型決定措辭模板。 | U |
+| REQ-NARR-002 | 超過門檻者，每個（回合，工具）恰好一句確認，由任務類型決定措辭模板。不同回合用同一句模板時仍須出聲；去重只作用在 `progress`。 | U |
 | REQ-NARR-003 | 執行中除非權限請求或進度門檻，否則不發聲。 | U |
 | REQ-NARR-004 | 進度播報在 `progress_threshold_ms`（20 s）後首次，之後至少間隔 `progress_interval_ms`（60 s）；90 s 的任務最多三句。 | U |
 | REQ-NARR-005 | 播報文字由模板產生，經同一條朗讀佇列輸出；不得與最終答案重複。 | U |
@@ -81,10 +98,12 @@
 | --- | --- | --- |
 | REQ-SUB-001 | 子 session 的 context 只含任務簡報，不含父對話。 | U |
 | REQ-SUB-002 | 子 session 的有效權限為父 session 的子集；子層 `ask` 向上呈報。 | U |
-| REQ-SUB-003 | 步數、時間、token 任一超限即終止，回傳標記為部分結果的摘要。 | U |
+| REQ-SUB-003 | 步數、時間、token 任一超限即終止，回傳標記為部分結果的摘要。摘要只取最後一輪（沒有工具呼叫的那一輪）的文字，不含中途的解說；預算尾段保留 `ANSWER_RESERVE_MS` 讓子代理一定講得出結論。 | U |
 | REQ-SUB-004 | 父層只收到結構化摘要（結論／證據／未解問題），大小有上限；原始逐字稿不進入父 context。 | U |
 | REQ-SUB-005 | 子 session 失敗只產生一行回報，不終止父回合。 | I |
 | REQ-SUB-006 | P1 建置不含任何 subagent 入口。 | R |
+| REQ-SUB-007 | 需要查證當下事實的問題由父層交 `subagent.spawn` 處理，`tools` 至少含 `web.search`／`web.fetch`；子代理的 context 帶當下時間。父層不得憑印象回答這類問題。 | I |
+| REQ-SUB-008 | `subagent.timeout_ms` 必須小於 MCP 呼叫逾時（30 s），讓子代理在客戶端放棄前回得出部分摘要；違反只記 warning。 | U |
 
 ## 語音（VOICE，P2）
 
@@ -129,4 +148,6 @@
 | OPEN-5 | 子代理摘要的資訊損失不可稽核 | 屬 P1.1，屆時需保留子逐字稿供人工查看 |
 | OPEN-7 | ~~語音擷取管線在加入 AEC 後無聲~~ | 已解決：原因是能量 VAD 的 hangover 把句子切斷，與 AEC 無關。改以「辨識文字停止變動」判定結束 | — |
 | OPEN-8 | 寬頻回音的 AEC 不足 | 合成音 18–21 dB，真人語句只有 1.5 dB；soundbar 的等化讓回音非線性 | 已用「播放中丟棄收音」避免自我觸發；插話仍不可用（REQ-VOICE-002 未達成） |
+| OPEN-9 | `web.fetch` 的 URL 與 `web.search` 的查詢字串原樣寫入 `.mind/audit/` 與 `tool.result` 事件；URL 帶 token 時憑證落盤。REQ-SYS-003 只涵蓋工具輸出，未涵蓋參數 | 接受：單人本機。緩解為 `mind.toml` 的 `"web.fetch" = "deny"`；要根治需在 gateway 對 `args` 做查詢值遮蔽，另立需求 |
+| OPEN-10 | ~~`tools.inline` 讓回合停在工具上，使用者下一句只能排隊~~ | 已解決：查資料改由 `subagent.spawn` 執行，父層回合掛起，使用者可繼續說話；`inline` 預設空，只留給確定短的同步工具 |
 | OPEN-6 | 檢索把問句本身與答案同權 | 已緩解：與查詢完全相同的片段降權到最後（當前問句在檢索前已入索引，必然命中）。仍有排序調校空間，例如回合級聚合 |

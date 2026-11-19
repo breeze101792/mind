@@ -30,6 +30,8 @@ def acknowledge(self, *, turn_id: str, job: Job, template_key: str) -> None
 
 注意：**門檻不由 narration 計時**。`agent` 用 `jobs.wait(job_id, ack_threshold_ms)` 等；逾時才呼叫 `acknowledge`。這樣「800 ms」量的是任務實際時長，不是決策時間。
 
+去重只作用在 `progress`。`ack` 屬於一組（`turn_id`，`job_id`），跨回合用同一句模板是正常的：使用者連續兩次要求查資料，就該聽到兩次「我查一下。」。若把 `ack` 也丟進去重視窗，第二次查詢會完全沒有聲音，`spoken_text` 也是空的。
+
 ### `progress`
 
 ```python
@@ -104,7 +106,7 @@ def mark_reported(self, ids: list[str]) -> None
 | 使用者正在說話（P2） | 全部排隊 |
 | `quiet_hours` | 只對**任務報告**入 outbox；`ack`、`progress` 直接丟棄（不入 outbox，避免無限成長） |
 | `/quiet on` | 只影響顯示，不入 outbox（使用者就在螢幕前） |
-| 連續近似重複（相似度 ≥ 0.9） | 丟棄後者 |
+| 連續 `progress` 近似重複（相似度 ≥ 0.9） | 丟棄後者；`ack`／`report` 不受此限，跨回合重複也要出聲 |
 
 模板（中文句子，可由設定覆寫）：
 
@@ -151,7 +153,8 @@ def mark_reported(self, ids: list[str]) -> None
 | 門檻後恰好一句 | 整合 | T-NAR-02 |
 | 90 秒任務 ≤3 句 | 單元 | T-NAR-03 |
 | 同優先序不重排 | 單元 | T-NAR-04 |
-| 近似重複被丟棄 | 單元 | T-NAR-05 |
+| 近似的 `progress` 被丟棄 | 單元 | T-NAR-05 |
+| 跨回合重複的 `ack` 仍出聲 | 單元 | T-NAR-13 |
 | `close_turn` 後不再產生句子 | 單元（延遲計時器） | T-NAR-06 |
 | 合併報告 | 整合 | T-NAR-07 |
 | quiet hours 只入報告 | 單元 | T-NAR-08 |

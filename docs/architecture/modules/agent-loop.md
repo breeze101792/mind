@@ -29,12 +29,18 @@ P2 才進入：LISTENING、SPEAKING。
 
 關鍵：**每個工具呼叫都是任務**（`runner=ToolRunner`）。沒有「先判斷快慢再決定要不要背景執行」這種不可能實作的規則。快慢由 `ack_threshold_ms` 的等待結果決定：在門檻內完成就當場續答，超過就把回合掛起、留下一句確認語，任務在背景跑完後以新回合報告。
 
+**查資料走子代理，不留在回合裡**。需要查證的事情（地址、營業時間、價格、天氣、新聞、任何當下的事實）由模型呼叫 `subagent.spawn`，並在 `tools` 指定 `web.search`／`web.fetch`。子代理有自己的 context，能在內部完成「先搜尋、再抓頁」的多輪流程。父層把它當普通工具呼叫：等滿 `ack_threshold_ms` 仍未完成 → 播一句確認語 → **掛起回合**。使用者可以立刻繼續講話，子代理跑完後以 `report` 回合回報摘要（MOD-0013、MOD-0014）。
+
+**`[tools] inline` 是逃生門，預設關閉**。名稱符合樣式的工具不掛起回合：等滿 `ack_threshold_ms` 仍未完成 → `narration.acknowledge()` 照樣播一句 → **繼續等**，最多 `tools.inline_timeout_ms` → 結果以 `role=tool` 附回、回合續答，`reason` 維持 `complete`。只適合確定短、且必須在同一回合內拿到結果的工具；聲音前端留空，因為等待期間使用者對著一個不會回應的麥克風說話。等待期間 `context.cancel` 到達即 `jobs.cancel(job_id)` 並以 `reason=interrupted` 結束。
+
 ## 回合種類
 
 | 種類 | 觸發 | 輸入訊息 |
 | --- | --- | --- |
 | `user` | `input.text` | 使用者原話 |
 | `report` | 任務完成／失敗／取消／orphaned | 結構化 `task_result`（不是使用者訊息） |
+
+`report` 回合沿用產生任務的前端（`Job.frontend`）：聲音任務的報告加一段「一兩句講完」的限制，並把顯示文字寫入 `spoken_text`。少了這一條，聲音任務的報告在 session 裡是「什麼都沒講」。
 
 兩者都走同一條流程，差別只在起始訊息與最終事件的 `type`（`assistant.end` vs `job.report`）。
 
@@ -79,12 +85,13 @@ def state(self, session_id: str) -> AgentState
 ## 回合流程（固定順序）
 
 1. **取佇列**：每個 session 一個 `asyncio.Queue`，單一 worker 協程序列化執行。**同一 session 同時只有一個活動回合**（INV-1）。
-2. **組 context**：system prompt → 環境注入 → 永久記憶（`preference`／`routing` 全量）→ 檢索片段（帶 `doc_id`）→ `memory.load_recent()` 的近期對話 → 起始訊息（`user` 或 `task_result`）。
+2. **組 context**：system prompt → 環境注入 → 永久記憶（`preference`／`routing` 全量）→ 檢索片段（帶 `doc_id`）→ 進行中任務提示（本 session 仍有任務未完成時，一行「查詢進行中，不要重複啟動」）→ `memory.load_recent()` 的近期對話 → 起始訊息（`user` 或 `task_result`）。沒有這一行，使用者問「查到了嗎」時模型看不到任務還在跑，會再開一次查詢，使用者連聽兩句確認語卻等不到答案。
 3. **裁切**：由 `agent` 依 `context_budget_tokens` 裁切，順序為最舊對話 → 檢索片段 → 工具摘要；system 與永久記憶最後才動。`memory` 不做裁切（避免雙重裁切規則）。
 4. **串流**：`llm.stream(messages, tools)`。
 5. **工具事件**：`ToolCalls` → `jobs.create(runner=ToolRunner(...), origin_session=..., frontend=...)` → `await jobs.wait(job_id, ack_threshold_ms)`。
    - **回傳終態** → 標記 `claimed_by_turn`（在同一次呼叫內完成，避免與 `on_finished` 競態）→ 結果以 `role=tool` 附回 → 回到步驟 4。
    - **回傳 `None`（逾時）** → `narration.acknowledge(turn_id, job)` → **仍走步驟 6、7、8**，`reason="suspended"` → 狀態 `SUSPENDED` → 回到 IDLE。任務續跑。
+   - **工具名稱符合 `tools.inline`（fnmatch 樣式，預設空）** → 超過 `ack_threshold_ms` 時照樣 `narration.acknowledge()` 播一次，但**不掛起**：以 `tools.inline_timeout_ms` 再等一次，等到即續答（`claimed_by_turn` 照舊），等不到才依上一條掛起。inline 只改變「等多久」，不改變任務、稽核與播報的既有規則。
 6. **定稿**：`spoken_text = await narration.close_turn(turn_id)`。這一步會**先送出該回合仍在佇列中的句子（不丟棄）**，再封閉計時器與入口，回傳最終字串。
 7. **寫入**：`memory.append_turn()`（含 `display_text`、`spoken_text`、`reason`、`interrupted`、`tool_calls`）→ 索引 → 由模型決定是否 `write_memory`（每回合至多一則）。**掛起的回合照樣寫入**：使用者的問句與已播出的確認語都在裡面，否則報告回合同不到它在報告什麼。
 8. **收尾**：`assistant.end` → `turn.end(reason)`。`report` 回合額外發 `job.report`；若此時無前端連線或處於 `quiet_hours`，再呼叫 `narration.deliver_later(job_ids, text)`。
@@ -100,6 +107,7 @@ def state(self, session_id: str) -> AgentState
 - 你是使用者的個人助理，不是客服。直接、簡短、不寒暄。
 - 不描述工具、參數、檔案路徑，除非使用者要求細節。
 - 不確定就說不確定；不要用肯定句包裝猜測。
+- 需要查證當下的事實（地址、營業時間、價格、天氣、新聞）就交給 `subagent.spawn`，`tools` 帶 `web.search`／`web.fetch`；不得憑印象回答。
 - 需要授權時才提工具內容，這是唯一例外。
 - 講過的話不要重講；被使用者打斷的句子不要原樣重來。
 - 記憶有衝突時採較新者，並用一個子句說明。
@@ -132,6 +140,7 @@ def state(self, session_id: str) -> AgentState
 8. `SUSPENDED` 的回合不再接收事件；其任務的後續結果只能經 `report` 回合出現。`suspended` 表保留 `turn_id → job_id` 直到任務進終態，供取消使用。
 9. 掛起的回合照樣寫入 session 記錄（含 `reason=suspended`）。
 10. 只有 worker 協程可修改 `TurnContext`；外部入口只放墓碑或排入佇列。取消一個尚未開始的回合 = 加入 `cancelled_queued`，worker 取到後直接丟棄且不寫記錄。
+11. `tools.inline` 預設為空。符合樣式的工具仍建立任務、仍寫稽核、仍受 `max_tool_rounds` 限制；在 `tools.inline_timeout_ms` 內完成時，結果必須在**同一回合**回饋模型，不走 `SUSPENDED` 路徑。逾時後才依一般規則掛起。查資料不得列入 inline：掛起回合是讓使用者能繼續說話的機制。
 
 ## ERRORS
 

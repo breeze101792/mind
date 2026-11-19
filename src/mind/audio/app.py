@@ -65,11 +65,15 @@ def build_parser() -> argparse.ArgumentParser:
     session.add_argument("--headphones", action="store_true", help="no echo path: allow interrupting while speaking")
     session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone (testing)")
     session.add_argument("--out", type=Path, default=None, help="write spoken answers to DIR-N.wav instead of playing")
+    session.add_argument("--debug", action="store_true", help="print timestamped timing to stderr")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "debug", False):
+        global DEBUG
+        DEBUG = True
     try:
         cfg = config_module.load(args.config)
     except config_module.ConfigError as exc:
@@ -213,20 +217,26 @@ def _compare(cfg, out: Path, engine_list: str) -> int:
 
 
 def _calibrate(cfg, *, yes: bool, dry_run: bool) -> int:
-    from .calibrate import build_stimulus, run_measurements, write
+    from .calibrate import PLAYBACK_RATE, build_stimulus, run_measurements, write
+    from .devices import Speaker
 
     if not yes:
         print("This plays audio through the speakers twice (~6 s). Re-run with --yes.", file=sys.stderr)
         return 2
     out_dir = cfg.data_dir / "calibration"
     stimulus = build_stimulus(_tts(cfg), out_dir)
-    calibration = run_measurements(stimulus=stimulus, out_dir=out_dir)
+    calibration = run_measurements(
+        stimulus=stimulus,
+        out_dir=out_dir,
+        open_speaker=lambda: Speaker(PLAYBACK_RATE, device=cfg.audio.output_device),
+    )
     print(f"noise floor : {calibration.noise_floor_rms:.5f}")
     print(f"speech level: {calibration.speech_level_rms:.5f}")
     print(f"echo delay  : {calibration.delay_ms} ms")
     print(f"echo ERLE   : {calibration.echo_erle_db:.1f} dB")
     print(f"vad threshold: {calibration.vad_threshold}")
     print(f"barge-in mode: {calibration.barge_in}")
+    print(f"playback buffer: {calibration.playback_buffer_ms / 1000:.2f} s")
     if dry_run:
         return 0
     path = write(calibration, cfg.data_dir)
@@ -270,16 +280,24 @@ def headphones_mode(cfg):
 
 
 def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphones: bool = False) -> int:
+    _dbg(
+        f"config: barge_in={cfg.barge_in} vad={cfg.audio.vad_threshold:.4f} "
+        f"aec_delay_ms={cfg.audio.aec_delay_ms} margin_ms={cfg.audio.playback_margin_ms} "
+        f"trigger={cfg.audio.trigger}"
+    )
     if headphones:
         cfg = headphones_mode(cfg)
         print("headphones mode: you can interrupt while I speak", file=sys.stderr)
     supervisor = _supervise(cfg)
+    if wav is None and supervisor.managed:
+        print(CUE_STARTING, file=sys.stderr, flush=True)
     supervisor.start_all()
+    _dbg(f"engines started ({supervisor.managed} managed)")
     try:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.connect(str(cfg.socket_path))
     except OSError:
-        print("daemon 未啟動。請先另開終端執行：\n  uv run mind daemon", file=sys.stderr)
+        print("daemon is not running. start it in another terminal:\n  uv run mind daemon", file=sys.stderr)
         supervisor.stop_all()
         return 3
 
@@ -299,6 +317,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
         ).encode()
     )
 
+    _dbg(f"connected {cfg.socket_path}")
     speech: "queue.Queue[str]" = queue.Queue()
     stop = threading.Event()
     interrupt = threading.Event()
@@ -309,7 +328,11 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     idle = threading.Event()
     idle.set()
     threading.Thread(target=_read_events, args=(connection, speech, stop, finished, active_turn), daemon=True).start()
-    threading.Thread(target=_speak_loop, args=(cfg, speech, stop, idle, out, reference, far_active, interrupt), daemon=True).start()
+    threading.Thread(
+        target=_speak_loop,
+        args=(cfg, speech, stop, idle, out, reference, far_active, interrupt, active_turn),
+        daemon=True,
+    ).start()
 
     vad = EnergyVad(
         sample_rate=cfg.audio.sample_rate,
@@ -318,10 +341,23 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
         end_silence_ms=cfg.audio.end_silence_ms,
         min_speech_ms=cfg.audio.min_speech_ms,
     )
+    speech_onset = [0.0]
+
+    def _speech_started() -> None:
+        speech_onset[0] = time.monotonic()
+        _dbg(f"speech started (playback_active={far_active.is_set()})")
+
+    def _partial(text: str) -> None:
+        global PARTIAL_LINE_OPEN
+        sys.stderr.write(f"\r… {text}")
+        sys.stderr.flush()
+        PARTIAL_LINE_OPEN = True
+
     pipeline = VoicePipeline(
         vad=vad,
         asr=_asr(cfg),
-        on_partial=lambda text: print(f"\r… {text}", end="", file=sys.stderr),
+        on_partial=_partial,
+        on_speech_start=_speech_started,
         trigger=cfg.audio.trigger,
         pre_roll_ms=cfg.audio.pre_roll_ms,
         tail_pad_ms=cfg.audio.tail_pad_ms,
@@ -339,8 +375,16 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
         )
     aec = EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms) if cfg.audio.aec else None
     speech_ms = 0
+    ready = False
     try:
         for chunk in stream:
+            if not ready:
+                # The device opens on the first frame, so this is the honest
+                # moment to say the microphone is live.
+                if wav is None:
+                    _cue(CUE_READY)
+                _dbg("first frame captured")
+                ready = True
             loud = sum(sample * sample for sample in chunk) / max(len(chunk), 1) > cfg.audio.vad_threshold ** 2
             speech_ms = speech_ms + cfg.audio.frame_ms if loud else 0
             if should_interrupt(far_active=far_active.is_set(), barge_in=cfg.barge_in, speech_ms=speech_ms):
@@ -363,6 +407,11 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 chunk = apply_to_chunk(aec, chunk, reference, far_active)
             utter = pipeline.feed(chunk)
             if utter is not None and utter.text:
+                _dbg(
+                    f"utterance after {(time.monotonic() - speech_onset[0]) if speech_onset[0] else 0.0:.2f}s "
+                    f"(includes {cfg.audio.end_silence_ms} ms hangover), {len(utter.text)} chars, "
+                    f"partials={len(utter.partials)}, playback_active={far_active.is_set()}"
+                )
                 _send_input(connection, utter)
         if pipeline.capturing:
             utter = pipeline.finish()
@@ -394,8 +443,12 @@ def _drain(speech: "queue.Queue[str]", idle: threading.Event, *, timeout_s: floa
 
 
 def _send_input(connection: socket.socket, utter: Utterance) -> None:
+    global PARTIAL_LINE_OPEN
     # Partials already streamed on this line; erase it so the finished sentence
     # appears once instead of looking like the same speech was printed twice.
+    if PARTIAL_LINE_OPEN:
+        sys.stderr.write("\n")
+        PARTIAL_LINE_OPEN = False
     if sys.stdout.isatty():
         sys.stdout.write("\r\033[K")
     print(f"you › {utter.text}", flush=True)
@@ -406,11 +459,48 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
 
 PLAYBACK_MARGIN_S = 0.2
 BARGE_IN_SPEECH_MS = 200
+DEBUG = bool(os.environ.get("MIND_AUDIO_DEBUG"))
+PARTIAL_LINE_OPEN = False
+CUE_STARTING = "starting voice engine..."
+CUE_READY = "listening - talk now (Ctrl-C to quit)"
+CUE_YOUR_TURN = "listening - your turn"
+CLEAR_LINE = "\r\033[K"
 
 
 def should_interrupt(*, far_active: bool, barge_in: str, speech_ms: int) -> bool:
     """The user talking over us is only actionable when we are allowed to listen."""
     return far_active and barge_in != "half-duplex" and speech_ms >= BARGE_IN_SPEECH_MS
+
+
+def should_cue_turn(*, turn_active: bool, pending_speech: bool) -> bool:
+    """Say "your turn" when playback ends, before the user starts guessing.
+
+    In half-duplex the microphone is closed for the whole answer, so the only
+    moment the user learns it is open again is this cue. An ack clip also ends
+    its playback while the answer is still being produced; that is not the
+    user's turn, and cuing there would invite an interruption mid-answer.
+    """
+    return not turn_active and not pending_speech
+
+
+def _dbg(message: str) -> None:
+    global PARTIAL_LINE_OPEN
+    if not DEBUG:
+        return
+    now = time.time()
+    stamp = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now % 1 * 1000):03d}"
+    if PARTIAL_LINE_OPEN:
+        # Never erase: stdout may be mid-line on the same terminal, and erasing
+        # what another stream wrote is what scrambled the log.
+        sys.stderr.write("\n")
+        PARTIAL_LINE_OPEN = False
+    print(f"[{stamp}] {message}", file=sys.stderr, flush=True)
+
+
+def _cue(text: str) -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write(CLEAR_LINE)
+    print(text, flush=True)
 
 
 class PlaybackGate:
@@ -421,13 +511,19 @@ class PlaybackGate:
     hear itself, so the gate owns the end time instead of the writer.
     """
 
-    def __init__(self, active: threading.Event) -> None:
+    def __init__(self, active: threading.Event, *, margin_s: float = PLAYBACK_MARGIN_S) -> None:
         self._active = active
         self._until = 0.0
+        self._margin_s = margin_s
 
     @property
     def active(self) -> bool:
         return self._active.is_set()
+
+    @property
+    def pending_s(self) -> float:
+        """Audio written but not yet played, in seconds."""
+        return max(0.0, self._until - time.monotonic())
 
     def mark(self, duration_s: float) -> None:
         """Queue a clip: playback is FIFO, so durations add up.
@@ -435,9 +531,13 @@ class PlaybackGate:
         `max(now + duration)` was wrong as soon as two clips were queued while
         the first was still playing: it opened the microphone before the second
         clip had been heard, and the tail of every answer was captured.
+
+        The margin is not added here: streaming synthesis marks every chunk, so
+        a per-chunk margin kept the microphone closed for 0.2 s times the chunk
+        count — ten seconds of dead air after a long answer.
         """
         start = max(self._until, time.monotonic())
-        self._until = start + duration_s + PLAYBACK_MARGIN_S
+        self._until = start + duration_s
         self._active.set()
 
     def release(self) -> None:
@@ -446,15 +546,21 @@ class PlaybackGate:
         self._active.clear()
 
     def tick(self) -> bool:
-        if self._active.is_set() and time.monotonic() >= self._until:
+        deadline = self._until + self._margin_s
+        if self._active.is_set() and time.monotonic() >= deadline:
             self._active.clear()
             return True
         return False
 
 
 def _sentence_end(text: str) -> int | None:
-    # Commas count: a clause is enough to start speaking, and waiting for a
-    # long sentence is exactly the delay the user hears.
+    """Split at sentence ends only, never at commas.
+
+    Every fragment costs a fresh synthesis round trip, and the first packet of
+    each takes about a second; splitting a sentence at its commas would add
+    more waiting than it removes. Speech starts when the first sentence is
+    complete.
+    """
     for index, char in enumerate(text):
         if char in "。！？.!?\n":
             return index
@@ -487,6 +593,8 @@ def _read_events(
             except json.JSONDecodeError:
                 continue
             kind = event.get("type")
+            if kind in ("turn.start", "turn.end", "assistant.end", "job.report"):
+                _dbg(f"event {kind} {event.get('reason') or ''}".rstrip())
             if kind == "turn.start" and active_turn is not None:
                 active_turn[0] = event.get("turn_id")
             elif kind == "turn.end" and active_turn is not None:
@@ -501,6 +609,7 @@ def _read_events(
                 # Speak sentence by sentence while the model is still writing:
                 # waiting for the full answer is what made a reply feel slow.
                 if not pending[1]:
+                    _dbg("first delta")
                     print("mind › ", end="", flush=True)
                     pending[1] = "1"
                 print(event.get("text", ""), end="", flush=True)
@@ -539,6 +648,7 @@ def _speak_loop(
     reference: ReferenceBuffer | None = None,
     far_active: threading.Event | None = None,
     interrupt: threading.Event | None = None,
+    active_turn: list[str | None] | None = None,
 ) -> None:
     from .wavfile import write_wav
 
@@ -546,16 +656,22 @@ def _speak_loop(
     # Kokoro builds its engine on the first call (~1.5 s). Do that now, while the
     # user is still talking, instead of when the first reply is ready.
     tts.synthesize("ok")
-    if os.environ.get("MIND_AUDIO_DEBUG"):
-        print(f"\n[tts] warmed up in {time.monotonic()-t:.2f}s", file=sys.stderr, flush=True)
+    _dbg(f"tts warmed up in {time.monotonic()-t:.2f}s")
     index = 0
     speaker: Speaker | None = None
-    gate = PlaybackGate(far_active) if far_active is not None else None
+    gate = (
+        PlaybackGate(far_active, margin_s=cfg.audio.playback_margin_ms / 1000)
+        if far_active is not None
+        else None
+    )
 
     def watch_playback() -> None:
         while not stop.is_set():
-            if gate is not None:
-                gate.tick()
+            if gate is not None and gate.tick() and out is None:
+                turn_active = bool(active_turn and active_turn[0])
+                _dbg(f"playback finished, mic reopens (turn_active={turn_active})")
+                if should_cue_turn(turn_active=turn_active, pending_speech=not idle.is_set()):
+                    _cue(CUE_YOUR_TURN)
             time.sleep(0.05)
 
     threading.Thread(target=watch_playback, daemon=True).start()
@@ -576,6 +692,7 @@ def _speak_loop(
                 speech.get_nowait()
             idle.set()
             continue
+        _dbg(f"speak queued: {text[:48]!r}")
         speakable = sanitize_for_speech(text)
         if not speakable:
             idle.set()
@@ -588,18 +705,29 @@ def _speak_loop(
             # whole clip without waiting for it to finish downloading.
             streamed: list[float] = []
             speaker_rate = None
+            gate_reported = False
+            was_playing = gate is not None and gate.active
             for chunk in tts.stream(speakable, speed=cfg.audio.tts_speed):
                 if speaker is None:
                     speaker = Speaker(CONVERT_RATE, device=cfg.audio.output_device)
                     speaker_rate = CONVERT_RATE
-                speaker.write(chunk)
                 if gate is not None:
+                    # Mark before writing: a blocking write would otherwise push
+                    # the estimate past the real end of the clip.
                     gate.mark(len(chunk) / (speaker_rate or CONVERT_RATE))
+                    if not gate_reported:
+                        # The device is already speaking when a second clip is
+                        # queued behind the first; saying "playback starts" there
+                        # was wrong and made the log look scrambled.
+                        _dbg(f"audio queued (device playing={was_playing})")
+                        gate_reported = True
+                speaker.write(chunk)
                 streamed.extend(chunk)
             synth_s = time.monotonic() - queued_at
-            if os.environ.get("MIND_AUDIO_DEBUG"):
-                print(f"\n[tts] streamed {synth_s:.2f}s for {len(streamed)/CONVERT_RATE:.2f}s audio",
-                      file=sys.stderr, flush=True)
+            _dbg(
+                f"tts streamed {synth_s:.2f}s for {len(streamed) / CONVERT_RATE:.2f}s audio"
+                + (f", queue ends in {gate.pending_s:.2f}s" if gate is not None else "")
+            )
             if reference is not None:
                 reference.push(streamed)
             if speech.empty():
@@ -607,8 +735,7 @@ def _speak_loop(
             continue
         spoken = tts.synthesize(speakable, speaker=cfg.audio.tts_speaker, speed=cfg.audio.tts_speed)
         synth_s = time.monotonic() - queued_at
-        if os.environ.get("MIND_AUDIO_DEBUG"):
-            print(f"\n[tts] synth={synth_s:.2f}s audio={spoken.duration_s:.2f}s", file=sys.stderr, flush=True)
+        _dbg(f"tts synth={synth_s:.2f}s audio={spoken.duration_s:.2f}s")
         if out is not None:
             path = out.with_name(f"{out.stem}-{index}{out.suffix or '.wav'}")
             write_wav(path, spoken.samples, spoken.sample_rate)
@@ -617,12 +744,17 @@ def _speak_loop(
         else:
             if reference is not None:
                 reference.push(spoken.samples)
-            if gate is not None:
-                gate.mark(spoken.duration_s)
             if speaker is None or speaker.rate != spoken.sample_rate:
                 if speaker is not None:
                     speaker.close()
                 speaker = Speaker(spoken.sample_rate, device=cfg.audio.output_device)
+            if gate is not None:
+                # Before the write: this one blocks for the whole clip.
+                gate.mark(spoken.duration_s)
+                _dbg(
+                    f"audio queued {spoken.duration_s:.2f}s "
+                    f"(device playing={gate.active}, queue ends in {gate.pending_s:.2f}s)"
+                )
             speaker.write(spoken.samples)
         if speech.empty():
             idle.set()

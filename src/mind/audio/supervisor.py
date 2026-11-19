@@ -109,6 +109,11 @@ class Supervisor:
     def __init__(self) -> None:
         self._engines: list[ManagedEngine] = []
 
+    @property
+    def managed(self) -> int:
+        """How many engines this supervisor will start; 0 means nothing to wait for."""
+        return len(self._engines)
+
     def manage(self, engine: ManagedEngine) -> ManagedEngine:
         self._engines.append(engine)
         return engine

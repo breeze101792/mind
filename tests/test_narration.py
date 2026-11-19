@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+
+import pytest
 
 from mind.core.bus import EventBus
 from mind.core.narration import Narration
@@ -35,6 +38,27 @@ async def test_close_turn_flushes_queued_utterance(cfg):
     narration.acknowledge(turn_id="t1", job_id="j2", template_key="read", session_id="s")
     assert await narration.close_turn("t1") == spoken
 
+
+async def test_repeat_ack_in_a_new_turn_is_spoken(cfg):
+    narration = Narration(cfg, EventBus())
+    narration.acknowledge(turn_id="t1", job_id="j1", template_key="search", session_id="s")
+    assert await narration.close_turn("t1") == "我查一下。"
+    narration.acknowledge(turn_id="t2", job_id="j2", template_key="search", session_id="s")
+    assert await narration.close_turn("t2") == "我查一下。"
+
+
+async def test_repeated_progress_is_dropped(cfg):
+    fast = replace(cfg, narration=replace(cfg.narration, progress_interval_ms=0))
+    bus = EventBus()
+    narration = Narration(fast, bus)
+    sub = bus.subscribe("s")
+    narration.note_job_started("j1")
+    narration.progress(job_id="j1", elapsed_ms=10_000, session_id="s")
+    narration.progress(job_id="j1", elapsed_ms=10_000, session_id="s")
+    await narration.drain()
+    await asyncio.wait_for(sub.next_event(), timeout=0.2)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(sub.next_event(), timeout=0.05)
 
 async def test_progress_respects_thresholds(cfg):
     bus = EventBus()

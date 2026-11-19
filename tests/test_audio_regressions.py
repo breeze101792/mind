@@ -10,7 +10,13 @@ from __future__ import annotations
 import threading
 import time
 
-from mind.audio.app import BARGE_IN_SPEECH_MS, PlaybackGate, _sentence_end, should_interrupt
+from mind.audio.app import (
+    BARGE_IN_SPEECH_MS,
+    PlaybackGate,
+    _sentence_end,
+    should_cue_turn,
+    should_interrupt,
+)
 from mind.audio.pipeline import VoicePipeline
 from mind.audio.vad import EnergyVad, frames
 
@@ -40,6 +46,54 @@ def test_gate_queues_durations_instead_of_taking_the_longest():
     assert gate._until > first_deadline + 0.4, "the second clip must add its own length"
     gate.mark(0.1)
     assert gate._until > first_deadline + 0.5
+
+
+def test_gate_margin_is_charged_once_not_per_chunk():
+    """Streaming synthesis marks every chunk; the margin must not accumulate.
+
+    20 chunks of 50 ms is one second of audio. A margin per chunk held the
+    microphone closed for 1 + 20 * 0.2 s, which the user heard as the answer
+    ending and then a long silence before they were allowed to talk.
+    """
+    active = threading.Event()
+    gate = PlaybackGate(active)
+    for _ in range(20):
+        gate.mark(0.05)
+    time.sleep(0.9)
+    assert gate.active, "still playing"
+    time.sleep(0.45)
+    assert gate.tick() is True, "one second of audio plus one margin, not twenty"
+
+
+def test_gate_margin_is_configurable():
+    active = threading.Event()
+    gate = PlaybackGate(active, margin_s=0.5)
+    gate.mark(0.1)
+    time.sleep(0.35)
+    assert gate.active, "a longer margin keeps the microphone closed longer"
+    time.sleep(0.4)
+    assert gate.tick() is True
+
+
+def test_debug_flag_prints_timestamped_lines(capsys):
+    from mind.audio import app
+
+    assert app.build_parser().parse_args(["session", "--debug"]).debug
+    previous = app.DEBUG
+    try:
+        app.DEBUG = True
+        app._dbg("hello")
+    finally:
+        app.DEBUG = previous
+    err = capsys.readouterr().err
+    assert err.startswith("[") and "hello" in err and err.count(":") >= 2
+
+
+def test_turn_cue_only_when_the_answer_is_actually_over():
+    """The ack clip ends its playback while the answer is still running."""
+    assert should_cue_turn(turn_active=False, pending_speech=False)
+    assert not should_cue_turn(turn_active=True, pending_speech=False)
+    assert not should_cue_turn(turn_active=False, pending_speech=True)
 
 
 def test_sentences_end_on_full_stops_only():

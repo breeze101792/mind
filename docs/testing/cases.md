@@ -1,6 +1,6 @@
 # 測試案例
 
-狀態：draft · 更新：2026-11-18 · 策略見 `TEST_PLAN.md`
+狀態：draft · 更新：2026-11-19 · 策略見 `TEST_PLAN.md`
 
 `層`：U 單元、I 整合、S 靜態、H 實機、M 手動（需真實模型）。
 預期結果寫成可判定的句子；「恰好一次」「不得出現」這類字樣即為斷言。
@@ -92,7 +92,8 @@
 | T-NAR-02 | I | 任務 1200 ms | 恰好一句 `ack` |
 | T-NAR-03 | U | 任務 90 s | `narration` 共 ≤3 句，間隔 ≥60 s |
 | T-NAR-04 | U | 同優先序排入 3 句 | 輸出順序等於抵達順序 |
-| T-NAR-05 | U | 連續兩句相似度 0.95 | 第二句被丟棄 |
+| T-NAR-05 | U | 同一任務連續兩句近似的 `progress`（相似度 0.95） | 第二句被丟棄 |
+| T-NAR-13 | U | 兩個回合先後各觸發一次同模板的 `ack` | 兩句都送出，第二個回合的 `spoken_text` 含確認語 |
 | T-NAR-06 | U | `close_turn` 後延遲觸發計時器 | 不再產生任何句子 |
 | T-NAR-07 | I | 兩個任務在 1 s 內完成 | 一則合併報告 |
 | T-NAR-08 | U | `quiet_hours` 內任務完成 | 只入 outbox；`ack`／`progress` 不入 outbox |
@@ -133,6 +134,9 @@
 | T-AGT-09 | I | 任務報告與使用者新回合同時 | 句子不交錯，各自完整 |
 | T-AGT-10 | I | 模型要求 8 輪以上工具 | 以現有資訊作答，`reason=budget` |
 | T-AGT-11 | I | 本回合所有工具都被拒 | 模型用現有資訊回答，畫面無錯誤 |
+| T-AGT-13 | I | 慢工具掛起後立刻送下一個 `input.text` | 新回合在任務跑完前完成，`job.report` 在其後才出現 |
+| T-AGT-14 | I | 任務仍執行時送「查到了嗎」 | 該回合的 context 含「查詢進行中」一行；模型不建立第二個任務 |
+| T-AGT-15 | I | 聲音任務的 `report` 回合 | `spoken_text` 等於報告文字；context 含「一兩句講完」的限制 |
 
 ## 對話（CONV）
 
@@ -164,6 +168,10 @@
 | T-SUB-04 | U | 父層收到的內容 | 只有結構化摘要，長度 ≤ 上限 |
 | T-SUB-05 | I | 子 session 拋錯 | 父回合完成，使用者看到一行 |
 | T-SUB-06 | S | P1 建置的工具表 | 無 `spawn_subagent` |
+| T-SUB-07 | U | 子代理的第一個 context | 順序為 `system`、`Now: …`、`brief`；時間由 runner 注入 |
+| T-SUB-08 | U | `subagent.timeout_ms ≥ 30 s` | 啟動記 warning，不拒絕 |
+| T-SUB-09 | U | 子代理每輪都先講一句計畫再呼叫工具 | 摘要只含最後一輪的文字，不含計畫句 |
+| T-SUB-10 | U | 剩餘時間 < `ANSWER_RESERVE_MS` | 下一次模型呼叫的 `tools` 為空，模型被迫作答 |
 
 ## 語音（VOICE / AUD，P2）
 
@@ -183,6 +191,9 @@
 | T-AUD-05 | H | 播放 10 分鐘不說話 | 自身回音觸發 0 次 |
 | T-AUD-06 | I | 殺掉音訊行程 | 5 s 內降級純文字，回合可用 |
 | T-AUD-07 | I | 純中文輸入 | 同 T-VOICE-06 |
+| T-AUD-08 | U | 回合進行中確認語播完；回合已結束且無待播句子 | 前者不出提示，後者出一次「可以說話 ▸」 |
+| T-AUD-09 | U | 20 個 50 ms 音框連續標記 | 開麥時間 ≈ 1.0 s ＋ `playback_margin_ms`；不得為每框各加一次 margin |
+| T-AUD-10 | H | 寫入 2 s 音訊並計時 | 返回的緩衝量介於 0 與 2 s；證明播放路徑會反壓，時間軸可重建播完時刻 |
 
 ## daemon（DMN）
 
@@ -205,6 +216,30 @@
 | T-SH-04 | U | 2 MB 檔案、上限 1 MB | 拒絕並說明大小 |
 | T-SH-05 | U | 執行全部工具後比對目錄樹 | 完全未變 |
 | T-SH-06 | U | 目錄 5000 項、上限 200 | 回 200 項且 `truncated=true` |
+
+## 網路取用（WS）
+
+以 `httpx.MockTransport` 造假搜尋後端與假頁面，不連真網路、不使用真實端點。
+
+| ID | 層 | 內容 | 預期 |
+| --- | --- | --- | --- |
+| T-WS-01 | U | 假後端回 30 筆、`max_results=8` | `items` 恰好 8 筆，四欄皆為字串，`snippet` ≤300 字元，`truncated=true` |
+| T-WS-02 | U | 假後端回 503，URL 帶 query | `isError`，文字以 `ERR-WS-001` 開頭，含狀態碼與 host，**不含** query 字串 |
+| T-WS-03 | U | 假後端回 HTML | `isError`，`ERR-WS-002`，不拋例外 |
+| T-WS-04 | U | 未給 `--searxng-url`；另一案給含 userinfo 或 query 的端點 | 皆 `SystemExit`，訊息含用法，未建立 server |
+| T-WS-05 | U | HTML 含 `script`、`style`、註解、多層標籤、`&amp;` | 文字不含 script／style 內容與註解，連續空白收斂為一個，`&amp;` 解為 `&`，首末行為固定標記行 |
+| T-WS-06 | U | 目標回 `application/json`，本文含中文 | 內容段與原始本文逐字元相同，未被整形 |
+| T-WS-07 | U | 目標回 `image/png`；另一案完全沒有 `Content-Type` | 皆 `isError`，`ERR-WS-004`，型別名正確（缺時為 `(none)`） |
+| T-WS-08 | U | 3 MB HTML、`--max-bytes 262144`、`max_chars=500` | `truncated=true`，`text` ≤505 字元（含標記行），`bytes` 為 262144 |
+| T-WS-09 | U | `url=file:///etc/passwd` | `isError`，`ERR-WS-004`，未送出任何請求 |
+| T-WS-10 | U | `--timeout-ms 300`，假後端每 100 ms 送 1 byte 且永不結束 | 1 s 內回 `isError`，`ERR-WS-003`，不留懸置協程 |
+| T-WS-11 | U | 兩個工具各呼叫一次 | 請求方法皆為 `GET`，header 無 cookie 與 `Authorization`，`User-Agent` 以 `mind-websearch/` 開頭 |
+| T-WS-12 | U | 目標以 302 自我指向 | `isError`，`ERR-WS-005`，請求數 ≤6 |
+| T-WS-13 | I | `tools.inline=[]`、`ack_threshold_ms=50`、工具延遲 300 ms | 確認語恰好一句，回合 `reason=suspended`；任務完成後另起 `report` 回合 |
+| T-WS-14 | I | 以含 `[mcp.servers.web]` 與兩條權限規則的設定啟動 | `tool_specs_for_model()` 含 `web.search`、`web.fetch`；拿掉權限規則後兩者皆不在清單中 |
+| T-WS-15 | I | 一次 `web.fetch` 呼叫 | 稽核檔恰好多一行，`server=web`、`tool=fetch` |
+| T-WS-16 | U | `http://user:pass@host/` | `isError`，`ERR-WS-004`，未送出請求 |
+| T-WS-17 | U | `max_chars=6000` 且回傳 6000 個中文字 | 序列化後 ≤24576 bytes；超出時從尾端截並令 `truncated=true` |
 
 ## 系統與整合（SYS）
 
@@ -264,4 +299,28 @@
 | ERR-MEM-001～006 | T-MEM-02、T-MEM-03、T-MEM-13、T-MEM-14、T-SYS-01、T-MEM-12 |
 | ERR-DMN-001～005 | T-DMN-06、T-DMN-02、T-DMN-04 |
 | ERR-SH（工具回應） | T-SH-01～04 |
+| ERR-WS-001～005 | T-WS-02、T-WS-03、T-WS-10、T-WS-07 與 T-WS-16、T-WS-12 |
 | ERR-AUD-001～004 | T-AUD-06、T-AUD-01 |
+
+## 真實對話（LIVE，層 M，需真模型）
+
+`tests/test_live_tools.py`，以 `uv run pytest -m model` 執行。每個案例都是一段自然語言對話：真的模型、真的 MCP server、真的網路，斷言兩件事——**這一回合的稽核記錄真的呼叫了該工具**，以及**有講出答案**（`spoken_text` 或報告文字非空）。沒有 mock。
+
+每個工具四個情境，**中文兩個、英文兩個**；同一組內用不同檔案、不同主題，避免模型直接引用前一句的結果而不呼叫工具。
+
+| ID | 工具 | 內容 | 預期 |
+| --- | --- | --- | --- |
+| L-01 | `shell.fs_list` | 列目錄、遞迴看深度、中英各二 | 每回合稽核含 `shell.fs_list`，且有回答 |
+| L-02 | `shell.fs_read` | `notes.txt` 第一行、`beta.md` 標題、`alpha.md` 第二行、`delta.txt` 全文 | 每回合含 `shell.fs_read` |
+| L-03 | `shell.fs_find` | `*.md`、`notes*`、`*.txt`、`nested*` | 每回合含 `shell.fs_find` |
+| L-04 | `shell.grep` | `todo`、`ROTATE` 忽略大小寫、片語、子目錄 | 每回合含 `shell.grep` |
+| L-05 | `web.search` | 台中飯店地址、台積電股價、Taipei 101、高雄天氣（中英各二） | 每回合含 `web.search`（父層或子代理都算） |
+| L-06 | `web.fetch` | example.com、example.org、iana 說明頁、example.net | 每回合含 `web.fetch` |
+| L-07 | `memory.write_memory` | 編輯器、專案路徑、偏好、工作領域（中英各二） | 每回合含 `memory.write_memory`；永久記憶含 neovim 與 embedded |
+| L-08 | `memory.write_note` | 啟動、語音、測試、log 路徑四則筆記（中英各二） | 每回合含 `memory.write_note`；`notes/` 至少 4 個檔 |
+| L-09 | `subagent.spawn` | 四個不同主題（中英各二） | 每回合含 `subagent.spawn`、`reason=suspended`、有子逐字稿 |
+| L-10 | 多輪 | 中文查詢掛起後，用英文插話 | 確認語先出；插話回合自己沒有工具呼叫、先答完；`job.report` 在其後且非空 |
+| L-11 | 多輪 | 同 session：英文查詢 → 中文閒聊 → 中文查詢 | 兩個查詢各自掛起並回報；閒聊回合不掛起 |
+| L-12 | 多輪 | 同 session：英文 `fs_list` → 中文 web 查詢 | 兩個工具都成功，session 不混淆 |
+
+L-10～L-12 驗的就是設計主張：**交付子代理之後仍然可以繼續對話，子代理完成才回報**。順序是斷言的一部分，不是觀察。

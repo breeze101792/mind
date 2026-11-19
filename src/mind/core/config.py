@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import logging
 import os
 import re
 import sys
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG = "./mind.toml"
+# Mirrors MCPManager.DEFAULT_CALL_TIMEOUT_MS; config must not import the MCP layer.
+MCP_CALL_TIMEOUT_HINT_MS = 30000
 VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 ALLOWED_ACTIONS = ("allow", "ask", "deny")
 TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -36,7 +39,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "quiet_hours",
     },
     "permissions": {"default", "timeout_text_ms", "timeout_voice_ms", "reask_max_per_turn", "rules"},
-    "tools": {"result_max_bytes", "retry_max", "denial_max_per_turn", "max_tool_rounds"},
+    "tools": {"result_max_bytes", "retry_max", "denial_max_per_turn", "max_tool_rounds", "inline", "inline_timeout_ms"},
     "subagent": {"max_steps", "timeout_ms", "token_budget"},
     "audio": {
         "enabled",
@@ -77,6 +80,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "input_device",
         "output_device",
         "quiet_hours",
+        "playback_margin_ms",
     },
     "memory": {
         "permanent_budget_tokens",
@@ -147,12 +151,14 @@ class ToolsConfig:
     retry_max: int = 2
     denial_max_per_turn: int = 2
     max_tool_rounds: int = 8
+    inline: tuple[str, ...] = ()
+    inline_timeout_ms: int = 25000
 
 
 @dataclass(frozen=True)
 class SubagentConfig:
     max_steps: int = 20
-    timeout_ms: int = 300000
+    timeout_ms: int = 25000
     token_budget: int = 100000
 
 
@@ -196,6 +202,7 @@ class AudioConfig:
     input_device: str = ""
     output_device: str = ""
     quiet_hours: tuple[str, ...] = ()
+    playback_margin_ms: int = 200
 
 
 @dataclass(frozen=True)
@@ -288,6 +295,17 @@ def _str(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise ConfigError("ERR-CFG-004", field_name, f"expected string, got {type(value).__name__}")
     return value
+
+
+def _patterns(value: Any, field_name: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ConfigError("ERR-CFG-004", field_name, "expected array of patterns")
+    patterns: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item or any(char.isspace() for char in item):
+            raise ConfigError("ERR-CFG-004", field_name, f"invalid pattern: {item!r}")
+        patterns.append(item)
+    return tuple(patterns)
 
 
 def _resolve(base: Path, value: str, field_name: str) -> Path:
@@ -427,8 +445,18 @@ def load(path: Path | None = None) -> Config:
         retry_max=_int(tools.get("retry_max", 2), "tools.retry_max"),
         denial_max_per_turn=_int(tools.get("denial_max_per_turn", 2), "tools.denial_max_per_turn"),
         max_tool_rounds=_int(tools.get("max_tool_rounds", 8), "tools.max_tool_rounds"),
+        inline=_patterns(tools.get("inline", []), "tools.inline"),
+        inline_timeout_ms=_int(tools.get("inline_timeout_ms", 25000), "tools.inline_timeout_ms"),
     )
     _require(tools_cfg.result_max_bytes >= 1024, "ERR-CFG-004", "tools.result_max_bytes", "expected >= 1024")
+    _require(tools_cfg.inline_timeout_ms > 0, "ERR-CFG-004", "tools.inline_timeout_ms", "expected > 0")
+    if tools_cfg.inline and tools_cfg.inline_timeout_ms >= MCP_CALL_TIMEOUT_HINT_MS:
+        logging.getLogger(__name__).warning(
+            "tools.inline_timeout_ms=%s is not below the MCP call timeout (%s ms); "
+            "an inline tool call will be abandoned by the client first",
+            tools_cfg.inline_timeout_ms,
+            MCP_CALL_TIMEOUT_HINT_MS,
+        )
 
     permissions_cfg = PermissionsConfig(
         default=_str(permissions.get("default", "deny"), "permissions.default"),
@@ -488,7 +516,28 @@ def load(path: Path | None = None) -> Config:
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),
         quiet_hours=tuple(audio.get("quiet_hours", [])),
+        playback_margin_ms=_int(audio.get("playback_margin_ms", 200), "audio.playback_margin_ms"),
     )
+    _require(
+        audio_cfg.playback_margin_ms >= 0,
+        "ERR-CFG-004",
+        "audio.playback_margin_ms",
+        "expected >= 0",
+    )
+
+    subagent_cfg = SubagentConfig(
+        max_steps=_int(subagent.get("max_steps", 20), "subagent.max_steps"),
+        timeout_ms=_int(subagent.get("timeout_ms", 25000), "subagent.timeout_ms"),
+        token_budget=_int(subagent.get("token_budget", 100000), "subagent.token_budget"),
+    )
+    _require(subagent_cfg.timeout_ms > 0, "ERR-CFG-004", "subagent.timeout_ms", "expected > 0")
+    if subagent_cfg.timeout_ms >= MCP_CALL_TIMEOUT_HINT_MS:
+        logging.getLogger(__name__).warning(
+            "subagent.timeout_ms=%s is not below the MCP call timeout (%s ms); "
+            "the client abandons the child before it can return a partial summary",
+            subagent_cfg.timeout_ms,
+            MCP_CALL_TIMEOUT_HINT_MS,
+        )
     return Config(
         path=config_path,
         data_dir=data_dir,
@@ -503,11 +552,7 @@ def load(path: Path | None = None) -> Config:
             context_budget_tokens=_int(llm.get("context_budget_tokens", 24000), "llm.context_budget_tokens"),
         ),
         narration=narration_cfg,
-        subagent=SubagentConfig(
-            max_steps=_int(subagent.get("max_steps", 20), "subagent.max_steps"),
-            timeout_ms=_int(subagent.get("timeout_ms", 300000), "subagent.timeout_ms"),
-            token_budget=_int(subagent.get("token_budget", 100000), "subagent.token_budget"),
-        ),
+        subagent=subagent_cfg,
         permissions=permissions_cfg,
         tools=tools_cfg,
         audio=audio_cfg,

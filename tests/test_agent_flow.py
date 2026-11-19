@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
-from mind.core.llm.mock import Script, ScriptToolCall
+from mind.core.llm.mock import MockProvider, Script, ScriptToolCall
 from support import agent_stack
 
 
@@ -81,6 +82,76 @@ async def test_suspended_record_contains_ack(cfg, mcp_server):
         records = (cfg.data_dir / "sessions" / "s4.jsonl").read_text(encoding="utf-8")
         assert '"spoken_text":"' in records
         assert '"reason":"suspended"' in records
+
+
+async def test_user_can_talk_while_a_slow_tool_runs(cfg, mcp_server):
+    provider = MockProvider(
+        [
+            Script([ScriptToolCall("t.slow2", {})]),
+            Script(["quick answer"]),
+            Script(["the slow result"]),
+        ]
+    )
+    async with agent_stack(cfg, mcp_server, provider=provider) as stack:
+        sub = stack.bus.subscribe("s9")
+        events = []
+        await stack.agent.handle_input(text="look it up", source="voice", session_id="s9")
+        async with asyncio.timeout(4.0):
+            while not any(
+                event.type == "turn.end" and event.payload["reason"] == "suspended" for event in events
+            ):
+                events.append(await sub.next_event())
+        assert any(
+            event.type == "narration" and event.payload["kind"] == "ack" for event in events
+        ), "the acknowledgement must be spoken before the turn is suspended"
+
+        await stack.agent.handle_input(text="never mind", source="voice", session_id="s9")
+        async with asyncio.timeout(4.0):
+            while not any(
+                event.type == "assistant.end" and "quick answer" in event.payload["display_text"]
+                for event in events
+            ):
+                events.append(await sub.next_event())
+        answered = next(
+            index
+            for index, event in enumerate(events)
+            if event.type == "assistant.end" and "quick answer" in event.payload["display_text"]
+        )
+        assert not any(event.type == "job.report" for event in events[:answered])
+
+
+async def test_running_lookup_is_announced_to_the_model(cfg, mcp_server):
+    provider = MockProvider(
+        [Script([ScriptToolCall("t.slow2", {})]), Script(["還在查"])]
+    )
+    async with agent_stack(cfg, mcp_server, provider=provider) as stack:
+        await stack.agent.handle_input(text="look it up", source="voice", session_id="s10")
+        await asyncio.sleep(0.3)
+        await stack.agent.handle_input(text="is it done", source="voice", session_id="s10")
+        await asyncio.sleep(0.3)
+        second = provider.calls[1]
+        assert any(
+            message["role"] == "system" and "background lookup" in message["content"]
+            for message in second
+        )
+
+
+async def test_voice_report_is_recorded_as_spoken(cfg, mcp_server):
+    provider = MockProvider([Script([ScriptToolCall("t.slow2", {})]), Script(["查到了，明天多雲"])])
+    async with agent_stack(cfg, mcp_server, provider=provider) as stack:
+        await stack.agent.handle_input(text="look it up", source="voice", session_id="s11")
+        await asyncio.sleep(1.8)
+        records = [
+            json.loads(line)
+            for line in (cfg.data_dir / "sessions" / "s11.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        report = [record for record in records if record.get("role") == "assistant" and record.get("kind") == "report"]
+        assert report, records
+        assert report[-1]["spoken_text"] == report[-1]["display_text"] != ""
+        assert any(
+            message["role"] == "system" and "one or two short sentences" in message["content"]
+            for message in provider.calls[-1]
+        )
 
 
 async def test_user_turn_is_persisted_before_the_answer(cfg, mcp_server):

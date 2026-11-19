@@ -82,7 +82,7 @@ mind › /tmp 下有 12 個檔案…
 `mind` 不啟動 daemon。socket 不存在或連不上時，印出：
 
 ```
-daemon 未啟動。請先另開終端執行：
+daemon is not running. start it in another terminal:
   uv run mind daemon
 ```
 

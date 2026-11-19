@@ -40,6 +40,7 @@ max_tool_rounds = 8
 "t.echo" = "allow"
 "t.ask" = "ask"
 "t.slow" = "allow"
+"t.slowlong" = "allow"
 "t.big" = "allow"
 "t.slow2" = "allow"
 """
@@ -87,6 +88,13 @@ async def mcp_server():
 
         await asyncio.sleep(1.2)
         return "slow2 result"
+
+    @server.tool()
+    async def slowlong() -> str:
+        import asyncio
+
+        await asyncio.sleep(0.3)
+        return "y" * 1200
 
     @server.tool()
     def big() -> str:

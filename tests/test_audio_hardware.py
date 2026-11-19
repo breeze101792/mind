@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from mind.audio.aec import AEC_FRAME_SAMPLES, EchoCanceller
+from mind.audio.calibrate import PLAYBACK_RATE, measure_playback_buffer
+from mind.audio.devices import Speaker
 from mind.audio.wavfile import read_wav, write_wav
 
 pytestmark = [pytest.mark.hardware, pytest.mark.slow]
@@ -236,3 +238,11 @@ def test_measure_room_erle_with_speech(cfg):
             f"speech echo is only attenuated by {erle:.1f} dB; the canceller models a "
             "tonal echo well but not this soundbar's broadband output"
         )
+
+
+def test_playback_buffer_is_measured_not_guessed():
+    """The write timeline can only reconstruct playback if the writer throttles."""
+    seconds = 2.0
+    buffer_ms = measure_playback_buffer(lambda: Speaker(PLAYBACK_RATE, device=""), seconds=seconds)
+    print(f"\nplayback buffer: {buffer_ms} ms")
+    assert 0 < buffer_ms < seconds * 1000, "the playback path must throttle before the clip is queued"
