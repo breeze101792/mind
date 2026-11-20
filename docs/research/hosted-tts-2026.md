@@ -3,6 +3,47 @@
 Checked 2026-11-18. Repo baseline: Chinese-first assistant, "voice end-to-end
 1.2–2.0 s" (`docs/README.md`, constraint 8), single user.
 
+## Correction, 2026-11-20
+
+The first pass recorded Azure styles as "English-only". The per-voice style table
+on `learn.microsoft.com/.../language-support?tabs=tts` contradicts that: the
+`zh-CN` neural voices carry full style sets, and the Dragon HD Flash Chinese
+voices do too (`zh-CN-Yunxi:DragonHDFlashLatestNeural` has `angry`, `cheerful`,
+`sad`, `depressed`, `fearful`, `news`; `zh-CN-XiaoxiaoNeural` has 19).
+Styles are per-voice, not per-language.
+
+The Traditional-Chinese side is the opposite: `zh-TW` has only three voices
+(`HsiaoChen`, `YunJhe`, `HsiaoYu`) and **every one has an empty style cell**. No
+Azure zh-TW voice has any style or emotion control. Only paralinguistic events
+(laughter, sighs, breathing) cross into Chinese on Dragon HD.
+
+Consequence for this repo: Azure's free tier buys emotion on **Simplified**
+Chinese, not on the Traditional Chinese this assistant is written in.
+
+## Traditional Chinese, 2026-11-20
+
+The rest of this document does not distinguish Simplified from Traditional. Read
+per script, the shortlist above collapses:
+
+- **Inworld TTS-2** is the only service that documents `zh-TW` as a supported
+  locale ("Mandarin (Traditional)", Tier 2) *and* documents emotion steering on
+  any voice, via bracketed instructions written in English
+  (`docs.inworld.ai/tts/capabilities/multilingual.md`, `.../steering.md`). Its
+  On-Demand plan is US$0 with "up to 70 min TTS included"; whether that allowance
+  resets monthly is not stated.
+- **Google Gemini-TTS** lists `cmn-tw` in its language table (Preview) with
+  prompt-driven style, but publishes no free tier.
+- **Everything else** is zh-TW without emotion (Azure's three voices, Google's
+  `cmn-TW` Standard/WaveNet, Alibaba `longantai_v3`, Volcengine `BV025`) or
+  emotion without zh-TW (Cartesia states emotion is English-only; MiniMax, Fish
+  and ElevenLabs document no zh-TW locale).
+- **Amazon Polly** has no zh-TW voice at all.
+
+Open weights do not solve it either: CosyVoice3, IndexTTS-2 and Chatterbox are
+trained on Simplified corpora and ship no script conversion (no opencc in
+CosyVoice's requirements), so Traditional input is out of distribution. No
+vendor documents whether a zh-TW voice reads Simplified characters correctly.
+
 ## Question
 
 Which hosted TTS vendors document instructable emotion, streaming with a published
@@ -27,7 +68,7 @@ list price, and terms that allow a personal assistant?
 | OpenAI gpt-4o-mini-tts | `instructions` free text | **not published** | chunked HTTP | no per-char rate; $12/1M audio tokens | yes | REST |
 | Google Chirp 3 HD | voice pick + `[pause]`, `speaking_rate` | **not published** | yes | 30 | yes (cmn-CN) | REST/gRPC stream |
 | Google Instant Custom Voice | pace/pause only | **not published** | yes | 60 | yes (cmn-CN) | REST |
-| Azure Dragon HD | `[whispering]` inline; `mstts:express-as` + `styledegree` 0.01–2 | **not published** | yes | 15 neural / 22 HD | styles English-only | WS/REST |
+| Azure Dragon HD | `[whispering]` inline; `mstts:express-as` + `styledegree` 0.01–2 | **not published** | yes | 15 neural / 22 HD | zh-CN only, per-voice style tables; zh-TW has none | WS/REST |
 | Amazon Polly neural | `amazon:domain name="news"` only | **not published** | yes | 16 neural / 30 generative | neural yes; generative no | REST/WS |
 | Cartesia Sonic 3.6 | `generation_config.emotion` enum (60), English only | "<90 ms first audio" (marketing) | yes | ~50 (derived) | zh yes; emotion en only | WS |
 | PlayHT Play3.0-mini | `emotion` enum + `style_guidance` 1–30 | 190 ms | yes | — **shut down 2025-12-31** | was mandarin | dead |
