@@ -18,6 +18,8 @@ TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "orphaned"})
 CANCEL_GRACE_S = 2.0
 PROGRESS_TICK_S = 1.0
 ACTIVE_STATES = frozenset({"queued", "running", "waiting_permission"})
+SUMMARY_TRUNCATION_MARK = "[truncated]"
+SESSION_TOOL_SUMMARY_CHARS = 512
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,7 @@ class ToolRunner:
                     "ok": outcome.ok,
                     "bytes": outcome.bytes,
                     "content": outcome.content,
+                    "structured": outcome.structured,
                     "error": outcome.error_code,
                 }
             )
@@ -127,14 +130,27 @@ class ToolRunner:
                     "args_digest": str(hash(json.dumps(call.arguments, sort_keys=True))),
                     "ok": outcome.ok,
                     "bytes": outcome.bytes,
-                    "summary": outcome.content[:512],
+                    "summary": outcome.content[:SESSION_TOOL_SUMMARY_CHARS],
                 },
             )
             if not outcome.ok and outcome.error_code in ("ERR-GW-003", "ERR-GW-002"):
                 break
         ok = all(item["ok"] for item in summaries) if summaries else True
-        head = summaries[0]["content"][:400] if summaries else ""
+        head = _job_summary(summaries, ctx.cfg.reports.max_chars) if summaries else ""
         return JobResult(ok, head or "no result", summaries)
+
+
+def _job_summary(summaries: list[dict[str, Any]], max_chars: int) -> str:
+    text = summaries[0]["content"]
+    for item in summaries:
+        structured = item["structured"]
+        nested = structured.get("summary") if isinstance(structured, dict) else None
+        if isinstance(nested, str) and nested:
+            text = nested
+            break
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - len(SUMMARY_TRUNCATION_MARK)] + SUMMARY_TRUNCATION_MARK
 
 
 OnFinished = Callable[[Job], Awaitable[None]]
@@ -212,6 +228,7 @@ class JobManager:
             turn_id=turn_id,
             job=job,
             progress=lambda: self._report_progress(job, session_id),
+            cfg=self._cfg,
         )
         task = asyncio.create_task(self._run(job, runner, context))
         self._tasks[job.job_id] = task

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from mind.core.memory.store import Memory, new_id
 
 
@@ -68,3 +70,32 @@ def test_memory_filename_is_ascii(cfg):
     memory.write_memory(kind="preference", body="使用者的編輯器是 neovim", reason="asked", source_session="s1")
     names = [path.name for path in (cfg.data_dir / "memory" / "permanent").glob("*.md")]
     assert names and all(name.isascii() for name in names)
+
+
+async def test_non_object_session_line_does_not_block_startup(cfg, caplog):
+    memory = Memory(cfg)
+    memory.ensure_layout()
+    session = new_id()
+    await memory.append_turn(session, {"role": "user", "text": "hello"})
+    memory.close()
+    path = cfg.data_dir / "sessions" / f"{session}.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("null\n")
+        handle.write("3\n")
+
+    restarted = Memory(cfg)
+    restarted.ensure_layout()
+    assert [passage.doc_id for passage in restarted.search("hello")] == [f"sess:{session}:1"]
+    assert "ERR-MEM-005" in caplog.text
+
+
+@pytest.mark.parametrize("slug", ["../../x", "a/b", "Upper", "", "a" * 65])
+def test_note_slug_cannot_escape_notes_dir(cfg, slug):
+    memory = Memory(cfg)
+    memory.ensure_layout()
+    with pytest.raises(ValueError, match="ERR-MEM-007"):
+        memory.write_note(slug, "title", "body")
+    with pytest.raises(ValueError, match="ERR-MEM-007"):
+        memory.delete_note(slug)
+    assert not (cfg.data_dir.parent / "x.md").exists()
+    assert not list((cfg.data_dir / "notes").glob("*.md"))

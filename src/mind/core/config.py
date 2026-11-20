@@ -16,11 +16,17 @@ from typing import Any
 DEFAULT_CONFIG = "./mind.toml"
 # Mirrors MCPManager.DEFAULT_CALL_TIMEOUT_MS; config must not import the MCP layer.
 MCP_CALL_TIMEOUT_HINT_MS = 30000
+REPORT_MAX_CHARS_MIN = 1024
+REPORT_MAX_CHARS_MAX = 65536
+REPORT_MAX_CHARS_DEFAULT = 4096
 VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 ALLOWED_ACTIONS = ("allow", "ask", "deny")
 TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+# `transcript` has no behaviour of its own yet; see `audio-pipeline.md`.
+BARGE_IN_MODES = ("half-duplex", "transcript", "aec")
+BARGE_IN_DEFAULT = "half-duplex"
 
-TOP_KEYS = {"schema_version", "daemon", "llm", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice"}
+TOP_KEYS = {"schema_version", "daemon", "llm", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice", "reports"}
 SECTION_KEYS: dict[str, set[str]] = {
     "daemon": {"socket_path", "log_level", "data_dir"},
     "llm": {
@@ -81,6 +87,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "output_device",
         "quiet_hours",
         "playback_margin_ms",
+        "speech_queue_max",
     },
     "memory": {
         "permanent_budget_tokens",
@@ -90,6 +97,7 @@ SECTION_KEYS: dict[str, set[str]] = {
     },
     "mcp": {"servers"},
     "voice": {"enabled", "quiet_hours"},
+    "reports": {"max_chars"},
 }
 SERVER_KEYS = {"transport", "command", "args", "url", "allowed_commands", "allowed_roots"}
 
@@ -203,6 +211,7 @@ class AudioConfig:
     output_device: str = ""
     quiet_hours: tuple[str, ...] = ()
     playback_margin_ms: int = 200
+    speech_queue_max: int = 8
 
 
 @dataclass(frozen=True)
@@ -211,6 +220,11 @@ class MemoryConfig:
     retrieval_top_k: int = 8
     retrieval_max_bytes: int = 16384
     session_retention_days: int = 0
+
+
+@dataclass(frozen=True)
+class ReportConfig:
+    max_chars: int = REPORT_MAX_CHARS_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -237,6 +251,7 @@ class Config:
     subagent: SubagentConfig
     audio: AudioConfig
     memory: MemoryConfig
+    reports: ReportConfig
     servers: tuple[ServerConfig, ...]
     barge_in: str = "half-duplex"
 
@@ -383,6 +398,19 @@ def _servers(raw: dict[str, Any]) -> tuple[ServerConfig, ...]:
     return tuple(servers)
 
 
+def _barge_in(value: object) -> str:
+    """The calibration tool writes this, not a human: an unknown value must not stop startup."""
+    if value in BARGE_IN_MODES:
+        return str(value)
+    logging.getLogger(__name__).warning(
+        "calibration barge_in=%r is not one of %s; using %s",
+        value,
+        ", ".join(BARGE_IN_MODES),
+        BARGE_IN_DEFAULT,
+    )
+    return BARGE_IN_DEFAULT
+
+
 def _calibration_overrides(data_dir: Path) -> dict[str, object]:
     import tomllib
 
@@ -422,6 +450,7 @@ def load(path: Path | None = None) -> Config:
     subagent = raw.get("subagent", {})
     audio = raw.get("audio", {})
     memory = raw.get("memory", {})
+    reports = raw.get("reports", {})
 
     data_dir = _resolve(base, daemon.get("data_dir") or ".mind", "daemon.data_dir")
     socket_path = _socket_path(daemon.get("socket_path", ""), base, config_path)
@@ -517,12 +546,29 @@ def load(path: Path | None = None) -> Config:
         output_device=str(audio.get("output_device", "")),
         quiet_hours=tuple(audio.get("quiet_hours", [])),
         playback_margin_ms=_int(audio.get("playback_margin_ms", 200), "audio.playback_margin_ms"),
+        speech_queue_max=_int(audio.get("speech_queue_max", 8), "audio.speech_queue_max"),
     )
     _require(
         audio_cfg.playback_margin_ms >= 0,
         "ERR-CFG-004",
         "audio.playback_margin_ms",
         "expected >= 0",
+    )
+    _require(
+        audio_cfg.speech_queue_max >= 1,
+        "ERR-CFG-004",
+        "audio.speech_queue_max",
+        "expected >= 1",
+    )
+
+    reports_cfg = ReportConfig(
+        max_chars=_int(reports.get("max_chars", REPORT_MAX_CHARS_DEFAULT), "reports.max_chars")
+    )
+    _require(
+        REPORT_MAX_CHARS_MIN <= reports_cfg.max_chars <= REPORT_MAX_CHARS_MAX,
+        "ERR-CFG-004",
+        "reports.max_chars",
+        f"expected {REPORT_MAX_CHARS_MIN} <= max_chars <= {REPORT_MAX_CHARS_MAX}",
     )
 
     subagent_cfg = SubagentConfig(
@@ -562,6 +608,7 @@ def load(path: Path | None = None) -> Config:
             retrieval_max_bytes=_int(memory.get("retrieval_max_bytes", 16384), "memory.retrieval_max_bytes"),
             session_retention_days=_int(memory.get("session_retention_days", 0), "memory.session_retention_days"),
         ),
+        reports=reports_cfg,
         servers=servers,
-        barge_in=str(calibration.get("barge_in", "half-duplex")),
+        barge_in=_barge_in(calibration.get("barge_in", BARGE_IN_DEFAULT)),
     )

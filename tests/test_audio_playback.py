@@ -1,0 +1,1062 @@
+"""Playing a queued sentence, and the cut report an interruption produces.
+
+Every player, synthesizer and clock here is a fake: the host has no sound card.
+The speak loop, the playback ledger and the event reader are the real ones.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import queue
+import subprocess
+import threading
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from mind.audio import app
+from mind.audio.aec import ReferenceBuffer
+from mind.audio.app import (
+    PlaybackGate,
+    PlaybackLedger,
+    SpeechItem,
+    _emit_reports,
+    _handle_interrupt,
+    _read_events,
+    _speak_loop,
+)
+from mind.audio.devices import Speaker, write_slice_samples
+
+RATE = 16000
+PLAY_RATE = app.CONVERT_RATE
+SLICE_MS = 20
+WAIT_S = 2.0
+POLL_S = 0.005
+REPORT_BARGE_IN = "barge_in"
+REPORT_TRUNCATED = "truncated"
+# The watcher polls every WATCHDOG_TICK_S; the host can add scheduler jitter on
+# top, but a reaction that waits for a clip to finish is far outside this.
+REACTION_BUDGET_S = 4 * app.WATCHDOG_TICK_S
+
+
+def _samples(seconds: float, *, rate: int = RATE, amplitude: float = 0.2) -> list[float]:
+    return [amplitude] * max(1, int(seconds * rate))
+
+
+def _wait_until(predicate, timeout: float = WAIT_S) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(POLL_S)
+    return predicate()
+
+
+def _stderr_contains(capsys, needle: str, *, timeout: float = 2.0) -> bool:
+    """Poll for a line on stderr; each `readouterr()` consumes what it returns."""
+    seen = ""
+    deadline = time.monotonic() + timeout
+    while needle not in seen and time.monotonic() < deadline:
+        seen += capsys.readouterr().err
+        if needle in seen:
+            return True
+        time.sleep(POLL_S)
+    return needle in seen
+
+
+class Trace:
+    """Ordered record shared by the fake player and the fake reference buffer."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, int]] = []
+
+    def add(self, kind: str, index: int) -> None:
+        self.events.append((kind, index))
+
+
+class CountingEvent(threading.Event):
+    """An Event that counts `clear()`, to pin the single-clearing-site rule."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.clears = 0
+
+    def clear(self) -> None:
+        self.clears += 1
+        super().clear()
+
+
+class FakePlayer:
+    """A player that records what it was given, and whether it was killed."""
+
+    def __init__(self, rate: int, device: str = "", *, trace: Trace | None = None) -> None:
+        self.rate = rate
+        self.device = device
+        self.trace = trace
+        self.writes: list[list[float]] = []
+        self.reference_lengths: list[int] = []
+        self.aborted = 0
+        self.closed = 0
+        self.abort_at: float | None = None
+        self.entered = threading.Event()
+        self.entered_count = 0
+        self.hold: threading.Event | None = None
+        self.observe = None
+        self.dead = False
+
+    def write(self, samples, *, cancel=None) -> int:
+        self.entered.set()
+        self.entered_count += 1
+        if self.observe is not None:
+            self.reference_lengths.append(self.observe())
+        if self.hold is not None:
+            self.hold.wait(timeout=WAIT_S)
+        if self.dead:
+            # ERR-AUD-003: the process is gone; nothing more is accepted.
+            return 0
+        if cancel is not None and cancel.is_set():
+            return 0
+        if self.trace is not None:
+            self.trace.add("write", len(self.writes))
+        self.writes.append(list(samples))
+        return len(samples)
+
+    def abort(self) -> None:
+        self.aborted += 1
+        self.abort_at = time.monotonic()
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class FakeTTS:
+    """Non-streaming synthesis: one clip per sentence."""
+
+    def __init__(self, seconds: float = 0.2, *, rate: int = RATE) -> None:
+        self.seconds = seconds
+        self.rate = rate
+        self.synthesized: list[str] = []
+
+    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+        self.synthesized.append(text)
+        samples = _samples(self.seconds, rate=self.rate)
+        return SimpleNamespace(samples=samples, sample_rate=self.rate, duration_s=len(samples) / self.rate)
+
+
+class StreamingTTS:
+    """Yields fixed chunks, optionally held so an interrupt can land mid-clip."""
+
+    def __init__(
+        self,
+        chunks: list[list[float]],
+        *,
+        hold: threading.Event | None = None,
+        close_error: BaseException | None = None,
+    ) -> None:
+        self.chunks = chunks
+        self.hold = hold
+        self.close_error = close_error
+        self.raised = False
+        self.streamed: list[str] = []
+
+    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+        return SimpleNamespace(samples=[0.0], sample_rate=RATE, duration_s=0.0)
+
+    def stream(self, text: str, *, speed: float = 1.0):
+        self.streamed.append(text)
+        try:
+            for index, chunk in enumerate(self.chunks):
+                if index and self.hold is not None:
+                    # Paced, so the interrupt lands while the generator is idle.
+                    self.hold.wait(timeout=WAIT_S)
+                yield chunk
+        except GeneratorExit:
+            # `tts_edge.stream` waits on its decoder here; the wait can time out.
+            if self.close_error is not None and not self.raised:
+                self.raised = True
+                raise self.close_error
+            return
+
+
+class BlockingTTS:
+    """A streaming synthesizer whose teardown blocks, then fails.
+
+    `tts_edge.stream` spends up to twelve seconds in teardown (`wait(10)` plus
+    `join(2)`), so the interrupt path must not run it inline.
+    """
+
+    def __init__(self, chunks: list[list[float]], *, hold: threading.Event | None = None) -> None:
+        self.chunks = chunks
+        self.hold = hold
+        self.blocking = threading.Event()
+        self.finished = threading.Event()
+        self.release = threading.Event()
+
+    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+        return SimpleNamespace(samples=[0.0], sample_rate=RATE, duration_s=0.0)
+
+    def stream(self, text: str, *, speed: float = 1.0):
+        try:
+            for index, chunk in enumerate(self.chunks):
+                if index and self.hold is not None:
+                    self.hold.wait(timeout=WAIT_S)
+                yield chunk
+        except GeneratorExit:
+            self.blocking.set()
+            self.release.wait(timeout=5.0)
+            self.finished.set()
+            raise subprocess.TimeoutExpired("ffmpeg", 10)
+
+
+class RecordingReference(ReferenceBuffer):
+    """The real buffer, recording each push and its place in the trace."""
+
+    def __init__(self, rate: int, *, trace: Trace | None = None, **kwargs) -> None:
+        super().__init__(rate, **kwargs)
+        self.trace = trace
+        self.pushed: list[list[float]] = []
+
+    def push(self, samples, src_rate: int) -> bool:
+        if self.trace is not None:
+            self.trace.add("push", len(self.pushed))
+        self.pushed.append(list(samples))
+        return super().push(samples, src_rate)
+
+
+class RecordingLedger(PlaybackLedger):
+    """The real ledger, recording what the interrupt path asked it to report."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[tuple[str, str]] = []
+
+    def request(self, turn_id: str, reason: str) -> None:
+        self.requests.append((turn_id, reason))
+        super().request(turn_id, reason)
+
+
+class FakeConnection:
+    """One fake daemon connection: replays events, records what we send."""
+
+    def __init__(self, events: list[dict] | bytes = ()) -> None:
+        self.incoming = (
+            events if isinstance(events, bytes) else b"".join(json.dumps(e).encode() + b"\n" for e in events)
+        )
+        self.sent: list[dict] = []
+        self.closed = False
+
+    def recv(self, size: int) -> bytes:
+        data, self.incoming = self.incoming[:size], self.incoming[size:]
+        return data
+
+    def sendall(self, data: bytes) -> None:
+        for line in data.decode().splitlines():
+            if line.strip():
+                self.sent.append(json.loads(line))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class SpeakRig:
+    """A live speak loop with fake engines."""
+
+    def __init__(
+        self,
+        cfg,
+        monkeypatch,
+        tts,
+        *,
+        reference=None,
+        margin_ms: int = 200,
+        interrupt: threading.Event | None = None,
+        player_hook=None,
+    ) -> None:
+        self.players: list[FakePlayer] = []
+        self.speech: queue.Queue[SpeechItem] = queue.Queue()
+        self.stop = threading.Event()
+        self.interrupt = interrupt if interrupt is not None else threading.Event()
+        self.idle = threading.Event()
+        self.far = threading.Event()
+        self.active_turn: list[str | None] = [None]
+        self.ledger = RecordingLedger()
+        self.reference = reference
+        self._trace = getattr(reference, "trace", None)
+        self._gate_next = False
+        self._player_hook = player_hook
+
+        def make_player(rate: int, device: str = "") -> FakePlayer:
+            player = FakePlayer(rate, device, trace=self._trace)
+            if self.reference is not None:
+                player.observe = lambda: len(self.reference)
+            if self._gate_next:
+                player.hold = threading.Event()
+                self._gate_next = False
+            if self._player_hook is not None:
+                self._player_hook(player, len(self.players))
+            self.players.append(player)
+            return player
+
+        monkeypatch.setattr(app, "Speaker", make_player)
+        monkeypatch.setattr(app, "_tts", lambda loaded: tts)
+        self.idle.set()
+        tuning = replace(cfg, audio=replace(cfg.audio, playback_margin_ms=margin_ms))
+        self.thread = threading.Thread(
+            target=_speak_loop,
+            args=(tuning, self.speech, self.stop, self.idle, None),
+            kwargs={
+                "reference": reference,
+                "far_active": self.far,
+                "interrupt": self.interrupt,
+                "active_turn": self.active_turn,
+                "ledger": self.ledger,
+            },
+            daemon=True,
+        )
+        self.thread.start()
+
+    def hold_next_player(self) -> None:
+        """The player created for the next sentence blocks until its hold opens."""
+        self._gate_next = True
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(timeout=WAIT_S)
+        for player in self.players:
+            if player.hold is not None:
+                player.hold.set()
+
+
+def _speak(cfg, monkeypatch, tts, **kwargs) -> SpeakRig:
+    return SpeakRig(cfg, monkeypatch, tts, **kwargs)
+
+
+# T-AUD-11
+def test_a_cancelled_write_stops_after_one_twenty_millisecond_slice():
+    slice_samples = write_slice_samples(PLAY_RATE)
+    assert slice_samples == PLAY_RATE * SLICE_MS // 1000
+
+    class FakeStdin:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+            self.on_write = None
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+            if self.on_write is not None:
+                self.on_write()
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    speaker = object.__new__(Speaker)
+    speaker._rate = PLAY_RATE
+    speaker._process = SimpleNamespace(stdin=FakeStdin())
+    sink = speaker._process.stdin
+
+    cancel = threading.Event()
+    sink.on_write = cancel.set  # the flag arrives while the first slice is going out
+    clip = _samples(0.1, rate=PLAY_RATE)
+    requested = len(clip)
+    assert requested == slice_samples * 5
+
+    written = speaker.write(clip, cancel=cancel)
+
+    assert written == slice_samples, "exactly one slice may reach the sink"
+    assert written < requested
+    assert len(sink.writes) == 1
+
+    # Without the flag the whole clip goes out; with the flag already set, nothing does.
+    sink.on_write = None
+    assert speaker.write(clip) == requested
+    already = threading.Event()
+    already.set()
+    sink.writes.clear()
+    assert speaker.write(clip, cancel=already) == 0
+    assert sink.writes == []
+
+
+# T-AUD-12
+def test_an_idle_interrupt_is_cleared_and_never_cuts_the_next_sentence(cfg, monkeypatch):
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=0.2))
+    try:
+        rig.hold_next_player()
+        rig.speech.put(SpeechItem("turn-a", "First sentence.", 15))
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+        first = rig.players[0]
+
+        # The user starts talking while the first sentence is being written.
+        rig.interrupt.set()
+        assert first.hold is not None
+        first.hold.set()
+
+        assert _wait_until(lambda: not rig.interrupt.is_set()), "the speak loop must clear the flag"
+        assert first.aborted == 1, "the player must be killed, not drained"
+
+        # An interrupt with nothing queued and nothing playing is cleared as well.
+        assert _wait_until(lambda: rig.idle.is_set())
+        rig.interrupt.set()
+        assert _wait_until(lambda: not rig.interrupt.is_set()), "an idle period must clear the flag too"
+
+        # The next sentence must be spoken in full: the stale flag must not cut it.
+        rig.speech.put(SpeechItem("turn-b", "Second sentence.", 16))
+        assert _wait_until(lambda: len(rig.players) >= 2 and rig.players[1].writes)
+        second = rig.players[1]
+        assert len(second.writes[0]) == len(_samples(0.2))
+        assert second.aborted == 0
+        assert rig.interrupt.is_set() is False
+    finally:
+        rig.close()
+
+
+# T-AUD-12
+def test_one_interrupt_is_handled_exactly_once(cfg, monkeypatch):
+    """The flag has one clearing site, and the cycles after it must not re-handle it."""
+    interrupt = CountingEvent()
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=1.0), interrupt=interrupt)
+    try:
+        rig.hold_next_player()
+        rig.speech.put(SpeechItem("turn-a", "First sentence.", 15))
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+        player = rig.players[0]
+
+        rig.interrupt.set()
+        player.hold.set()
+        assert _wait_until(lambda: not rig.interrupt.is_set())
+
+        # Several watchdog and queue-timeout cycles pass with the flag clear.
+        time.sleep(4 * app.WATCHDOG_TICK_S)
+        assert interrupt.clears == 1, "the flag is cleared once per interrupt, not once per cycle"
+        assert player.aborted == 1, "the interrupted player is killed once"
+        assert rig.ledger.requests == [("turn-a", REPORT_BARGE_IN)]
+
+        # A second interrupt is handled on its own, once.
+        rig.interrupt.set()
+        assert _wait_until(lambda: not rig.interrupt.is_set())
+        assert interrupt.clears == 2
+        assert player.aborted == 1, "nothing was playing, so nothing may be killed"
+        assert rig.ledger.requests == [("turn-a", REPORT_BARGE_IN)]
+    finally:
+        rig.close()
+
+
+# T-AUD-13
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_a_generator_that_raises_on_close_does_not_kill_the_speaker(cfg, monkeypatch):
+    """A failed teardown must cost one sentence, not the whole speak thread."""
+    hold = threading.Event()
+    tts = StreamingTTS(
+        [_samples(0.1, rate=PLAY_RATE), _samples(0.1, rate=PLAY_RATE)],
+        hold=hold,
+        close_error=subprocess.TimeoutExpired("ffmpeg", 10),
+    )
+    rig = _speak(cfg, monkeypatch, tts)
+    try:
+        rig.speech.put(SpeechItem("turn-a", "First sentence.", 15))
+        assert _wait_until(lambda: rig.players and rig.players[0].writes)
+
+        rig.interrupt.set()
+        hold.set()  # hand over the next chunk so the loop sees the flag
+
+        assert _wait_until(lambda: not rig.interrupt.is_set())
+        assert rig.players[0].aborted == 1
+        # The teardown runs on its own thread; let it finish and report.
+        gc.collect()
+        assert rig.thread.is_alive(), "a failed generator teardown must not end the speak thread"
+
+        rig.speech.put(SpeechItem("turn-b", "Second sentence.", 16))
+        assert _wait_until(lambda: len(rig.players) >= 2 and rig.players[1].writes), "the next sentence must still play"
+        assert rig.thread.is_alive()
+    finally:
+        rig.close()
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_closing_a_stream_swallows_a_teardown_failure():
+    tts = StreamingTTS(
+        [_samples(0.1, rate=PLAY_RATE)], close_error=subprocess.TimeoutExpired("ffmpeg", 10)
+    )
+    generator = tts.stream("anything")
+    next(generator)
+    stream: list = [generator]
+
+    app._close_stream(stream)
+
+    assert stream == [None], "the stream must be dropped even when closing it fails"
+
+
+# T-AUD-16
+def test_a_full_queue_drops_the_new_sentences_and_reports_truncation_once(capsys):
+    turn = "turn-cap"
+    text = "One. Two. Three. Four."
+    events = [
+        {"type": "turn.start", "turn_id": turn},
+        {"type": "assistant.delta", "turn_id": turn, "text": "One. "},
+        {"type": "assistant.delta", "turn_id": turn, "text": "Two. "},
+        {"type": "assistant.delta", "turn_id": turn, "text": "Three. "},
+        {"type": "assistant.delta", "turn_id": turn, "text": "Four."},
+        {"type": "assistant.end", "turn_id": turn, "display_text": text},
+    ]
+    connection = FakeConnection(events)
+    speech: queue.Queue[SpeechItem] = queue.Queue(maxsize=2)
+    ledger = PlaybackLedger()
+
+    _read_events(connection, speech, threading.Event(), threading.Event(), ledger, [None])
+
+    queued = []
+    while not speech.empty():
+        queued.append(speech.get_nowait())
+    assert [item.text for item in queued] == ["One.", " Two."], "the newest sentences are the ones dropped"
+    assert [item.cum_chars for item in queued] == [4, 9]
+
+    err = capsys.readouterr().err
+    assert err.count("speech queue is full") == 1, "the warning is printed once, not per dropped sentence"
+
+    now = time.monotonic()
+    assert ledger.take_ready(now=now, drained=False) == [], "the report waits for this turn's playback to drain"
+    ready = ledger.take_ready(now=now, drained=True)
+    assert [(report.turn_id, report.reason) for report in ready] == [(turn, REPORT_TRUNCATED)]
+    assert ready[0].heard_chars == 0, "nothing had played, so nothing may be reported as heard"
+    assert ledger.take_ready(now=now, drained=True) == [], "one report per turn"
+
+
+# T-AUD-21
+def test_the_watcher_kills_the_player_while_the_speak_thread_synthesizes(cfg, monkeypatch):
+    """The only cover for `_SpeakerSlot.mute`: silence must not wait for the synthesizer."""
+    hold = threading.Event()
+    in_block = threading.Event()
+
+    class PacedTTS(StreamingTTS):
+        def stream(self, text: str, *, speed: float = 1.0):
+            self.streamed.append(text)
+            try:
+                yield _samples(0.1, rate=PLAY_RATE)
+                in_block.set()
+                hold.wait(timeout=0.7)  # the decoder takes about a second per clip
+                in_block.clear()
+                yield _samples(0.1, rate=PLAY_RATE)
+            except GeneratorExit:
+                return
+
+    tts = PacedTTS([])
+    rig = _speak(cfg, monkeypatch, tts)
+    try:
+        rig.speech.put(SpeechItem("turn-synth", "A sentence.", 11))
+        assert _wait_until(lambda: in_block.is_set()), "the generator must be holding its next chunk"
+        player = rig.players[0]
+
+        flagged_at = time.monotonic()
+        rig.interrupt.set()
+
+        assert _wait_until(lambda: player.aborted >= 1, timeout=0.5)
+        assert player.abort_at is not None
+        assert player.abort_at - flagged_at < REACTION_BUDGET_S
+        assert in_block.is_set(), "the kill must happen while the synthesizer is still blocked"
+
+        # Let the speak thread reach the handler: it must find nothing left to kill.
+        hold.set()
+        assert _wait_until(lambda: not rig.interrupt.is_set())
+        assert player.aborted == 1, "the watcher and the interrupt handler must not both kill it"
+    finally:
+        hold.set()
+        rig.close()
+
+
+# T-AUD-21
+def test_a_cut_while_the_last_sentence_is_still_buffered_is_reported(cfg, monkeypatch):
+    turn = "turn-tail"
+    text = "This sentence is still coming out of the speaker."
+    events = [
+        {"type": "turn.start", "turn_id": turn},
+        {"type": "assistant.delta", "turn_id": turn, "text": text},
+        {"type": "assistant.end", "turn_id": turn, "display_text": text},
+        {"type": "turn.end", "turn_id": turn, "reason": "complete"},
+    ]
+    connection = FakeConnection(events)
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=1.0))
+    try:
+        _read_events(connection, rig.speech, rig.stop, threading.Event(), rig.ledger, rig.active_turn)
+        assert _wait_until(lambda: rig.players and rig.players[0].writes)
+        player = rig.players[0]
+
+        # The queue is empty and the clip is still playing from the player's buffer.
+        assert rig.speech.empty()
+        assert rig.far.is_set()
+        assert _emit_frames(connection, rig.ledger, rig.idle, frames=3) == [], "nothing to report yet"
+        rig.interrupt.set()
+
+        assert _wait_until(lambda: player.aborted >= 1), "the watcher must kill the player"
+        assert _wait_until(lambda: not rig.far.is_set()), "the gate opens with the cut"
+        assert _wait_until(lambda: rig.ledger.requests == [(turn, REPORT_BARGE_IN)])
+        assert player.aborted == 1, "the watcher and the interrupt handler must not both kill it"
+
+        _emit_reports(connection, rig.ledger, rig.idle)
+        reports = [message for message in connection.sent if message["type"] == "speech.report"]
+        assert reports, "an empty queue must not lose the cut report"
+        assert reports[-1]["turn_id"] == turn
+        assert reports[-1]["reason"] == REPORT_BARGE_IN
+        assert reports[-1]["heard_chars"] == 0, "the sentence was cut, so none of it was heard"
+    finally:
+        rig.close()
+
+
+# T-AUD-22
+def test_a_report_turn_cut_while_still_audible_has_a_non_zero_cut_point(cfg, monkeypatch):
+    turn = "turn-report"
+    text = "The lookup finished and the answer is forty two."
+    events = [
+        {"type": "turn.start", "turn_id": turn, "kind": "report"},
+        {"type": "job.report", "turn_id": turn, "text": text},
+        {"type": "assistant.end", "turn_id": turn, "display_text": text},
+        {"type": "turn.end", "turn_id": turn, "reason": "complete"},
+    ]
+    connection = FakeConnection(events)
+    # A real device buffers about two seconds; the long margin keeps the clip
+    # audible for the whole test instead of racing its own deadline.
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=0.05), margin_ms=1500)
+    try:
+        _read_events(connection, rig.speech, rig.stop, threading.Event(), rig.ledger, rig.active_turn)
+        assert _wait_until(lambda: rig.players and rig.players[0].writes)
+
+        # A report turn is one item, so its only cut point is its own end; the cut
+        # lands in the buffered tail, while it is still audible.
+        assert _wait_until(lambda: rig.ledger.drained(turn, now=time.monotonic()))
+        assert rig.far.is_set()
+        # One-shot on purpose: with the real 32 ms cadence the finished turn is
+        # forgotten before the cut arrives, which is the defect in
+        # `test_a_cut_after_the_last_sentence_played_keeps_the_whole_cut_point`.
+        rig.interrupt.set()
+        assert _wait_until(lambda: not rig.interrupt.is_set())
+
+        _emit_reports(connection, rig.ledger, rig.idle)
+        reports = [message for message in connection.sent if message["type"] == "speech.report"]
+        assert reports and reports[-1]["turn_id"] == turn
+        assert reports[-1]["reason"] == REPORT_BARGE_IN
+        assert reports[-1]["heard_chars"] == len(text)
+        assert reports[-1]["heard_chars"] > 0, "a cut report turn must not look unspoken"
+    finally:
+        rig.close()
+
+
+# T-AUD-23
+def test_a_missing_delta_suppresses_the_report_and_warns(capsys):
+    turn = "turn-gap"
+    events = [
+        {"type": "turn.start", "turn_id": turn},
+        {"type": "assistant.delta", "turn_id": turn, "text": "The answer starts here. "},
+        {"type": "assistant.end", "turn_id": turn, "display_text": "A completely different answer."},
+    ]
+    connection = FakeConnection(events)
+    ledger = PlaybackLedger()
+    idle = threading.Event()
+    idle.set()
+
+    _read_events(connection, queue.Queue(), threading.Event(), threading.Event(), ledger, [None])
+
+    assert "is not a prefix of display_text" in capsys.readouterr().err
+    ledger.request(turn, REPORT_BARGE_IN)
+    assert ledger.take_ready(now=time.monotonic(), drained=True) == []
+    _emit_reports(connection, ledger, idle)
+    assert [message for message in connection.sent if message["type"] == "speech.report"] == []
+
+
+# T-AUD-24
+def test_the_streaming_path_pushes_the_reference_before_each_chunk_is_written(cfg, monkeypatch):
+    trace = Trace()
+    reference = RecordingReference(RATE, trace=trace)
+    chunk_samples = PLAY_RATE // 10
+    chunks = [[0.2] * chunk_samples for _ in range(3)]
+    rig = _speak(cfg, monkeypatch, StreamingTTS(chunks), reference=reference)
+    try:
+        rig.speech.put(SpeechItem("turn-stream", "A streamed sentence.", 19))
+        assert _wait_until(lambda: rig.players and len(rig.players[0].writes) == len(chunks))
+
+        assert trace.events == [("push", 0), ("write", 0), ("push", 1), ("write", 1), ("push", 2), ("write", 2)]
+        assert [len(pushed) for pushed in reference.pushed] == [chunk_samples] * len(chunks)
+        # At each write the reference already held that chunk: never silent while synthesizing.
+        per_chunk = chunk_samples * RATE // PLAY_RATE
+        assert rig.players[0].reference_lengths == [per_chunk * (index + 1) for index in range(len(chunks))]
+
+        # The buffer holds the whole clip's reference by the end.
+        assert len(reference) == per_chunk * len(chunks)
+        assert set(reference.read(1)) == {0.2}
+    finally:
+        rig.close()
+
+
+# T-AUD-18
+def test_the_reference_is_cleared_when_playback_drains(cfg, monkeypatch):
+    turn = "turn-drain"
+    reference = ReferenceBuffer(RATE)
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=0.05), reference=reference, margin_ms=0)
+    try:
+        rig.speech.put(SpeechItem(turn, "Short sentence.", 15))
+        assert _wait_until(lambda: len(reference) > 0), "the clip's reference is pushed before the write"
+        assert _wait_until(lambda: len(reference) == 0), "the next answer must not hear this one's tail"
+        assert rig.ledger.drained(turn, now=time.monotonic()), "the clear comes from the drain, not a cut"
+    finally:
+        rig.close()
+
+
+# T-AUD-09
+def test_a_clip_queued_while_the_far_flag_is_read_is_not_cleared_by_the_tick():
+    """The gate's deadline and flag are one state: no read may open it mid-clip.
+
+    The capture thread reads the far-active flag, and the next answer's clip is
+    queued from inside that read. Tearing the deadline from the flag used to let
+    `tick()` clear the microphone open on the clip that had just been queued.
+    """
+
+    class MarkingEvent(threading.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_read = None
+
+        def is_set(self) -> bool:
+            callback, self.on_read = self.on_read, None
+            if callback is not None:
+                callback()
+            return super().is_set()
+
+    event = MarkingEvent()
+    gate = PlaybackGate(event, margin_s=0.0)
+    event.on_read = lambda: gate.mark(0.5)
+    gate.mark(0.0)  # a zero-length clip: over as soon as it is queued
+
+    closed = gate.tick()
+
+    assert closed, "the zero-length clip had played"
+    assert gate.pending_s == 0.0, "the gate opened while a clip was queued during the tick"
+
+    # The capture thread's read queues a clip; the gate must stay closed for it.
+    event.on_read = lambda: gate.mark(0.5)
+    event.is_set()
+    assert gate.tick() is False
+    assert gate.active
+    assert gate.pending_s > 0
+
+
+# ERR-AUD-003
+def test_a_dead_player_is_dropped_and_the_next_sentence_reopens_it(cfg, monkeypatch, capsys):
+    rig = _speak(
+        cfg,
+        monkeypatch,
+        FakeTTS(seconds=0.1),
+        player_hook=lambda player, index: setattr(player, "dead", index == 0),
+    )
+    try:
+        rig.speech.put(SpeechItem("turn-a", "First sentence.", 13))
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+        assert _wait_until(lambda: rig.idle.is_set()), "a sentence that never played must still open the mic"
+
+        err = capsys.readouterr().err
+        assert err.count("ERR-AUD-003") == 1, "one warning per failed sentence"
+
+        rig.speech.put(SpeechItem("turn-b", "Second sentence.", 14))
+        assert _wait_until(lambda: len(rig.players) == 2 and rig.players[1].writes)
+        assert rig.players[1].writes, "the next sentence must be audible"
+        assert rig.players[0].aborted == 1, "the dead player is stopped, not reused"
+        assert capsys.readouterr().err.count("ERR-AUD-003") == 0
+    finally:
+        rig.close()
+
+
+# ERR-AUD-003
+def test_a_dead_streaming_player_is_dropped_and_reported_once(cfg, monkeypatch, capsys):
+    chunks = [[0.1] * (PLAY_RATE // 20) for _ in range(3)]
+    rig = _speak(
+        cfg,
+        monkeypatch,
+        StreamingTTS(chunks),
+        player_hook=lambda player, index: setattr(player, "dead", index == 0),
+    )
+    try:
+        rig.speech.put(SpeechItem("turn-a", "First sentence.", 13))
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+        assert _wait_until(lambda: rig.idle.is_set())
+        assert capsys.readouterr().err.count("ERR-AUD-003") == 1
+
+        rig.speech.put(SpeechItem("turn-b", "Second sentence.", 14))
+        assert _wait_until(lambda: len(rig.players) == 2 and rig.players[1].writes)
+        assert capsys.readouterr().err.count("ERR-AUD-003") == 0
+    finally:
+        rig.close()
+
+
+# T-AUD-13 / T-AUD-21
+def test_the_interrupt_path_does_not_wait_for_the_teardown(cfg, monkeypatch, capsys):
+    hold = threading.Event()
+    tts = BlockingTTS(
+        [_samples(0.1, rate=PLAY_RATE), _samples(0.1, rate=PLAY_RATE)], hold=hold
+    )
+    rig = _speak(cfg, monkeypatch, tts)
+    try:
+        rig.speech.put(SpeechItem("turn-a", "First sentence.", 15))
+        assert _wait_until(lambda: rig.players and rig.players[0].writes)
+        # A second and third sentence wait behind the cut, so draining is observable.
+        rig.speech.put(SpeechItem("turn-b", "Second sentence.", 16))
+        rig.speech.put(SpeechItem("turn-c", "Third sentence.", 17))
+
+        rig.interrupt.set()
+        hold.set()
+
+        assert _wait_until(lambda: not rig.interrupt.is_set()), "the interrupt path must return"
+        assert tts.blocking.is_set(), "the generator's teardown must be running"
+        assert not tts.finished.is_set(), "and it must still be in progress"
+
+        # Everything the interrupt path owns is already settled.
+        assert not rig.far.is_set(), "gate released"
+        assert rig.idle.is_set(), "idle set"
+        assert ("turn-a", REPORT_BARGE_IN) in rig.ledger.requests, "cut point recorded"
+        assert rig.speech.empty(), "queue drained"
+        assert rig.players[0].aborted == 1
+
+        # And the speak thread is free: the next sentence starts while the old
+        # generator is still tearing down.
+        rig.speech.put(SpeechItem("turn-d", "The next sentence.", 18))
+        assert _wait_until(lambda: len(rig.players) >= 2 and rig.players[1].writes), (
+            "the teardown must not hold up the next sentence"
+        )
+        assert not tts.finished.is_set(), "the teardown was still running"
+
+        tts.release.set()
+        assert _wait_until(lambda: tts.finished.is_set())
+        assert _stderr_contains(capsys, "closing the tts stream raised TimeoutExpired"), (
+            "a teardown failure is logged, not raised"
+        )
+    finally:
+        tts.release.set()
+        rig.close()
+
+
+# T-AUD-12
+def test_a_barge_in_during_an_ack_belongs_to_the_narrating_turn(cfg, monkeypatch):
+    """The streaming path: `playing_turn` follows every item, not just display ones."""
+    hold = threading.Event()
+    chunk = _samples(0.1, rate=PLAY_RATE)
+
+    class AckPacedTTS(StreamingTTS):
+        def stream(self, text: str, *, speed: float = 1.0):
+            self.streamed.append(text)
+            try:
+                for index, piece in enumerate(self.chunks):
+                    if index and "look" in text:
+                        hold.wait(timeout=WAIT_S)
+                    yield piece
+            except GeneratorExit:
+                return
+
+    tts = AckPacedTTS([chunk, chunk])
+    rig = _speak(cfg, monkeypatch, tts)
+    try:
+        rig.speech.put(SpeechItem("turn-answer", "The answer.", 11))
+        assert _wait_until(lambda: rig.players and len(rig.players[0].writes) == 2)
+        player = rig.players[0]
+
+        # The ack for another turn is cut while its second chunk is synthesized.
+        rig.speech.put(SpeechItem("turn-ack", "I will look that up.", None))
+        assert _wait_until(lambda: len(player.writes) == 3), "the ack's first chunk must reach the player"
+        rig.interrupt.set()
+        hold.set()
+
+        assert _wait_until(lambda: not rig.interrupt.is_set())
+        assert rig.ledger.requests == [("turn-ack", REPORT_BARGE_IN)], "the cut belongs to the turn being narrated"
+    finally:
+        hold.set()
+        rig.close()
+
+
+# T-AUD-12
+def test_a_barge_in_during_the_first_ack_is_still_reported(cfg, monkeypatch):
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=0.2))
+    try:
+        rig.hold_next_player()
+        rig.speech.put(SpeechItem("turn-ack", "I will look that up.", None))
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+        ack = rig.players[0]
+        rig.interrupt.set()
+        ack.hold.set()
+
+        assert _wait_until(lambda: not rig.interrupt.is_set())
+        assert rig.ledger.requests == [("turn-ack", REPORT_BARGE_IN)], "an ack cut must not be lost"
+    finally:
+        rig.close()
+
+
+# T-AUD-12
+def test_a_repeated_interrupt_with_nothing_playing_is_inert():
+    """Once an interrupt has been handled, a repeat changes no observable state."""
+    ledger = RecordingLedger()
+    speech: queue.Queue[SpeechItem] = queue.Queue()
+    idle = threading.Event()
+    gate = PlaybackGate(threading.Event(), margin_s=0.0)
+    interrupt = CountingEvent()
+
+    def pass_once() -> None:
+        interrupt.set()
+        _handle_interrupt(
+            stream=[None],
+            speaker=None,
+            gate=gate,
+            speech=speech,
+            idle=idle,
+            interrupt=interrupt,
+            ledger=ledger,
+            turn_id=None,
+        )
+
+    pass_once()
+    assert interrupt.clears == 1, "one interrupt run clears the flag once"
+    assert not interrupt.is_set()
+    assert idle.is_set()
+    assert ledger.requests == []
+
+    pass_once()
+
+    assert interrupt.clears == 2, "each run clears it, and only its own run's"
+    assert not interrupt.is_set()
+    assert ledger.requests == [], "nothing was playing, so no cut point may be invented"
+    assert ledger.take_ready(now=time.monotonic(), drained=True) == []
+    assert speech.empty()
+    assert idle.is_set()
+
+
+def _emit_frames(connection: FakeConnection, ledger, idle, *, frames: int = 5) -> list[dict]:
+    """The capture loop calls `_emit_reports` once per 32 ms frame.
+
+    Repeated calls are what the regression needed: a frame that arrives between
+    `assistant.end` and the first recording must not drop the turn.
+    """
+    start = len(connection.sent)
+    for _ in range(frames):
+        _emit_reports(connection, ledger, idle)
+    return [message for message in connection.sent[start:] if message.get("type") == "speech.report"]
+
+
+# T-AUD-27
+def test_a_report_turn_cut_before_it_reaches_the_player_still_reports_once(cfg, monkeypatch):
+    """A report turn is one item: `assistant.end` lands seconds before its audio."""
+    turn = "turn-report-latency"
+    text = "The lookup finished and the answer is forty two."
+    events = [
+        {"type": "turn.start", "turn_id": turn, "kind": "report"},
+        {"type": "job.report", "turn_id": turn, "text": text},
+        {"type": "assistant.end", "turn_id": turn, "display_text": text},
+        {"type": "turn.end", "turn_id": turn, "reason": "complete"},
+    ]
+    connection = FakeConnection(events)
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=1.0))
+    try:
+        rig.hold_next_player()  # synthesis latency: the clip has not reached the player yet
+        _read_events(connection, rig.speech, rig.stop, threading.Event(), rig.ledger, rig.active_turn)
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+
+        # Frames keep arriving while the report is still being synthesized.
+        assert _emit_frames(connection, rig.ledger, rig.idle, frames=5) == []
+
+        rig.interrupt.set()
+        player = rig.players[0]
+        player.hold.set()
+        assert _wait_until(lambda: rig.ledger.requests == [(turn, REPORT_BARGE_IN)])
+
+        reports = _emit_frames(connection, rig.ledger, rig.idle, frames=5)
+        assert len(reports) == 1, "the cut report turn must still be reported"
+        assert reports[0]["turn_id"] == turn
+        assert reports[0]["reason"] == REPORT_BARGE_IN
+        assert reports[0]["heard_chars"] == 0, "nothing of the report had played"
+
+        assert _emit_frames(connection, rig.ledger, rig.idle, frames=5) == [], "one report per turn"
+    finally:
+        rig.close()
+
+
+# T-AUD-27
+def test_a_single_sentence_answer_cut_before_its_first_recording_still_reports_once(cfg, monkeypatch):
+    turn = "turn-answer-latency"
+    text = "The answer is forty two."
+    events = [
+        {"type": "turn.start", "turn_id": turn},
+        {"type": "assistant.delta", "turn_id": turn, "text": text},
+        {"type": "assistant.end", "turn_id": turn, "display_text": text},
+        {"type": "turn.end", "turn_id": turn, "reason": "complete"},
+    ]
+    connection = FakeConnection(events)
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=1.0))
+    try:
+        rig.hold_next_player()
+        _read_events(connection, rig.speech, rig.stop, threading.Event(), rig.ledger, rig.active_turn)
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+        assert _emit_frames(connection, rig.ledger, rig.idle, frames=5) == []
+
+        rig.interrupt.set()
+        player = rig.players[0]
+        player.hold.set()
+        assert _wait_until(lambda: rig.ledger.requests == [(turn, REPORT_BARGE_IN)])
+
+        reports = _emit_frames(connection, rig.ledger, rig.idle, frames=5)
+        assert len(reports) == 1, "a cut answer with no recording must still be reported"
+        assert reports[0]["turn_id"] == turn
+        assert reports[0]["heard_chars"] == 0
+    finally:
+        rig.close()
+
+
+# T-AUD-29
+def test_a_report_for_a_turn_that_never_went_in_flight_is_dropped(capsys, monkeypatch):
+    monkeypatch.setattr(app, "DEBUG", True)
+    ledger = RecordingLedger()
+    idle = threading.Event()
+    idle.set()
+    connection = FakeConnection()
+
+    ledger.request("never-in-flight", REPORT_BARGE_IN)
+
+    assert "never-in-flight" not in ledger._turns, "an unknown turn must not be tracked"
+    assert "speech.report dropped" in capsys.readouterr().err
+    assert ledger.take_ready(now=time.monotonic(), drained=True) == []
+    assert _emit_frames(connection, ledger, idle, frames=3) == []
+
+
+# T-AUD-29
+def test_a_narration_only_turn_in_flight_is_accepted(cfg, monkeypatch):
+    """An ack plays before `assistant.end`; its cut must wait for trust, then go."""
+    turn = "turn-ack-live"
+    text = "I will look that up."
+    connection = FakeConnection(
+        [
+            {"type": "turn.start", "turn_id": turn},
+            {"type": "narration", "turn_id": turn, "text": text, "speakable": True},
+        ]
+    )
+    rig = _speak(cfg, monkeypatch, FakeTTS(seconds=1.0))
+    try:
+        rig.hold_next_player()
+        _read_events(connection, rig.speech, rig.stop, threading.Event(), rig.ledger, rig.active_turn)
+        assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
+
+        rig.interrupt.set()
+        player = rig.players[0]
+        player.hold.set()
+        assert _wait_until(lambda: rig.ledger.requests == [(turn, REPORT_BARGE_IN)])
+
+        # No `assistant.end` yet: the report must wait rather than be dropped.
+        assert _emit_frames(connection, rig.ledger, rig.idle, frames=3) == []
+
+        connection.incoming = (
+            json.dumps({"type": "assistant.end", "turn_id": turn, "display_text": ""}).encode() + b"\n"
+        )
+        _read_events(connection, rig.speech, rig.stop, threading.Event(), rig.ledger, rig.active_turn)
+
+        reports = _emit_frames(connection, rig.ledger, rig.idle, frames=3)
+        assert len(reports) == 1
+        assert reports[0]["turn_id"] == turn
+        assert reports[0]["reason"] == REPORT_BARGE_IN
+        assert reports[0]["heard_chars"] == 0, "narration never advances the cut point"
+    finally:
+        rig.close()

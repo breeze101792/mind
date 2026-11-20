@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +16,22 @@ from ...core.mcp.manager import CallResult, MCPManager
 from ...core.memory.store import Memory
 
 TRUNCATION_NOTE = "\n[truncated: {omitted} bytes omitted]"
+EVENT_SUMMARY_CHARS = 512
+
+
+@dataclass(frozen=True)
+class CallContext:
+    turn_id: str
+    session_id: str | None
+    frontend: str
+    job_id: str | None
+
+
+_CALL_CONTEXT: ContextVar[CallContext | None] = ContextVar("mind_call_context", default=None)
+
+
+def call_context() -> CallContext | None:
+    return _CALL_CONTEXT.get()
 
 
 @dataclass
@@ -29,6 +46,7 @@ class ToolOutcome:
     decision: str = "allow"
     source: str = "rule"
     summary: str = ""
+    structured: dict[str, Any] | None = None
 
 
 @dataclass
@@ -250,7 +268,13 @@ class ToolGateway:
                 decision="allow",
             )
         )
-        result = await self._mcp.call(name, args, cancel=cancel)
+        token = _CALL_CONTEXT.set(
+            CallContext(turn_id=turn_id, session_id=origin_session, frontend=frontend, job_id=job_id)
+        )
+        try:
+            result = await self._mcp.call(name, args, cancel=cancel)
+        finally:
+            _CALL_CONTEXT.reset(token)
         outcome = self._shape(call_id, result)
         return await self._finish(
             turn_id, call_id, name, args, state, started, outcome,
@@ -270,6 +294,7 @@ class ToolGateway:
             error_code=result.error_code,
             bytes=len(content.encode()),
             duration_ms=result.duration_ms,
+            structured=result.structured,
         )
 
     async def _finish(
@@ -289,7 +314,7 @@ class ToolGateway:
         outcome.duration_ms = duration_ms
         outcome.decision = decision
         outcome.source = source
-        outcome.summary = outcome.content[:512]
+        outcome.summary = outcome.content[:EVENT_SUMMARY_CHARS]
         self._bus.publish(
             make_event(
                 "tool.result",

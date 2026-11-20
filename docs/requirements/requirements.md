@@ -1,7 +1,6 @@
 # 需求
 
-狀態：draft · 更新：2026-11-19 · 編號一旦發布不再重用
-
+狀態：draft · 更新：2026-11-20 · 編號一旦發布不再重用
 每條需求必須可被單獨驗證。`V` 欄為驗證方法：`U` 單元測試、`I` 整合測試、`H` 實機／硬體測試、`R` 人工檢視。測試編號見 `../testing/cases.md`。
 
 ## 對話（CONV）
@@ -10,8 +9,8 @@
 | --- | --- | --- |
 | REQ-CONV-001 | 使用者輸入一段文字後，daemon 在 1.0 s 內送出第一個 `assistant.delta`（暖機、p95、參考工作站）。冷啟動另計，不得算作通過。 | I |
 | REQ-CONV-002 | 純對話回合（無工具）逐字串流顯示，結束時送出 `assistant.end`。 | I |
-| REQ-CONV-003 | 每回合同時寫入 `display_text` 與 `spoken_text`；中斷時 `spoken_text` 止於切斷點，並記錄 `spoken_chars`。 | U |
-| REQ-CONV-004 | 下一回合的 context 含上一回合的 `spoken_text` 與切斷標記，模型可據此避免重複。 | I |
+| REQ-CONV-003 | 每回合同時寫入 `display_text` 與 `spoken_text`（後者為「打算講的」文字，定稿後不可改）；播放實際到達的位置另以 `playback` 記錄保存 `heard_chars` 與 `reason`。被插話的回合不得改寫既有記錄。 | U |
+| REQ-CONV-004 | 下一回合的 context 對有 `playback` 記錄的 assistant 回合只取 `display_text[:heard_chars]`，並附一行切斷標記；模型可據此避免重複。 | I |
 | REQ-CONV-005 | session 記錄 append-only；同一筆記錄重讀時位元組相同。 | U |
 | REQ-CONV-006 | 每筆記錄帶 `schema_version`；未知的主要版本跳過並記 warning，不崩潰。 | U |
 | REQ-CONV-007 | 使用者可取消進行中的回合（`turn.cancel`），LLM 串流在 1 s 內關閉。 | I |
@@ -64,6 +63,7 @@
 | REQ-JOB-006 | 任務失敗時以使用者語言報告原因與一個可行的下一步，不含堆疊或結束碼。 | I |
 | REQ-JOB-007 | 超過 `timeout_ms` 或 token 預算即終止並回報部分結果。 | U |
 | REQ-JOB-008 | 兩個任務同時完成時，報告中各自有獨立標籤並依完成順序排列；可在同一則報告內，但句子不得交錯。 | I |
+| REQ-JOB-009 | `JobResult.summary` 的長度上限是 `reports.max_chars`（字元），不再是固定 400 字元；超長時截斷並在尾端標記。`summary` 只約束該欄位，不約束工具結果的結構化載荷。`payload` 每筆帶原始 `content` 與 `structured`（若工具提供），報告合成必須列出同回合每一個工具結果，不得整段丟棄任何任務。 | U |
 
 ## 播報（NARR）
 
@@ -91,6 +91,11 @@
 | REQ-MEM-008 | 索引可由檔案完整重建；索引損毀不得導致資料遺失。 | I |
 | REQ-MEM-009 | 中文檢索可用：以「筆記」「專案」等**兩字詞**與「編輯器」等三字詞查詢，皆能命中對應記錄。實作以單字＋二字組斷詞索引，不得依賴 `unicode61` 或 `trigram` 的字詞切分。 | I |
 | REQ-MEM-010 | 永久記憶或筆記的 schema 版本未知時拒絕啟動並指出檔案；session 記錄則跳過該筆並記 warning。兩者政策不同，不得混用。 | I |
+| REQ-MEM-011 | 模型可經 `memory.search(query, scope, limit)` 主動檢索；回傳每筆帶 `doc_id`、`label`、`ts`，`scope` 為 `session`／`memory`／`note`／`report` 的任意子集，預設全部。 | U |
+| REQ-MEM-012 | `memory.show(doc_id)` 回傳該文件的完整內容；`session` 類由索引的 `body`（原文）提供，`report` 類另由檔案讀 `sources`、`unresolved`、`partial`、`brief`。輸出序列化後 ≤ `PAYLOAD_BUDGET_BYTES`：依序縮短 `body`、丟 `fetched`、`sources`、`unresolved`、縮 `brief` 並標記 `truncated`；仍超額時回錯誤物件，不得交給 gateway 從中切斷。 | U |
+| REQ-MEM-013 | 報告記錄以 `doc_id = report:<report_id>`、`kind = report` 進索引，可由 `brief` 的關鍵詞命中；`rebuild_index()` 由 `.mind/reports/*.json` 完整重建，`label` 由 `kind`／角色推導，不依賴舊索引。 | I |
+| REQ-MEM-014 | 自動檢索（回合開始注入）不含 `report`；政策由 `memory.search_for_turn()` 執行，呼叫端不得自行傳 `kinds`。命中片段每筆帶 `label` 與時間，`assistant` 標為「自己說過的話，未查證」。帶 `report_ids` 的 assistant 記錄在該行附 `→ report:<report_id>`。 | I |
+| REQ-MEM-015 | 筆記的 `slug` 只接受 `[a-z0-9-]{1,64}`；含 `/`、`\`、`..`、空字串或超長者拒絕寫入與刪除，回結構化錯誤，不得在 `notes/` 之外產生或搬移檔案。報告 id 只接受 26 位 ULID 字元（`[0-9A-Z]{26}`），不合法即拒絕讀寫。 | U |
 
 ## Subagent（SUB，P1.1）
 
@@ -99,26 +104,34 @@
 | REQ-SUB-001 | 子 session 的 context 只含任務簡報，不含父對話。 | U |
 | REQ-SUB-002 | 子 session 的有效權限為父 session 的子集；子層 `ask` 向上呈報。 | U |
 | REQ-SUB-003 | 步數、時間、token 任一超限即終止，回傳標記為部分結果的摘要。摘要只取最後一輪（沒有工具呼叫的那一輪）的文字，不含中途的解說；預算尾段保留 `ANSWER_RESERVE_MS` 讓子代理一定講得出結論。 | U |
-| REQ-SUB-004 | 父層只收到結構化摘要（結論／證據／未解問題），大小有上限；原始逐字稿不進入父 context。 | U |
+| REQ-SUB-004 | 父層只收到結構化摘要（結論／來源／未解問題），`summary` 欄位 ≤ `reports.max_chars`（預設 4096 字元）；原始逐字稿不進入父 context。傳遞走工具的結構化欄位，不得以字串長度截斷整個工具結果（截斷會讓 JSON 不可解析）。 | U |
 | REQ-SUB-005 | 子 session 失敗只產生一行回報，不終止父回合。 | I |
 | REQ-SUB-006 | P1 建置不含任何 subagent 入口。 | R |
 | REQ-SUB-007 | 需要查證當下事實的問題由父層交 `subagent.spawn` 處理，`tools` 至少含 `web.search`／`web.fetch`；子代理的 context 帶當下時間。父層不得憑印象回答這類問題。 | I |
 | REQ-SUB-008 | `subagent.timeout_ms` 必須小於 MCP 呼叫逾時（30 s），讓子代理在客戶端放棄前回得出部分摘要；違反只記 warning。 | U |
+| REQ-SUB-009 | 子代理的最後一輪文字可帶結尾 footer：`SOURCES:`／`來源:` 與 `UNRESOLVED:`／`未確認:`，各最多一次，只能是答案尾端最多四行的區塊。runner 解析為 `sources[{name,url}]` 與 `unresolved[]` 後剝除，**先解析再套長度上限**。`none`／`n/a`／`無`／`沒有` 視為空；上限 5 條來源、3 條未解，超出即截斷並標記。解析不出來源時 `sources=[]`，不得由程式猜測。 | U |
+| REQ-SUB-010 | 每次子代理執行（含逾時、失敗、`(no answer)`、工具全不可用）都寫入一筆 `.mind/reports/<report_id>.json`，欄位見 `architecture/data-model.md` §10。記錄由 runner 寫，不經模型。 | U |
+| REQ-SUB-011 | 報告回合的輸入含結論、來源、未解項目與「已讀取」統計（工具名與成功／失敗次數，不含 URL 或查詢字串）。`partial=true` 或 `unresolved` 非空時，使用者看到的回覆必須說明哪一項未確認；不得把推估講成事實。快速路徑（工具在 `ack_threshold_ms` 內完成）與掛起路徑使用同一個 renderer，模型不得看到原始 JSON。 | I |
+| REQ-SUB-012 | 子逐字稿的每筆工具記錄帶呼叫參數（`web.search` 的 `query`、`web.fetch` 的 `url`，各截 300 字元），使「實際讀了哪些頁面」可由檔案重建，不必讀稽核。 | U |
+| REQ-SUB-013 | 報告帶 `sources` 而最終回覆沒有提到任何一個來源名稱時，`agent` 在定稿前附加一個來源子句（中文「依子代理所述，來源：<名稱>。」／英文「According to the subagent, source: <name>.」）。只在報告回合 `reason=complete` 時附加；子句進入 `display_text`，並僅在聲音回合進入 `spoken_text`；名稱少於 2 字元時跳過；已提及任何名稱時不加；不含 URL。措辭必須標明是子代理宣稱，不是程式查證。 | I |
 
 ## 語音（VOICE，P2）
 
 | ID | 需求 | V |
 | --- | --- | --- |
 | REQ-VOICE-001 | 端到端首音延遲 ≤2.0 s（p95、CPU 參考機、暖機、開場句 ≤12 詞）。1.2 s 為理想值，達不到不算失敗，但須記錄實測。 | H |
-| REQ-VOICE-002 | 插話在 300 ms 內停止 TTS，切斷點依 REQ-CONV-003 記錄。 | H |
+| REQ-VOICE-002 | 插話成立後 300 ms 內喇叭實際靜音（在揚聲器端量測）；切斷點依 REQ-CONV-003 以 `playback` 記錄回報。 | H |
 | REQ-VOICE-003 | 串流中的部分辨識結果只顯示，不觸發回合、不被朗讀。 | I |
 | REQ-VOICE-004 | 按鍵說話：放開後 300 ms 內產生定稿。 | H |
 | REQ-VOICE-005 | 持續監聽：電視／廣播播放測試下，誤觸 ≤1 次／30 分鐘。 | H |
-| REQ-VOICE-006 | 朗讀只念 `spoken_text`；程式碼區塊、表格、URL 以替代句說明，不逐字念。 | I |
+| REQ-VOICE-006 | 朗讀只念核心給的文字；程式碼區塊、表格、URL 以替代句說明，不逐字念。 | I |
 | REQ-VOICE-007 | 純中文語句在第一版產生明確的「目前只支援英文語音」回覆，不得對著錯的轉錄自信回答。 | I |
 | REQ-VOICE-008 | 播放中 AEC 生效；10 分鐘播放測試中，自身聲音觸發回合次數為 0。 | H |
 | REQ-VOICE-009 | 三種觸發模式共用同一輸入介面；切換不需改核心。 | R |
 | REQ-VOICE-010 | 語音層可整層停用，文字功能不受影響。 | I |
+| REQ-VOICE-011 | 插話判定使用 AEC 之後的殘餘訊號，不得使用未經 AEC 的原始音框；`aec` 模式下播放 10 分鐘不得自觸發插話。 | H |
+| REQ-VOICE-012 | 待播句子有上限（`speech_queue_max`，預設 8）；超過即丟棄新句並在播放排空時回報 `truncated`，不得無界堆積延遲。 | U |
+| REQ-VOICE-013 | AEC 的遠端參考與擷取同取樣率，時間軸代表麥克風接下來會聽到的內容；參考緩衝有上限且於播放排空或中斷時清空。 | U |
 
 ## 系統（SYS）
 
@@ -139,15 +152,15 @@
 
 ## 待決與已知不足
 
-| # | 事項 | 影響 |
-| --- | --- | --- |
-| OPEN-1 | 持續監聽缺說話者辨識，無法區分使用者與電視 | REQ-VOICE-005 可能無法達標；緩解為喚醒詞或按鍵 |
-| OPEN-2 | 中英混說的第一版 TTS 只做英文 | 對中文使用者不是可用功能，屬 demo（ADR-0009） |
-| OPEN-3 | 永久記憶無人工審核，會漂移 | REQ-MEM-003 只解衝突，不解錯誤；需定期自我整理，尚未設計 |
-| OPEN-4 | 800 ms 門檻造成 790／850 ms 的體驗斷差 | 接受；以實測決定是否改為自適應 |
-| OPEN-5 | 子代理摘要的資訊損失不可稽核 | 屬 P1.1，屆時需保留子逐字稿供人工查看 |
+| # | 事項 | 影響 | 處置 |
+| --- | --- | --- | --- |
+| OPEN-1 | 持續監聽缺說話者辨識，無法區分使用者與電視 | REQ-VOICE-005 可能無法達標；緩解為喚醒詞或按鍵 | — |
+| OPEN-2 | 中英混說的第一版 TTS 只做英文 | 對中文使用者不是可用功能，屬 demo（ADR-0009） | — |
+| OPEN-3 | 永久記憶無人工審核，會漂移 | REQ-MEM-003 只解衝突，不解錯誤；需定期自我整理，尚未設計 | — |
+| OPEN-4 | 800 ms 門檻造成 790／850 ms 的體驗斷差 | 接受；以實測決定是否改為自適應 | — |
+| OPEN-5 | 子代理報告的來源可被捏造，尚無自動比對 | 已緩解：報告記錄含 `sources` 與 `fetched`（runner 記錄的實際 URL），可由人比對；自動比對（footer URL ∈ `fetched`）列為下一步。子代理內容另有 `.mind/reports/` 可查，見 REQ-SUB-010、REQ-MEM-011 | — |
 | OPEN-7 | ~~語音擷取管線在加入 AEC 後無聲~~ | 已解決：原因是能量 VAD 的 hangover 把句子切斷，與 AEC 無關。改以「辨識文字停止變動」判定結束 | — |
-| OPEN-8 | 寬頻回音的 AEC 不足 | 合成音 18–21 dB，真人語句只有 1.5 dB；soundbar 的等化讓回音非線性 | 已用「播放中丟棄收音」避免自我觸發；插話仍不可用（REQ-VOICE-002 未達成） |
-| OPEN-9 | `web.fetch` 的 URL 與 `web.search` 的查詢字串原樣寫入 `.mind/audit/` 與 `tool.result` 事件；URL 帶 token 時憑證落盤。REQ-SYS-003 只涵蓋工具輸出，未涵蓋參數 | 接受：單人本機。緩解為 `mind.toml` 的 `"web.fetch" = "deny"`；要根治需在 gateway 對 `args` 做查詢值遮蔽，另立需求 |
-| OPEN-10 | ~~`tools.inline` 讓回合停在工具上，使用者下一句只能排隊~~ | 已解決：查資料改由 `subagent.spawn` 執行，父層回合掛起，使用者可繼續說話；`inline` 預設空，只留給確定短的同步工具 |
-| OPEN-6 | 檢索把問句本身與答案同權 | 已緩解：與查詢完全相同的片段降權到最後（當前問句在檢索前已入索引，必然命中）。仍有排序調校空間，例如回合級聚合 |
+| OPEN-8 | 寬頻回音的 AEC 不足 | 合成音 18–21 dB，真人語句只有 1.5 dB；soundbar 的等化讓回音非線性 | 播放中丟棄收音避免自我觸發（`half-duplex`）。插話的**機制**另有設計：殘餘訊號判定（REQ-VOICE-011）與可搶佔播放（REQ-VOICE-002），在耳機與高 ERLE 環境可用；本機房間仍判定為 `half-duplex`，因為校正量到 1.5–1.7 dB，不是程式問題 |
+| OPEN-9 | `web.fetch` 的 URL 與 `web.search` 的查詢字串原樣寫入 `.mind/audit/` 與 `tool.result` 事件；URL 帶 token 時憑證落盤。REQ-SYS-003 只涵蓋工具輸出，未涵蓋參數 | 接受：單人本機。緩解為 `mind.toml` 的 `"web.fetch" = "deny"`；要根治需在 gateway 對 `args` 做查詢值遮蔽，另立需求 | — |
+| OPEN-10 | ~~`tools.inline` 讓回合停在工具上，使用者下一句只能排隊~~ | 已解決：查資料改由 `subagent.spawn` 執行，父層回合掛起，使用者可繼續說話；`inline` 預設空，只留給確定短的同步工具 | — |
+| OPEN-6 | 檢索把問句本身與答案同權 | 已緩解：與查詢完全相同的片段降權到最後（當前問句在檢索前已入索引，必然命中）。仍有排序調校空間，例如回合級聚合 | — |

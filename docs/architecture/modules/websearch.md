@@ -148,9 +148,9 @@ args = ["-m", "mind.websearch", "--searxng-url", "<endpoint>"]
 
 ## 與回合的關係
 
-`search` 與 `fetch` 都會超過 `ack_threshold_ms`（`mind.toml` 現值 300 ms），因此呼叫它們就等於把回合掛起：先播一句確認語，回合進 `SUSPENDED`，使用者可以立刻繼續講話，任務跑完後另起 `report` 回合。（`agent.py:340` 傳 `None` 的報告回合**不帶工具**，只拿到 `job.result.summary`，即 `content[:400]`。）
+`search` 與 `fetch` 都會超過 `ack_threshold_ms`（`mind.toml` 現值 300 ms），因此呼叫它們就等於把回合掛起：先播一句確認語，回合進 `SUSPENDED`，使用者可以立刻繼續講話，任務跑完後另起 `report` 回合。（`_report_payload` 解析 spawn 的工具結果，渲染結論／來源／未確認／已讀取四行；見 MOD-0003。）
 
-所以查資料由模型交給 `subagent.spawn`（MOD-0013），並在 `tools` 指定 `web.search`／`web.fetch`：「先搜尋、再抓頁」在子代理自己的 agent loop 裡完成，回給父層的是一段摘要，不是 JSON 的前 400 字元。父層只做一次工具呼叫，掛起後就讓出回合。
+所以查資料由模型交給 `subagent.spawn`（MOD-0013），並在 `tools` 指定 `web.search`／`web.fetch`：「先搜尋、再抓頁」在子代理自己的 agent loop 裡完成，回給父層的是一段帶來源的摘要（MOD-0013）。父層只做一次工具呼叫，掛起後就讓出回合。
 
 `[tools] inline` 保持空。把 `web.*` 放進去看似能讓模型在同一回合拿到結果，代價是回合停在工具上最多 `inline_timeout_ms`：聲音前端在這段期間沒有回應，使用者的下一句只能排隊（OPEN-10）。
 

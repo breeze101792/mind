@@ -22,6 +22,27 @@ class Runner(Protocol):
 
 新增任務類型只實作 `Runner`，不得改狀態機或預算邏輯。
 
+### `JobResult`（runner 的回傳契約）
+
+```python
+@dataclass
+class JobResult:
+    ok: bool
+    summary: str                 # 給報告回合與 journal 的結論，≤ reports.max_chars（字元）
+    payload: Any = None          # 每個工具呼叫的結果：{call_id,name,ok,bytes,content,structured,error}
+    partial: bool = False
+```
+
+| 欄位 | 規則 |
+| --- | --- |
+| `summary` | 由 runner 決定語意。`ToolRunner`：工具結果有 `structured["summary"]` 時用它（例如 `subagent.spawn`），否則用 `content`；超過 `reports.max_chars`（**字元**）才截斷並在尾端標記 `[truncated]`。**不得使用比設定更小的固定常數**：曾以 `content[:400]` 截斷，報告回合因此看不到子代理的證據與保留（ADR-0011） |
+| `payload` | 完整結果，供 `agent` 在報告回合重建可讀的任務描述；每筆帶 `structured`（工具提供時）。不受 `summary` 的長度限制，但受 `tools.result_max_bytes` 約束 |
+| `partial` | 任一結果不完整、或 runner 自己標記 |
+
+`summary` 與 `payload` 的分工是刻意的：`summary` 是給人看的一句話（也寫進 journal），`payload` 是給 `agent` 解析的結構。任何需要「多個工具結果」的呈現都必須讀 `payload`，不得只讀 `summary`。
+
+單位注意：`reports.max_chars` 以字元計，journal 與 gateway 以位元組計。4096 個中文字約 12 KB，因此 journal 的單檔上限要按位元組重估，不能沿用「<8 KB」。
+
 ## PROVIDES
 
 ### `create`
@@ -90,7 +111,7 @@ async def recover(self) -> list[Job]
 
 ## REQUIRES
 
-- `config`：`max_concurrent_jobs`、`subagent.*`、工具逾時
+- `config`：`max_concurrent_jobs`、`subagent.*`、`reports.max_chars`、工具逾時
 - `gateway.call()`、`gateway.cancel_pending_for_job()`
 - `narration.progress()`、`narration.close_job()`（任務進終態或完成時封住進度播報）
 - `llm.stream()`（子代理）
@@ -144,7 +165,7 @@ queued ──► running ──► done
 
 ## RESOURCES
 
-每任務 <100 KB（不含 runner context）；journal 每任務 <8 KB。
+每任務 <100 KB（不含 runner context）；journal 每任務 <24 KB（`summary` 以字元計，4096 中文字約 12 KB，每次狀態變化重寫）。
 
 ## VERIFICATION
 
@@ -159,3 +180,5 @@ queued ──► running ──► done
 | 預算耗盡回部分結果 | 單元 | T-JOB-07 |
 | 併發上限 | 整合 | T-JOB-08 |
 | `on_finished` 恰好一次 | 單元（含立即失敗） | T-JOB-09 |
+| `summary` 上限為 `reports.max_chars`，不是 400 | 單元 | T-JOB-13 |
+| `payload` 保留每一筆工具結果與 `structured` | 單元 | T-JOB-14 |

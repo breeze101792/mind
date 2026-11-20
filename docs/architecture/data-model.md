@@ -12,6 +12,7 @@
 ├── index.db                         SQLite，FTS5 全文索引
 ├── outbox/<id>.json                 N1 結果投遞佇列
 ├── jobs/<job_id>.json               任務 journal
+├── reports/<report_id>.json         子代理報告記錄（含來源）
 ├── logs/mind.log                    日誌（保留，可備份）
 ├── cli_history                      CLI 指令歷史
 └── audit/tools-<YYYY-MM>.jsonl      工具呼叫稽核
@@ -49,10 +50,12 @@
 | `kind` | string | `user` / `report` |
 | `reason` | string | `complete` / `interrupted` / `error` / `budget` / `suspended` |
 | `display_text` | string | 完整輸出，含被吞掉的部分 |
-| `spoken_text` | string | 實際到達使用者的文字（播報＋最終答案） |
-| `interrupted` | bool | 是否被打斷 |
-| `spoken_chars` | int | 被打斷時，`spoken_text` 已輸出的字元數；未打斷時等於長度 |
+| `spoken_text` | string | **本回合打算講的**全部文字（播報＋最終答案）；定稿後不可改 |
+| `narration_text` | string | 本回合實際播出的播報句，依序串接；必須是 `spoken_text` 的前綴，讓 `narration_text + display_text` 還原 `spoken_text` |
+| `interrupted` | bool | 回合在思考階段被取消（不是播放被插話，後者見 `playback`） |
+| `spoken_chars` | int | `spoken_text` 的字元數；不是「使用者聽到的字數」 |
 | `tool_calls` | int | 本回合工具呼叫次數 |
+| `report_ids` | string[]? | 僅 `kind=report`：本回合所依據的報告記錄 id；讓「你是在哪裡看到的」可由記錄追到來源 |
 
 **tool**
 
@@ -72,6 +75,18 @@
 | `job_id` | string? | 所屬任務；`ack` 可能在任何任務建立前產生，故可為 null |
 | `kind` | string | `ack` / `progress`（權限詢問與系統通知各自有事件型別；任務結果是 `report` 回合） |
 | `text` | string | 實際講出的句子 |
+
+**playback**（播放到哪裡；ADR-0012）
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `turn_id` | string | 對應的 assistant 記錄；同一 `turn_id` 至多一筆。記錄可在 assistant 記錄**之前**寫入（插話發生在回合仍思考時） |
+| `heard_chars` | int | 該回合 `display_text` 中**已播完**的字元數（0 ≤ n ≤ 長度） |
+| `reason` | string | `barge_in` / `truncated` / `complete` |
+
+- 由 `speech.report` 觸發，可在該回合 `turn.end` 之後寫入；只追加，不改寫 assistant 記錄。
+- 不進 FTS 索引，不計入 `max_turns` 的回合數。
+- 下一回合的 context 用 `display_text[:heard_chars]` 取代該回合的內容，並附一行切斷標記。
 
 ## 3. 永久記憶（markdown ＋ front matter）
 
@@ -108,16 +123,20 @@ reason: 使用者說他固定用 neovim，且不想每次重講
 
 ```sql
 CREATE TABLE doc (
-  doc_id     TEXT PRIMARY KEY,   -- 'sess:<id>:<seq>' | 'mem:<id>' | 'note:<slug>'
-  kind       TEXT NOT NULL,      -- session | memory | note
+  doc_id     TEXT PRIMARY KEY,   -- 'sess:<id>:<seq>' | 'mem:<id>' | 'note:<slug>' | 'report:<report_id>'
+  kind       TEXT NOT NULL,      -- session | memory | note | report
+  label      TEXT NOT NULL,      -- user | assistant | memory | note | report
   ref        TEXT NOT NULL,      -- 檔名或 id
   session_id TEXT,
   ts         TEXT NOT NULL,      -- ISO 8601
   title      TEXT,
-  body       TEXT NOT NULL
+  body       TEXT NOT NULL,      -- 原文
+  refs       TEXT                -- JSON 陣列；目前只放 'report:<id>'
 );
--- body 存的是 tokenize_for_index() 的輸出，不是原文；
--- 原文在 doc.body，供顯示與重建索引使用。
+-- PRAGMA user_version = 2；版本不符即重建（索引是衍生物，不視為資料遺失）。
+-- refs 由 assistant 記錄的 report_ids 產生（每項前綴 report:）；其他 kind 為 NULL。
+-- doc.body 存原文（供 show() 與 snippet）；doc_fts.body 才存 tokenize_for_index() 的結果。
+-- 索引重建時 label 由 kind 與 session 的 role 推導，不依賴舊索引。
 CREATE VIRTUAL TABLE doc_fts USING fts5(
   title, body, content='doc', content_rowid='rowid',
   tokenize='unicode61 remove_diacritics 2'
@@ -128,7 +147,7 @@ CREATE VIRTUAL TABLE doc_fts USING fts5(
 
 > 修正（2026-11-18，challenger 指出）：上述說法不成立。實測 `unicode61` 會把整句中文當單一 token，`trigram` 又無法匹配兩字詞。實際做法是先以 `tokenize_for_index()` 自行切成單字＋二字組再寫入 `doc_fts.body`；`doc.body` 保留原文。詳見 `architecture/modules/memory.md`〈索引與中文分詞〉。
 
-索引更新：寫入 session／記憶／筆記後同步 upsert；啟動時若 `doc` 與檔案數量不符則重建。
+索引更新：寫入 session／記憶／筆記／報告記錄後同步 upsert；啟動時若 `doc` 與檔案數量不符則重建。
 
 ## 6. 任務（記憶體內，重啟不保留）
 
@@ -141,7 +160,7 @@ CREATE VIRTUAL TABLE doc_fts USING fts5(
 | `delivered` | bool | 報告已寫入 session 後設為 true，避免重複回報 |
 | `created_at`、`started_at`、`ended_at` | ISO 8601? | 用於門檻判定 |
 | `steps_used`、`tokens_used` | int | 對照預算 |
-| `result_summary` | string? | 完成後的一句話結論 |
+| `result_summary` | string? | 完成後的一句話結論；長度 ≤ `reports.max_chars` |
 | `error` | object? | `{code, message}` |
 
 重啟政策：執行中的任務不恢復，重啟時全部標記為 `orphaned` 並以**一則合併報告**回報（ADR-0008）。結果已寫入 session 記錄者不重跑。
@@ -175,11 +194,39 @@ CREATE VIRTUAL TABLE doc_fts USING fts5(
 
 每行一筆，欄位：`ts`、`session_id`、`call_id`、`server`、`tool`、`args`（完整，已遮罩敏感值）、`decision`、`outcome`、`bytes`、`duration_ms`。保留 12 個月，按月分檔。
 
-## 10. 版本與遷移
+## 10. 報告記錄（`.mind/reports/<report_id>.json`）
+
+擁有者：`subagents` 模組（寫入），`memory` 負責索引與讀取。`report_id` = 子代理 job id，與 `.mind/subagents/<report_id>.jsonl` 同名。
+
+| 欄位 | 型別 | 範圍 | 說明 |
+| --- | --- | --- | --- |
+| `schema_version` | int | 1 | 版本 |
+| `report_id` | string | ULID | 子代理 job id |
+| `session_id` | string | ULID | 父 session |
+| `turn_id` | string | `sub-<report_id>` | 子代理的 turn id，與稽核對得上 |
+| `frontend` | string | `cli`/`voice` | 來源前端 |
+| `created_at` | ISO 8601 | — | 完成時間 |
+| `brief` | string | ≤2000 字元 | 任務簡報全文 |
+| `summary` | string | ≤`reports.max_chars` | 已剝除 footer 的結論 |
+| `sources` | array | ≤5 | `[{name ≤80, url ≤300}]`，模型宣稱的來源 |
+| `unresolved` | array | ≤3 | 每條 ≤160 字元 |
+| `fetched` | array | ≤10 | `[{tool, target ≤300, ok}]`，程式記錄的實際呼叫 |
+| `partial` | bool | — | 預算或逾時導致的不完整 |
+| `sources_truncated` | bool | — | `sources` 超過 5 條或 `unresolved` 超過 3 條時為真 |
+| `duration_ms`、`tokens` | int | — | 成本 |
+
+生命週期：永久保留，與 session 同步刪除範圍。索引對應 `doc_id = report:<report_id>`、`kind = report`、`label = report`、`ref = reports/<report_id>.json`、`session_id = 父 session`、`body = brief + summary + 來源名稱 + 未解項目`（合成文字；不含 `fetched` 的 URL，避免把網址當關鍵詞命中）。
+
+因為 `body` 是合成文字，`memory.show()` 對 `report` 類必須再讀 `.mind/reports/<id>.json` 才拿得到 `sources`、`unresolved`、`fetched`、`brief`、`partial`；`session`／`memory`／`note` 的 `body` 則直接取自索引原文，不重讀檔案。`fetched` 是 OPEN-5 人工比對的輸入：把 `sources` 的 URL 與 `fetched` 的 target 對照，就看得出模型是否引用了沒讀過的頁面。
+
+**不放進索引**：抓回來的頁面正文、`fetched` 的 URL。理由：正文會淹掉 session 與 memory 的命中；URL 只在追問來源時才有用，由 `show()` 回傳。
+
+## 11. 版本與遷移
 
 | 對象 | 版本位置 | 遷移方式 |
 | --- | --- | --- |
 | session JSONL | 每行 `schema_version` | 讀取時逐行升級後重寫；舊檔備份為 `.v<n>.bak` |
 | 永久記憶／筆記 | front matter | 讀取時升級，寫回時保留新版本 |
-| 索引 | `PRAGMA user_version` | 版本不符直接重建（可從檔案重建，不視為資料遺失） |
+| 報告記錄 | 每檔 `schema_version` | 未知版本或損毀 → 跳過並記 warning（`ERR-MEM-008`），不阻擋啟動 |
+| 索引 | `PRAGMA user_version`（現為 2） | 版本不符直接重建（可從檔案重建，不視為資料遺失） |
 | 設定 | `config.toml` 頂層 `schema_version` | 啟動時比對，缺少欄位補預設值，不合法則拒絕啟動並指出欄位 |

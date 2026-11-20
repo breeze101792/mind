@@ -3,6 +3,7 @@ mind.toml
 __pycache__/
 *.pyc
 .venv/
+.venv_*/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

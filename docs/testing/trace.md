@@ -1,6 +1,6 @@
 # 追溯矩陣
 
-狀態：draft · 更新：2026-11-19（加入 MOD-0014）· `結果` 由 `tester` 在實作後填入
+狀態：draft · 更新：2026-11-21（MOD-0011／ADR-0012 主機測試，第四輪；T-AUD-22 已由 `xfail` 轉為通過，見 §7）· `結果` 由 `tester` 在實作後填入
 
 ## 1. 每個需求是否都有測試
 
@@ -8,12 +8,12 @@
 | --- | --- | --- |
 | REQ-CONV-001 | T-CONV-01、T-CONV-09（部分 `unverified`） | 未執行 |
 | REQ-CONV-002 | T-CONV-02 | 未執行 |
-| REQ-CONV-003 | T-CONV-03、T-AGT-15 | 未執行 |
-| REQ-CONV-004 | T-CONV-04 | 未執行 |
+| REQ-CONV-003 | T-CONV-03、T-AGT-15、T-CONV-10、T-CONV-11、T-CONV-12 | 部分通過（T-CONV-10～12 · 3）；T-CONV-03、T-AGT-15 未執行 |
+| REQ-CONV-004 | T-CONV-04、T-AGT-29、T-AGT-30、T-AGT-31 | 部分通過（T-AGT-29、30、31 · 3）；T-CONV-04 未執行 |
 | REQ-CONV-005 | T-MEM-01 | 未執行 |
 | REQ-CONV-006 | T-MEM-02 | 未執行 |
 | REQ-CONV-007 | T-CONV-08 | 未執行 |
-| REQ-CONV-008 | T-CONV-05、T-AGT-03 | 未執行 |
+| REQ-CONV-008 | T-CONV-05、T-AGT-03 | 部分通過（T-AGT-03 · 2）；T-CONV-05 未執行 |
 | REQ-CONV-009 | T-AGT-14 | 未執行 |
 | REQ-TOOL-001 | T-GW-01 | 未執行 |
 | REQ-TOOL-002 | T-GW-02 | 未執行 |
@@ -29,7 +29,7 @@
 | REQ-TOOL-012 | T-MCP-03 | 未執行 |
 | REQ-TOOL-013 | T-GW-10、T-GW-14 | 未執行 |
 | REQ-TOOL-014 | T-WS-13 | 未執行 |
-| REQ-TOOL-015 | T-AGT-03、T-AGT-13 | 未執行 |
+| REQ-TOOL-015 | T-AGT-03、T-AGT-13 | 部分通過（T-AGT-03 · 2）；T-AGT-13 未執行 |
 | REQ-WEB-001 | T-WS-01 | 未執行 |
 | REQ-WEB-002 | T-WS-09、T-WS-11、T-WS-16 | 未執行 |
 | REQ-WEB-003 | T-WS-05、T-WS-06、T-WS-07 | 未執行 |
@@ -45,6 +45,7 @@
 | REQ-JOB-006 | T-JOB-10 | 未執行 |
 | REQ-JOB-007 | T-JOB-07 | 未執行 |
 | REQ-JOB-008 | T-JOB-03 | 未執行 |
+| REQ-JOB-009 | T-JOB-13、T-JOB-14 | 未執行 |
 | REQ-NARR-001 | T-NAR-01 | 未執行 |
 | REQ-NARR-002 | T-NAR-02、T-NAR-13 | 未執行 |
 | REQ-NARR-003 | T-NAR-10 | 未執行 |
@@ -62,6 +63,11 @@
 | REQ-MEM-008 | T-MEM-04、T-MEM-14 | 未執行 |
 | REQ-MEM-009 | T-MEM-05（語料須先於實作寫定） | 未執行 |
 | REQ-MEM-010 | T-MEM-12 | 未執行 |
+| REQ-MEM-011 | T-MEM-15 | 未執行 |
+| REQ-MEM-012 | T-MEM-16、T-MEM-17、T-MEM-21 | 未執行 |
+| REQ-MEM-013 | T-MEM-19、T-MEM-20 | 未執行 |
+| REQ-MEM-014 | T-MEM-18、T-MEM-22 | 未執行 |
+| REQ-MEM-015 | T-MEM-23、T-MEM-25 | 未執行 |
 | REQ-SUB-001 | T-SUB-01 | 未執行 |
 | REQ-SUB-002 | T-SUB-02 | 未執行 |
 | REQ-SUB-003 | T-SUB-03、T-SUB-09、T-SUB-10 | 未執行 |
@@ -70,16 +76,24 @@
 | REQ-SUB-006 | T-SUB-06 | 未執行 |
 | REQ-SUB-007 | T-SUB-07、T-WS-13 | 未執行 |
 | REQ-SUB-008 | T-SUB-08 | 未執行 |
+| REQ-SUB-009 | T-SUB-11、T-SUB-12 | 未執行 |
+| REQ-SUB-010 | T-SUB-13 | 未執行 |
+| REQ-SUB-011 | T-AGT-16、T-AGT-17、T-AGT-21 | 未執行 |
+| REQ-SUB-012 | T-SUB-15 | 未執行 |
+| REQ-SUB-013 | T-AGT-20、L-09 | 未執行 |
 | REQ-VOICE-001 | T-VOICE-01 | 未執行 |
-| REQ-VOICE-002 | T-AUD-02 | 未執行 |
+| REQ-VOICE-002 | T-AUD-02、T-AUD-11、T-AUD-12、T-AUD-13、T-AUD-29 | 部分通過（T-AUD-11～13、T-AUD-29 · 4）；T-AUD-02 為實機案例，未執行 |
 | REQ-VOICE-003 | T-AUD-03 | 未執行 |
 | REQ-VOICE-004 | T-VOICE-02 | 未執行 |
 | REQ-VOICE-005 | T-AUD-04 | 未執行 |
 | REQ-VOICE-006 | T-VOICE-03 | 未執行 |
 | REQ-VOICE-007 | T-VOICE-06 | 未執行 |
-| REQ-VOICE-008 | T-AUD-05 | 未執行 |
+| REQ-VOICE-008 | T-AUD-05、T-AUD-14 | 部分通過（T-AUD-14 · 1）；T-AUD-05 為實機案例，未執行 |
 | REQ-VOICE-009 | T-VOICE-04 | 未執行 |
 | REQ-VOICE-010 | T-VOICE-05 | 未執行 |
+| REQ-VOICE-011 | T-AUD-14、T-AUD-05 | 部分通過（T-AUD-14 · 1）；T-AUD-05 為實機案例，未執行 |
+| REQ-VOICE-012 | T-AUD-16、T-AUD-22、T-AUD-27 | 通過（3） |
+| REQ-VOICE-013 | T-AUD-17、T-AUD-18、T-AUD-19、T-AUD-20、T-AUD-24、T-AUD-28 | 部分通過（T-AUD-17、18、20、24、28 · 5）；T-AUD-19 為實機案例，未執行 |
 | REQ-SYS-001 | T-SYS-01 | 未執行 |
 | REQ-SYS-002 | T-SYS-02 | 未執行 |
 | REQ-SYS-003 | T-SYS-03 | 未執行 |
@@ -93,7 +107,7 @@
 | REQ-SYS-011 | T-SYS-09、T-SYS-11、T-SYS-12 | 未執行 |
 | REQ-SYS-012 | T-SYS-10 | 未執行 |
 
-未對應需求：**0**（86 條全部至少一個測試）。
+未對應需求：**0**（97 條全部至少一個測試）。
 
 ## 2. 每個測試是否追溯到需求或契約
 
@@ -112,8 +126,19 @@
 | T-DMN-01～06 | MOD-0001 不變量與錯誤碼 |
 | T-SH-03～06 | MOD-0012 錯誤表與截斷 |
 | T-WS-01～12、16、17 | MOD-0014 不變量與錯誤表；ERR-WS-* |
+| T-AUD-11～26 | MOD-0011 不變量 1、3～8；ADR-0012；ERR-AUD-005～007 |
+| T-CONV-10～12、T-AGT-28～30 | MOD-0003 不變量 17～19；ADR-0012；`schemas.md` §1 `speech.report`、§4 不變量 9～10 |
 | T-WS-13～15 | MOD-0014「與回合的關係」；MOD-0003 不變量 11 |
 | T-MEM-13、14 | ERR-MEM-003、004 |
+| T-MEM-15～21 | MOD-0009 `search`／`search_for_turn`／`show`／`write_report` 契約；REQ-MEM-011～014；ERR-MEM-007、008 |
+| T-MEM-22 | MOD-0009 不變量 8（自動檢索只經 `search_for_turn`） |
+| T-MEM-23～25 | MOD-0009 `write_note` slug 規則、`report_id` 驗證、損壞報告檔的跳過（ERR-MEM-007、008） |
+| T-MEM-26 | MOD-0009 `show` 對 `report` 類回 `fetched`；縮減順序 |
+| T-SUB-11～17 | MOD-0013 footer 解析、報告記錄、`fetched`、呼叫脈絡；ERR-SUB-004、005 |
+| T-SUB-18～21 | MOD-0013 不變量 10、11（`ERR-SUB-001` 仍寫記錄、寫入失敗清空 `report_id`）；footer 全角冒號 |
+| T-AGT-16～21 | MOD-0003「報告回合的 payload」、措辭規則、來源子句；REQ-JOB-009、REQ-SUB-013 |
+| T-AGT-22～27 | MOD-0003 renderer 的單行化、`已讀取` 只給次數、快速路徑、非 spawn 的界線、失敗回合不加子句 |
+| T-JOB-13、14 | MOD-0005 `JobResult` 契約 |
 | T-AUD-01、06、07 | MOD-0011 錯誤碼與降級 |
 | T-AUD-08 | MOD-0011「使用者的狀態提示」 |
 | T-AUD-09 | MOD-0011「開麥時間怎麼算」 |
@@ -127,6 +152,8 @@
 | REQ-CONV-001 的真實延遲 | CI 無模型端點 | 實作後以 `model` 標記手動量測 |
 | REQ-TOOL-008 的模型行為 | MockProvider 的文字不含工具名，測試恆真 | 以真實模型跑 50 回合抽樣 |
 | REQ-VOICE-001 的真實延遲 | 需實機音訊 | P2 進入時量測 30 次 |
+| REQ-VOICE-002 的實際靜音延遲 | 主機只能測「寫入在切片內返回」，量不到喇叭 | `hil-tester` 以錄音量測 20 次 |
+| REQ-VOICE-011 的自觸發率 | 需要房間、喇叭與 AEC | 實機播放 10 分鐘，統計插話觸發 |
 | 工具描述 rug pull 的真實行為 | 需惡意 server | 以 `RecordedMCP` 模擬 schema 變更 |
 | T-SYS-08（逾時檢視） | 屬人工檢視 | 由 `code-reviewer` 複核 |
 
@@ -136,18 +163,20 @@
 
 | 區域 | 需求數 | 案例數 | 前綴 |
 | --- | --- | --- | --- |
-| CONV | 9 | 9 | T-CONV |
+| CONV | 9 | 12 | T-CONV |
 | TOOL | 15 | 1＋14＋7＋6 | T-TOOL、T-GW、T-MCP、T-SH |
-| JOB | 8 | 12 | T-JOB |
+| JOB | 9 | 14 | T-JOB |
 | NARR | 7 | 14 | T-NAR |
-| MEM | 10 | 14 | T-MEM |
-| SUB | 8 | 10 | T-SUB |
-| VOICE | 10 | 7＋10 | T-VOICE、T-AUD |
+| MEM | 15 | 26 | T-MEM |
+| SUB | 13 | 21 | T-SUB |
+| VOICE | 13 | 7＋29 | T-VOICE、T-AUD |
 | SYS | 12 | 13＋9＋5＋7＋6 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | WEB | 7 | 17 | T-WS |
-| 回合機制（不對應單一需求） | — | 15 | T-AGT |
+| 回合機制（不對應單一需求） | — | 31 | T-AGT |
 | 真實對話（不對應單一需求） | — | 3＋12 | T-MODEL、L |
-| **合計** | **86** | **191** | |
+| **合計** | **100** | **242** | |
+
+統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 的 12 個真實模型案例計入但不在 `cases.md` 的表格中。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。
 
 ## 5. 錯誤碼覆蓋
 
@@ -169,3 +198,51 @@
 | `memory.write_note` | L-08 |
 | `subagent.spawn` | L-09 |
 | 掛起後繼續對話、完成才回報 | L-10、L-11、L-12（REQ-CONV-009、REQ-SUB-007） |
+
+## 7. 主機測試結果：MOD-0011 與 ADR-0012（2026-11-21，第四輪）
+
+`scripts/venv.sh python -m pytest -q` → **278 passed、25 deselected**。第一輪新增 25 個測試；第二輪擴充既有案例的斷言並新增 `test_audio_ledger.py`、`test_agent_cancel.py`；第三輪（驗證審查的兩個回歸）新增 T-AUD-27～29、T-AGT-31；第四輪修掉第三輪記下的 `xfail`，T-AUD-22 轉為正常通過。
+
+下表只列主機可判定的案例；`hardware` 案例（含 T-AUD-02、T-AUD-19）不在其中，需 `hil-tester` 實機執行。
+
+| 案例 | 測試檔與測試函式 | 結果 |
+| --- | --- | --- |
+| T-AUD-11 | `test_audio_playback.py::test_a_cancelled_write_stops_after_one_twenty_millisecond_slice` | 通過 |
+| T-AUD-12 | `test_audio_playback.py::test_an_idle_interrupt_is_cleared_and_never_cuts_the_next_sentence`、`::test_one_interrupt_is_handled_exactly_once`、`::test_a_barge_in_during_an_ack_belongs_to_the_narrating_turn` | 通過（5；另見補強表） |
+| T-AUD-13 | `test_audio_playback.py::test_a_generator_that_raises_on_close_does_not_kill_the_speaker`、`::test_closing_a_stream_swallows_a_teardown_failure`、`::test_the_interrupt_path_does_not_wait_for_the_teardown` | 通過（3） |
+| T-AUD-14 | `test_audio_barge_in.py::test_loud_playback_is_judged_on_the_residual_not_the_near_signal` | 通過 |
+| T-AUD-15 | `test_audio_playback.py::test_heard_chars_counts_only_sentences_whose_end_time_has_passed`、`test_audio_ledger.py::test_the_cut_point_is_frozen_when_the_barge_in_is_requested`、`::test_the_ledger_forgets_finished_turns_and_stays_bounded` | 通過（3） |
+| T-AUD-16 | `test_audio_playback.py::test_a_full_queue_drops_the_new_sentences_and_reports_truncation_once`、`test_audio_ledger.py::test_a_dropped_sentence_caps_the_cut_point_where_it_began`、`::test_a_barge_in_after_a_truncation_keeps_the_hole_clamp` | 通過（3） |
+| T-AUD-17 | `test_audio_reference.py::test_a_second_of_playback_reads_as_a_second_of_capture` | 通過 |
+| T-AUD-18 | `test_audio_reference.py::test_the_reference_buffer_is_capped_at_three_seconds_and_cleared`、`test_audio_playback.py::test_the_reference_is_cleared_when_playback_drains` | 通過（2） |
+| T-AUD-20 | `test_audio_reference.py::test_each_processed_frame_reads_exactly_one_reference_frame`、`::test_flush_returns_the_cleaned_samples_the_canceller_held_back`、`::test_the_next_answer_starts_with_a_silent_prime_after_the_aec_went_idle` | 通過（3） |
+| T-AUD-21 | `test_audio_playback.py::test_a_cut_while_the_last_sentence_is_still_buffered_is_reported`、`::test_the_watcher_kills_the_player_while_the_speak_thread_synthesizes` | 通過（2） |
+| T-AUD-22 | `test_audio_playback.py::test_a_report_turn_cut_while_still_audible_has_a_non_zero_cut_point`、`test_audio_ledger.py::test_a_cut_after_the_last_sentence_played_keeps_the_whole_cut_point_for_one_turn` | 通過（2） |
+| T-AUD-23 | `test_audio_playback.py::test_a_missing_delta_suppresses_the_report_and_warns` | 通過 |
+| T-AUD-24 | `test_audio_playback.py::test_the_streaming_path_pushes_the_reference_before_each_chunk_is_written` | 通過 |
+| T-AUD-25 | `test_audio_barge_in.py::test_an_unusable_reference_rate_degrades_the_session_to_half_duplex`、`::test_an_unusable_source_rate_is_refused` | 通過（2） |
+| T-AUD-26 | `test_agent_playback.py::test_a_report_for_an_unknown_turn_writes_nothing` | 通過 |
+| T-CONV-10 | `test_agent_playback.py::test_a_report_after_turn_end_adds_only_a_playback_record` | 通過 |
+| T-CONV-11 | `test_agent_playback.py::test_only_the_first_report_for_a_turn_is_recorded` | 通過 |
+| T-CONV-12 | `test_agent_playback.py::test_a_report_past_the_end_of_the_answer_is_clamped` | 通過 |
+| T-AGT-28 | `test_agent_playback.py::test_cancelling_a_finished_turn_writes_no_tombstone` | 通過 |
+| T-AGT-29 | `test_agent_playback.py::test_history_keeps_only_what_was_heard_and_says_it_was_cut` | 通過 |
+| T-AGT-30 | `test_agent_playback.py::test_a_later_report_cannot_move_the_cut_point_backwards` | 通過 |
+| T-AGT-03 | `test_agent_playback.py::test_a_suspended_voice_turn_keeps_its_narration_as_a_prefix`、`::test_a_completed_voice_turn_keeps_the_narration_out_of_the_answer`（另見 `test_agent_flow.py` 的 `report` 回合） | 通過（2） |
+| T-AGT-05 | `test_agent_cancel.py::test_cancelling_a_thinking_turn_stops_the_stream`、`::test_cancelling_a_suspended_turn_cancels_its_job_and_never_reports` | 通過（2） |
+| T-AGT-01 | `test_agent_cancel.py::test_cancelling_a_queued_turn_drops_it_and_a_stranger_leaves_no_marker` | 通過 |
+| T-AUD-27 | `test_audio_playback.py::test_a_report_turn_cut_before_it_reaches_the_player_still_reports_once`、`::test_a_single_sentence_answer_cut_before_its_first_recording_still_reports_once`、`test_audio_ledger.py::test_a_turn_that_resolves_without_recording_is_not_forgotten`、`::test_a_rebuilt_turn_keeps_its_trusted_verdict` | 通過（4） |
+| T-AUD-28 | `test_audio_reference.py::test_an_idle_request_from_another_thread_lands_at_the_next_call_boundary`、`::test_a_reset_storm_across_two_hundred_chunks_keeps_every_chunk_whole` | 通過（2） |
+| T-AUD-29 | `test_audio_playback.py::test_a_report_for_a_turn_that_never_went_in_flight_is_dropped`、`::test_a_narration_only_turn_in_flight_is_accepted` | 通過（2） |
+| T-AGT-31 | `test_agent_playback.py::test_a_voice_turn_rebuilds_its_spoken_text_from_the_ack_and_the_answer`（4 種結尾）、`::test_a_text_turn_does_not_speak_its_answer` | 通過（5） |
+
+第三輪補上的理由與偵測方式（每一項都以回退修正驗證過會失敗）：
+
+| 缺陷 | 為什麼第二輪看不到 | 測試 | 回退後失敗 |
+| --- | --- | --- | --- |
+| `assistant.end` 之後的第一個音框就把回合清掉，切點回報永遠送不出去 | 舊報告測試只在播放後呼叫一次 `_emit_reports`；真實 session 每 32 ms 呼叫一次 | T-AUD-27（4 支） | 是（清掉「無錄音即結束」的條件，或同時移除信任記憶） |
+| `mark_idle()` 從播放執行緒直接改 carry，與擷取執行緒的 `process_chunk` 競爭 | 沒有任何測試讓兩者交錯 | T-AUD-28（2 支） | 是（改成直接改 carry） |
+| 未進入播放的回合仍會被追蹤、留下待送報告 | 舊測試只驗證「有記錄」的那一半 | T-AUD-29 | 是（移除 not-in-flight 守衛；旁白那一半移除 `ledger.begin()` 才會失敗） |
+| `narration_text` 由 strip 後的字串切出來，結尾空白會吃掉確認語的字元 | 舊測試的回答沒有結尾空白 | T-AGT-31 | 是（改回 strip 後切片） |
+
+**已知缺陷已修（第四輪）**：切點在「最後一句已播完之後、裝置緩衝還在響」時會變成 0——真實節奏下每個音框都會呼叫 `take_ready()`，而舊的 `_forget_finished_locked()` 在回合「有錄音、已信任、已排空」時就把它刪掉，之後才到的 `request()` 重建出一個沒有錄音的回合。現在的 `PlaybackLedger` 把**最新一個**播完的回合移進單一的 `_linger`，直到（a）它的回報送出、（b）下一個回合的第一個項目到達播放器，或（c）同一回合再次播放（取回自己的狀態）；同時 `_turn()` 會從 `_linger` 取回狀態，所以尾巴上的切點算得出來。`test_audio_ledger.py::test_a_cut_after_the_last_sentence_played_keeps_the_whole_cut_point_for_one_turn` 驗證切點、回報後的退場、被下一回合取代、以及「同時最多一個」的上限（含兩個回合在同兩幀之間完成、以及遲到的 `record()` 不得累積）。回退 `_linger`（恢復舊的「一律刪除」）會讓它失敗。

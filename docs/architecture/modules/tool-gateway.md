@@ -34,6 +34,28 @@ async def call(
 | 副作用 | 發 `tool.call`／`tool.result`；可能發 `permission.request` 並等待 |
 | 計時 | 不含使用者思考時間；呼叫本身受 `mcp` 逾時約束 |
 
+`structured`（工具的結構化回傳）必須原樣轉交：`CallResult.structured` → `ToolOutcome.structured` → `JobResult.payload[i].structured`。它是 `subagent.spawn` 報告的唯一可信載荷，字串 `content` 會被長度上限切斷，不是可靠通道。
+
+### `call_context`
+
+```python
+@dataclass(frozen=True)
+class CallContext:
+    turn_id: str
+    session_id: str | None
+    frontend: str          # "cli" | "voice" | "unknown"
+    job_id: str | None
+
+def call_context() -> CallContext | None
+```
+
+| 欄位 | 內容 |
+| --- | --- |
+| 用途 | 讓 in-process MCP 工具（`subagent.spawn`）取得發起這次呼叫的父層資訊 |
+| 實作 | `call()` 在 `mcp.call()` 前後設定／還原一個 `ContextVar`；同一個 task 內傳遞 |
+| 回傳 | 不在呼叫中時回 `None`；呼叫端不得回退到 `memory.active_session` 或猜 `cli` |
+| 理由 | 子代理常在回合結束後才跑，`memory.active_session` 已清空或被下一個 session 覆蓋 |
+
 ### `tool_specs_for_model`
 
 ```python

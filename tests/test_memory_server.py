@@ -38,3 +38,13 @@ async def test_note_roundtrip(cfg):
     assert not result.is_error
     assert (cfg.data_dir / "notes" / "layout.md").exists()
     assert memory.search("佈局")
+
+
+async def test_note_tool_rejects_a_slug_that_leaves_the_notes_dir(cfg):
+    memory = Memory(cfg)
+    memory.ensure_layout()
+    async with Client(build_server(memory)) as client:
+        result = await client.call_tool("write_note", {"slug": "../../x", "title": "t", "body": "b"})
+    assert result.is_error
+    assert "ERR-MEM-007" in str(result.content)
+    assert not (cfg.data_dir.parent / "x.md").exists()

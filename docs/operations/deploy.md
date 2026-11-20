@@ -8,13 +8,15 @@
 
 ```bash
 # 終端 A：daemon，前景執行，Ctrl-C 停止
-uv run mind daemon
+./start.sh daemon
 
 # 終端 B：CLI
-uv run mind
+./start.sh chat
 ```
 
 就是這樣。沒有 `--foreground` 旗標（它永遠是前景），沒有自動拉起，沒有安裝步驟。
+
+`start.sh` 只是薄包裝：它用這臺機器自己的 `.venv_<host>`（第一次執行會先建立），把多餘的參數原樣接在目標後面。等價的底層指令是 `mind daemon` 與 `mind`；需要 `uv` 時用 `scripts/venv.sh run …`。
 
 CLI 連不上 daemon 時：
 
@@ -121,6 +123,6 @@ rm -rf .mind mind.toml
 | 開機自動啟動 | 每次要手動開終端 | 需要時自己包一層，不在專案內 |
 | 崩潰自動重啟 | daemon 死掉要手動再開 | 前景執行時錯誤直接看得見，反而好查 |
 | 統一日誌 | 要自己看 `.mind/logs/mind.log` | 前景模式同時輸出到 stdout |
-| 以 `mind` 直接呼叫 | 每次要 `uv run mind` | 可加 shell alias，屬個人設定 |
+| 以 `mind` 直接呼叫 | 每次要 `./start.sh chat` | 可加 shell alias，屬個人設定 |
 
 這個取捨是刻意的：本專案的使用者是唯一使用者，也是最可能想隨時把整個東西刪掉的人。

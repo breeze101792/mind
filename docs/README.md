@@ -1,6 +1,6 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1 已實作；P2 進行中；P1.2 設計完成、未實作）· 更新：2026-11-19
+狀態：draft（P1、P1.1 已實作；P2 進行中；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-20
 
 ## 這是什麼
 
@@ -22,14 +22,14 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 86 條可驗證需求。
-3. `requirements/flows.md` — 十一條流程與錯誤行為。
+2. `requirements/requirements.md` — 97 條可驗證需求。
+3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
 6. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-7. `testing/` — 策略、191 個測試、追溯矩陣。
+7. `testing/` — 策略、242 個測試案例（278 個測試函式）、追溯矩陣。
 8. `operations/` — 建置、佈署、依賴與授權。
-9. `architecture/decisions/` — 九個決策與被否決的替代方案。
+9. `architecture/decisions/` — 十一個決策與被否決的替代方案。
 10. `research/` — 語音與 MCP 的事實查證（含來源）。
 
 ## 文件索引
@@ -37,8 +37,8 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 86 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
-| — | `requirements/flows.md` | F-01～F-10 流程與錯誤對照 | draft |
+| REQ | `requirements/requirements.md` | 97 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
+| — | `requirements/flows.md` | F-01～F-12 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
 | MOD-0001 | `architecture/modules/daemon.md` | 生命週期、socket 轉接、關閉順序 | draft |
@@ -66,11 +66,13 @@
 | ADR-0008 | `architecture/decisions/ADR-0008-restart-policy.md` | 重啟不續跑任務，但回報 | accepted |
 | ADR-0009 | `architecture/decisions/ADR-0009-english-first-voice.md` | 語音第一版只做英文 | accepted |
 | ADR-0010 | `architecture/decisions/ADR-0010-no-system-install.md` | 不落地到系統 | accepted |
+| ADR-0011 | `architecture/decisions/ADR-0011-report-provenance-and-recall.md` | 報告帶引註，舊記錄用拉的 | accepted |
+| ADR-0012 | `architecture/decisions/ADR-0012-playback-cut-report.md` | 播放切點由前端回報位置，文字仍由核心定稿 | accepted |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 191 個測試案例（含 15 個需真模型的對話案例） | draft |
+| T | `testing/cases.md` | 242 個測試案例（含 12 個需真模型的對話案例；278 個測試函式） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -84,6 +86,8 @@
 | — | `research/barge-in.md` | 打斷（barge-in）機制、AEC 門檻與 soundbar 事實 | draft |
 | — | `research/kokoro-naturalness-2026.md` | Kokoro 2.0.1 自然度、分塊與替代模型事實 | draft |
 | — | `research/tts-gpu-2026.md` | GPU TTS 替代 Kokoro：授權、VRAM、RTF、盲測排名、CUDA wheel | draft |
+| — | `research/agent-memory-provenance.md` | Letta／Mem0／Zep／LangMem／OpenAI 的記憶來源、原文、檢索、失效與自我輸出污染 | draft |
+| — | `research/emotion-aware-asr-cpu-2026.md` | ≤3B 情緒感知 ASR 的參數量、標籤集、CPU 成本、授權與中文證據 | draft |
 
 未建立：`ui/`（唯一介面是純文字 CLI，其契約在 `contracts/cli.md`；無視覺設計需求）、`security/`（併入 `architecture/modules/tool-gateway.md` 與 `toolshell.md` 的路徑與權限章節）、`reference/`（尚無程式碼）、`hardware/`（跑既有工作站，無自製板卡）。
 
@@ -101,14 +105,19 @@
 | 重啟 | 不續跑，標 orphaned 並回報 | 副作用不可重複（ADR-0008） |
 | 語音語言 | 第一版英文 TTS | 中英同句合成無可信證據（ADR-0009） |
 | 安裝方式 | 不安裝，`uv run` + 專案內 `.mind/` | 使用者要求不動系統（ADR-0010） |
+| 報告引註 | 子代理 footer 宣告來源，程式解析；報告回合說出來源 | 400 字元截斷把證據切掉，模型只能講結論（ADR-0011） |
+| 舊記錄 | 存全部、索引分層、**不自動注入**；模型主動 `memory.search`／`show` | 使用者要求舊記錄不得每回合浮出，但追問時要查得到（ADR-0011） |
+| 播放切點 | 前端回報 `heard_chars`，核心寫 `playback` 記錄 | 播放晚於回合收尾，核心無法觀測；文字仍由核心定稿（ADR-0012） |
 
 ## 現狀與下一步
 
 - 設計文件完成。
 - 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
-- P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、Kokoro TTS、麥克風／喇叭前端；**AEC 未接入**，因此插話與持續監聽的誤觸率尚未驗證（見 `architecture/modules/audio-pipeline.md` 的實作狀態）。
-- AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間語句僅 1.7–2.9 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式；本機判定為 `half-duplex`。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
-- 未解問題：`requirements.md` 的 OPEN-1～OPEN-5（說話者辨識、中文 TTS、記憶漂移、800 ms 斷差、子代理摘要損失）。
+- P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、TTS（Kokoro／Edge／GPT-SoVITS）、麥克風／喇叭前端與 AEC；**插話的機制尚未實作**（見下條）。
+- 插話的四項設計已完成、待實作：切點回報（ADR-0012、`speech.report`、`playback` 記錄）、可搶佔播放（20 ms 切片）、待播佇列上限、AEC 參考重採樣。四項的契約在 `architecture/modules/audio-pipeline.md`、`agent-loop.md`、`contracts/schemas.md`；驗證案例 T-AUD-11～26、T-CONV-10～12、T-AGT-28～30。
+- AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間真人語句僅 1.5–1.7 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式；本機判定為 `half-duplex`，因此 `aec` 模式只能靠耳機驗證。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
+- 未解問題：`requirements.md` 的 OPEN-1～OPEN-3（說話者辨識、中文 TTS、記憶漂移）與 OPEN-5（來源可被捏造，`sources`／`fetched` 已分開存放，尚無自動比對）。
+- P1.3（報告引註與回溯查詢）已實作：footer 解析、`.mind/reports/`、`memory.search`／`memory.show`、報告 renderer 與來源子句；210 個測試通過（`test_tts_edge.py` 需要 ffmpeg，本機未安裝）。`mind.toml` 已加 `[reports]` 與兩個工具權限，**daemon 需重啟**才生效。
 - 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。
 
@@ -119,11 +128,17 @@
 | 2026-11-18 | 初稿。 |
 | 2026-11-18 | challenger 第一輪（4 critical、10 major）：改為「每個工具呼叫都是任務」；加入每 session 回合佇列；`close_turn` 定稿順序；權限以 session 定址；中文改為單字＋二字組斷詞；補錯誤碼測試；合併報告以一則 `job.report` 帶多個 `job_ids`。 |
 | 2026-11-18 | challenger 第二輪：修正快速路徑重複報告（`claimed_by_turn`）；掛起回合仍寫入 session；`close_turn` 改為先送出再封閉；`jobs` 呼叫 `narration.close_job`；報告合併歸 `agent`；outbox 呼叫點補上。 |
+| 2026-11-20 | ADR-0011：報告帶引註（footer → `sources`／`unresolved`）、`JobResult.summary` 上限改為 `reports.max_chars` 並廢除 400 字元、`.mind/reports/` 與 `memory.search`／`memory.show`、檢索 `label` 與 `AUTO_RETRIEVAL_KINDS`。需求 86→96、測試 191→215（案例數以 `cases.md` 的 ID 為準，順帶修正 NARR 的舊誤差）。起因是一次天氣查詢：子代理標了推估，報告只講了結論。 |
+| 2026-11-20 | ADR-0011 實作與兩輪審查修正：payload 補 `brief`（報告標題與檢索查詢不再落成工具名）；`ERR-SUB-001` 仍寫報告記錄；renderer 把插入值壓成單行、標頭帶 `job_id`、`已讀取` 只給次數；來源子句改為「依子代理所述」且只進聲音回合的 `spoken_text`；`report_id`／筆記 `slug` 驗證（修掉既有的路徑穿越）；索引啟動時真的重建。需求 96→97、測試 215→229。 |
+| 2026-11-21 | ADR-0012 實作與兩輪審查：`speech.report`（切點凍結、洞口夾在丟棄句起點、narration 自帶回合）、可搶佔播放（20 ms 切片 + 50 ms 靜音看門狗）、佇列上限、AEC 幀對齊／重採樣／carry flush；核心側 `cancel` 四分支（suspended 不再被 `last_finalised` 遮蔽）、`narration_text` 入記錄、`speech.report` 讀取移出事件迴圈、session id 路徑限制與 socket `chmod 0600`。測試案例 229→242、測試函式 220→278；22＋4 個變異檢查。 |
 
 ## 已知的設計債
 
 1. 說話者辨識缺位（OPEN-1）：持續監聽在有人看電視的房間裡無法保證誤觸率。
 2. 中文 TTS 缺位（OPEN-2）：P2 第一版對中文使用者不是可用功能。
 3. 永久記憶無人工審核（OPEN-3）：衝突有規則，錯誤沒有機制。
-4. 子代理摘要的資訊損失不可稽核（OPEN-5）：子逐字稿另存，但沒有比對機制。
+4. 子代理來源可被捏造（OPEN-5）：`sources` 由模型宣告，`fetched` 由程式記錄；兩者已分開存放，但沒有自動比對。
 5. 檢索排序：問句回聲已降權，但同義改寫仍可能排在答案前（OPEN-6）。
+6. 報告記錄永久成長：每次 spawn 一筆，單筆 <16 KB；尚無保留期限（與 session 同步刪除的介面也還沒做）。
+7. context 裁切未實作（`context_budget_tokens` 沒有消費者）：`memory.show` 與多次工具呼叫的總量目前只靠單次上限約束，一回合 8 次 `show` 可達約 200 KB。ADR-0011 的報告回合依賴這個裁切。
+8. 載荷預算不一致：`memory` 的 `PAYLOAD_BUDGET_BYTES` 由 `result_max_bytes` 推導，`websearch` 仍是寫死的 24576（MOD-0014）。把 `result_max_bytes` 調到 24576 以下時，`websearch` 會退回 gateway 的裁切。

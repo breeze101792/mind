@@ -57,7 +57,8 @@ async def handle_connection(reader: StreamReader, writer: StreamWriter, ctx: Ser
 | --- | --- |
 | `input.text` | `agent.handle_input()` |
 | `permission.answer` | `gateway.resolve_permission()` |
-| `turn.cancel` | `agent.cancel()` |
+| `turn.cancel` | `agent.cancel(session_id, turn_id)` |
+| `speech.report` | `agent.note_playback(session_id=…, turn_id=…, heard_chars=…, reason=…)`（可在該回合 `turn.end` 之後；見 ADR-0012） |
 | `job.cancel` | `jobs.cancel()` |
 | `session.new` / `session.resume` | 換 session（僅主控連線） |
 | `ping` | 回 `pong` |

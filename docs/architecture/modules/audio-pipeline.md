@@ -2,7 +2,7 @@
 
 **用途**：語音的輸入與輸出。擷取、AEC、VAD、ASR、TTS，並提供三種觸發模式。
 **不得做**：不做對話邏輯；不決定播報內容（只播放 narration 給的句子）；不呼叫工具；不寫 session（由核心寫）。
-**依賴方向**：與核心以 UDS + NDJSON 通訊，**不 import 任何 core 模組**。訂閱 `narration`、`speech.*`，發布 `asr.final`、`asr.partial`、`audio.state`、`speech.interrupted`。
+**依賴方向**：與核心以 UDS + NDJSON 通訊；只 import `core.config`（讀設定），不 import 其他 core 模組。收 `input.text`、`narration`、`job.report`、`assistant.delta`、`turn.start`、`turn.end`；送 `turn.cancel`、`speech.report`。
 **擁有的狀態**：音訊裝置、環形緩衝、模型常駐記憶體、播放佇列。生命週期 = 獨立行程。
 **可見性**：行程邊界。
 
@@ -13,38 +13,46 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 ## 管線
 
 ```
-麥克風 ──► 環形緩衝 ──► AEC3（扣除播放中的參考訊號）──► VAD
-                                                          │
-                        ┌─────────────────────────────────┤
-                        ▼                                 ▼
-                 串流 ASR（partials）            端點判定（hangover）
-                        │                                 │
-                  asr.partial（只顯示）          SenseVoice 定稿
-                                                          │
-                                                     asr.final ──► 核心
-核心 ──► narration 句子 ──► 逐句切分 ──► Kokoro 串流合成 ──► 播放 ──► 環形緩衝（AEC 參考）
+麥克風 ──► 音框（32 ms）──► [半雙工丟棄] ──► AEC3（扣除播放參考）──► 插話判定
+                                                                        │
+                                                    ┌───────────────────┤
+                                                    ▼                   ▼
+                                            串流 ASR（partials）   能量 VAD（只管開始）
+                                                    │                   │
+                                            文字停止變動 300 ms ──► 端點
+                                                    │
+                                             input.text(source=voice) ──► 核心
+
+核心 ──► assistant.delta / narration ──► 逐句切分 ──► TTS 串流合成
+         ──► 20 ms 切片寫入 aplay（可中斷）──► 播放
+         ──► 參考緩衝（重採樣到擷取率，AEC 用）
+         ──► speech.report（已播完的字元數）
 ```
+
+## PROVIDES（協定訊息）
+
+| 訊息 | 方向 | 觸發 |
+| --- | --- | --- |
+| `input.text` | audio → core | 端點定稿（`source=voice`） |
+| `turn.cancel` | audio → core | 插話成立且該回合仍在執行 |
+| `speech.report` | audio → core | 播放被插話切斷、被佇列上限截斷，或正常播完（`complete` 可省略） |
+| `narration` | core → audio | 一句要播的文字（含 `speakable`） |
+| `assistant.delta` | core → audio | 顯示串流；前端自行切句後朗讀 |
+| `job.report` | core → audio | 任務報告，整段朗讀 |
+| `turn.start` / `turn.end` | core → audio | 回合邊界，前端用來判斷「現在播的是哪個回合」 |
+
+未實作、不得假設存在的訊息：`audio.state`、`asr.partial`、`asr.final`。partials 只在本機 stderr 顯示（`--debug`）。
 
 ## 模型選型（依 `research/voice-agent-cpu-zh-en.md`）
 
 | 用途 | 選型 | 理由 |
 | --- | --- | --- |
 | AEC | WebRTC AEC3（`pywebrtc-audio`） | 有 Linux x86_64 wheel、釋放 GIL、100 ms 音框 622 µs |
-| VAD | Silero（ONNX，32 ms） | MIT；TEN VAD 有 Agora 競業條款 |
-| 串流 ASR | sherpa-onnx streaming Zipformer（中英雙語） | 唯一在 CPU 可用成本下提供 partials |
-| 定稿 ASR | SenseVoice-Small | 中英混說 MER 6.71%，四者最佳 |
-| TTS | Kokoro-82M | Apache-2.0、CPU RTF < 1 |
+| VAD | 能量式（`audio/vad.py`）；Silero 為後續升級 | 目前只判斷「開始」；Silero 需 onnxruntime 與模型 |
+| 串流 ASR | sherpa-onnx streaming Zipformer（單趟，partials＋定稿） | 唯一在 CPU 可用成本下提供 partials |
+| TTS | Kokoro-82M／Edge／GPT-SoVITS，經 registry 抽換 | Apache-2.0、CPU RTF < 1；Edge 免註冊 |
 
-## PROVIDES（協定事件）
-
-| 事件 | 方向 | 觸發 |
-| --- | --- | --- |
-| `asr.partial` | audio → core | 每個解碼週期，`stability` 由最近兩次假設是否相同決定 |
-| `asr.final` | audio → core | VAD 端點（hangover `endpoint_hangover_ms`，預設 400 ms）或按鍵放開 |
-| `audio.state` | audio → core | `idle`/`listening`/`thinking`/`speaking` |
-| `speech.interrupted` | audio → core | 播放中偵測到使用者語音且通過 AEC 判定 |
-| `narration` | core → audio | 一句要播的文字（含 `speakable`） |
-| `speech.finished` | audio → core | 一句播完，附 `utterance_id` |
+「定稿 ASR 用 SenseVoice 第二趟」是原始設計，**未實作且不再是必要條件**：端點改由「辨識文字停止變動」判定後，單趟 Zipformer 已能給出完整句子。要重新引入第二趟時，必須先證明它在同一台機器上的定稿延遲低於 400 ms，否則會直接吃掉端到端預算。
 
 ## 三種觸發模式
 
@@ -58,12 +66,15 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 ## INVARIANTS
 
-1. 播放中，AEC 的遠端參考必須與實際播放樣本時間對齊（`stream_delay_ms` 由實測校正）。
-2. `asr.partial` 永不觸發回合、永不朗讀。
-3. 插話判定到停止播放 ≤ 300 ms。
-4. 朗讀只念 `spoken_text`；程式碼、表格、URL 以替代句（「我貼在畫面上」）處理。
-5. `quiet_hours` 或 `speakable=false` 時不出聲，音訊行程不得自行決定發聲。
-6. 音訊行程崩潰時，核心必須在 5 s 內偵測並降級為純文字，不阻塞回合。
+1. AEC 的遠端參考與擷取**同一個取樣率**（`cfg.audio.sample_rate`），且時間軸上代表「麥克風接下來會聽到的內容」；延遲由 `aec_delay_ms` 校正。參考緩衝在播放排空或中斷時清空，不得跨答案累積。
+2. `asr.partial` 永不觸發回合、永不朗讀；目前也不上報核心。
+3. 插話成立到**喇叭實際靜音** ≤ 300 ms（在揚聲器端量測，不是寫入呼叫返回）。
+4. 插話判定只看 AEC 之後的殘餘訊號；播放中不得用未經 AEC 的原始音框判定（否則助手會停在自己的聲音上）。
+5. 朗讀只念核心給的文字；程式碼、表格、URL 以替代句（「我貼在畫面上」）處理。
+6. `quiet_hours` 或 `speakable=false` 時不出聲，音訊行程不得自行決定發聲。
+7. 待播句子的佇列有上限；超過時丟棄**新**句子並回報截斷，不得無界堆積延遲。
+8. 切點只以 `speech.report` 回報；前端不改寫 `spoken_text`，也不自行決定記什麼（ADR-0012）。
+9. 音訊行程崩潰時，核心必須在 5 s 內偵測並降級為純文字，不阻塞回合（**未實作**，見實作狀態）。
 
 ## 資源與延遲預算（CPU 參考機）
 
@@ -76,6 +87,121 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | **端到端** | **1.2–2.0 s**；實測 ≥2.0 s 不算失敗，但 2.0 s 是規格上限 |
 
 常駐記憶體估算：ASR 串流＋定稿約 700 MB、TTS 約 500 MB、音訊緩衝 <50 MB。
+
+## 播放：可搶佔的寫入
+
+`Speaker.write()` 現在是一次阻塞寫入，寫完才返回；插話旗標只在**下一次取出佇列項目**時才被看到，所以合成中的那一句一定講完。要達到 INVARIANT 3，寫入本身必須可中斷，而且**必須有人在佇列空了的時候仍然處理插話**。
+
+| 決定 | 內容 |
+| --- | --- |
+| 切片 | `Speaker.write(samples, *, cancel)` 以 `WRITE_SLICE_SAMPLES = rate × 20 ms` 為單位寫入，每片之前檢查 `cancel`；返回實際寫入的樣本數 |
+| 停止 | 偵測到取消 → `speaker.abort()`（kill `aplay`）。`aplay` 的行程內緩衝隨行程消失，這是「立即靜音」的來源，不是靠把佇列排空 |
+| 取佇列 | 逾時從 500 ms 降到 50 ms。逾時分支不是 `continue`，而是呼叫 `_handle_interrupt()`：最常見的插話發生在最後一句還在前述 1.8 s 緩衝裡播放、佇列已空的時候 |
+| 單一處理點 | `_handle_interrupt()` 是唯一會 abort、`gate.release()`、清空佇列、`idle.set()`、清除 `interrupt`、送 `speech.report` 的地方。三個入口共用它：取到項目時、取佇列逾時時、`write()` 提前返回時 |
+| 合成器 | 關閉 `tts.stream()` 產生器要包 `try/except`：`tts_edge.stream` 的 `finally` 會 `wait(timeout=10)`，打斷時可以拋 `TimeoutExpired` 並殺掉整個 speak thread |
+| 不重播 | 被切斷的句子不重新排入佇列，也不重講；模型靠切點知道停在哪 |
+
+順序固定為：`speaker.abort()` → `gate.release()` → 清空參考緩衝 → 清空待播句 → `idle.set()` → 帳本 `request()`（凍結切點）→ 清除 `interrupt` → **最後**才非同步關閉 TTS 產生器。
+
+關閉產生器一定要放最後：`tts_edge.stream` 的 `finally` 會 `wait(timeout=10)` 與 `join(timeout=2)`，最壞阻塞 12 秒。放在前面會讓麥克風、開麥提示與切點回報全部延後同樣的時間——聲音已經被看門狗靜音，但使用者這段時間說什麼都收不到。關閉動作丟到獨立執行緒，失敗只記 log。
+
+**`interrupt` 只有一個清除者：`_handle_interrupt()`。** 沒有「閒置時順手清掉」的第二條路徑——那會把證據丟掉，回報就永遠不會發生。旗標在下一次 50 ms 週期被處理，因此「插話後沒有任何句子待播」也一定能回報。
+
+300 ms 的預算分配：最多 50 ms 偵測 + 20 ms 切片 + `aplay` 終止（實測 < 100 ms）+ 排程抖動。超過就是 bug，不是調校問題。
+
+## 插話判定：用殘餘訊號，不是原始音框
+
+現況在 AEC **之前**用原始音框的 RMS 判定（`app.py` 的 `loud` 計算），而 AEC 對 soundbar 寬頻回音只有 1.5–1.7 dB（實測）。結果是：一旦 `barge_in = aec`，助手自己的聲音在每則回答的第 2 個音框就超過門檻，200 ms 後自打斷。
+
+判定順序改為固定五步：
+
+| # | 步驟 | 條件 |
+| --- | --- | --- |
+| 1 | 半雙工丟棄 | `far_active && barge_in == half-duplex` → 丟棄，不判定 |
+| 2 | AEC | `far_active && aec 可用` 時對每個 10 ms 幀做 `apply_to_chunk()` |
+| 3 | 能量 | 近端 RMS 用原始音框；殘餘 RMS 用 AEC 之後的音框。**AEC 不可用時，殘餘＝近端**，走第 4 步的第二個分支 |
+| 4 | 雙講判定 | `far_active && AEC 有實際作用` → `EchoGate.is_user_speech(near_rms, residual_rms, far_active)`；否則 `near_rms > vad_threshold` |
+| 5 | 持續時間 | 連續 `user_speech` 累積 ≥ `BARGE_IN_SPEECH_MS`（200 ms）才成立 |
+
+`EchoGate` 已經寫好但沒有任何呼叫者（`audio/aec.py`，`residual_ratio=0.35`、`floor=0.01`）；第 4 步就是它的用途。門檻先沿用程式常數，不在這一輪做成設定鍵——沒有實測曲線之前，可調參數只會產生無法解釋的設定。
+
+**`aec = false` 時不得走 `EchoGate`。** 沒有消除時殘餘等於近端，`residual_rms > near_rms × 0.35` 幾乎恆真，門檻會退化成 `near_rms > floor=0.01`，比 `vad_threshold`（本機校正後 0.0061）嚴格約 1.6 倍——靈敏度悄悄變成另一個值。`--headphones` 正是這條路徑：沒有回音可扣，直接用 `near_rms > vad_threshold`。
+
+`half-duplex` 不受影響：播放中照舊完全不收音、不判定。AEC 若在播放中失效（見 `ERR-AUD-007`），本 session 降級為 `half-duplex`，不得用「沒有 AEC 的殘餘」繼續判定。
+
+## 切點回報：已播完，不是已寫入
+
+`speech.report.heard_chars` 的定義是「使用者實際聽完的字元數」。前端要維護的東西：
+
+| 狀態 | 內容 |
+| --- | --- |
+| `SpeechItem` | `(turn_id, text, cum_chars)`；`cum_chars` 是該句結束時，**本回合 `display_text`** 的累計字元數 |
+| `narration` 項目 | `cum_chars = None`：播報句不屬於任何 `display_text`，永不推進計數 |
+| `job.report` 項目 | `cum_chars = len(text)`：報告回合的文字只經這個事件一次送達，它就是該回合的 `display_text`。漏掉這條，報告的切點永遠是 0，模型會以為整份報告沒講出去而重講 |
+| 預計播完時刻 | 由 `PlaybackGate` 的時間軸給：`mark()` 回傳該句的結束時刻。它已經吸收了聲卡緩衝與反壓（見下節），不需要第二個常數 |
+| 已播完 | `end_monotonic <= now()`；正在播的那一句算 0，因為不確定使用者聽到多少 |
+| `heard_chars` | 最後一個已播完句子的 `cum_chars`；沒有則 0 |
+| 被丟棄的句子 | 記住它屬於哪個回合；該回合的播放排空後送一筆 `truncated` 回報 |
+| 洞口 | 被丟棄那句話的**起點**（`cum_chars - len(text)`）。`heard_chars` 一律夾在洞口，不得越過它 |
+
+洞口一定要夾在「起點」而不是「終點」：夾在終點等於告訴模型那句話使用者聽過了，而它正是唯一沒被聽見的一句。寧可讓模型重講一句，也不要它以為講過。
+
+**narration 也要帶回合。** 播報句有自己的 `turn_id`（事件上有），插話落在 ack 上時切點要算在該回合，不能算到前一個回合，也不能什麼都不報。`cum_chars=None` 只表示它不推進 `display_text` 的計數。
+
+**切點在插話當下凍結。** 從插話成立到報告送出之間，同一回合後面的句子可能還會被記錄；`request()` 一呼叫就把數值定住，之後只取最小值，切點不得往前跑。
+
+**最後播完的回合要留一手。** 句子播完之後、裝置緩衝還在響的這段時間（約 1.8 s），插話仍屬該回合。若帳本在句子播完的下一幀就把它刪掉，`request()` 會重建一個空狀態並回報 `heard_chars=0`——模型於是以為自己什麼都沒講。因此**最近一個播完的回合**要保留到：下一個回合的第一句進到播放器、或它的報告送出、或追蹤上限把它擠掉。任何時刻最多只有一個「殘留回合」，帳本大小因此仍有界。
+
+**帳本跨執行緒，因此要有一把鎖與單一寫者。** speak thread 寫入 `(cum_chars, end_monotonic)`、標記被丟棄的回合；capture thread 讀它來組 `speech.report`（它是唯一寫 socket 的執行緒）。讀寫都走同一個 `PlaybackLedger`，不得各自維護一份計數。
+
+三個回報時機：
+
+| 情況 | `reason` | 行為 |
+| --- | --- | --- |
+| 插話 | `barge_in` | 由 `_handle_interrupt()` 處理：先送 `turn.cancel`（若回合仍在執行），再送 `speech.report` |
+| 佇列滿而丟棄新句 | `truncated` | capture thread 在該回合的播放排空後送；`heard_chars` 自然停在最後排入且已播完的句子 |
+| 正常播完 | `complete` | 可省略；省略即代表 `heard_chars == len(display_text)` |
+
+關鍵差異：把「寫進播放器」當成「聽到了」會高估最多 1.9 秒（兩句），而這正是模型最會誤判的地方——它會以為自己講過一句使用者從沒聽到的話，於是永不重講。用預計播完時刻就沒有這個偏差。
+
+**delta 掉了怎麼辦。** `assistant.delta` 是 bus 上唯一可丟棄的事件（訂閱佇列滿 256 筆時丟頭）。前端在收到 `assistant.end` 時比對：自己拼出的文字必須是 `display_text` 的前綴。不是前綴就代表位移不可信，該回合**不送** `speech.report`——回退到今天的行為（下一回合看到完整 `spoken_text`）。寧可沒有切點，也不要錯的切點。
+
+**已知誤差。** `heard_chars` 是字元位移，不是「唸出來的字數」：`sanitize_for_speech` 整段省略的程式碼區塊、以及被 400 字截斷的尾段，都會被算成聽到而其實沒出聲。上限是一句，且那兩類內容本來就會用替代句說明。
+
+## 待播佇列上限
+
+`speech` 佇列目前無界。合成比播放快（Edge 首塊 0.74 s、整句 0.91 s），所以佇列只會在長回答時累積，而累積的代價是延遲：使用者聽到的內容離模型當下的答案越來越遠。
+
+| 決定 | 內容 |
+| --- | --- |
+| 上限 | `[audio] speech_queue_max`，預設 8 句 |
+| 滿了之後 | **丟棄新句子**，不丟最舊。丟最舊會在回答中間留下靜音洞，`display_text` 卻還有那句；丟新的等於回答在落後處自然結束——**只有佇列從此不再排空時才成立**。實務上佇列會在回合中途排空（一次工具呼叫就夠久），後面的句子照樣播，洞因此可能落在回答中間。所以丟棄時要記下洞口（見「切點回報」），回報一律夾在洞口 |
+| 回報 | 播放排空時送 `speech.report{reason:"truncated"}`；警告一次，遵守 `\r` 提示行的輸出紀律 |
+| 回報者 | capture thread（同一把帳本鎖），不是 speak thread——後者不持有 socket |
+| 不受影響 | 正在播的那一句（已經取出佇列），以及 `narration` 的 ack（通常只有一句、且在回答之前） |
+
+最容易被截斷的是報告回合：合併報告加來源子句是全系統最長的一段，而且只有一個 `job.report` 項目。因此佇列上限的判定必須對 `job.report` 也成立，且截斷回報的 `turn_id` 要是該報告回合。
+
+## AEC 參考訊號
+
+參考緩衝有四個缺陷，任何一個都足以讓 AEC 的判定失去意義。前三個是取樣率與生命週期，第四個是幀對齊：
+
+| 缺陷 | 現況 | 修正 |
+| --- | --- | --- |
+| 取樣率不符 | 推入的是播放樣本（Edge／Kokoro 24 kHz），讀出的是 16 kHz 幀；參考時間軸跑得比擷取快 1.5 倍 | `ReferenceBuffer(rate)` 自帶目標率，`push(samples, src_rate)` 在推入時重採樣 |
+| 無上限 | `deque` 無界，`clear()` 從未被呼叫；每則答案的尾巴會變成下一則的參考 | 上限 3 s（目標率），**從尾端**丟（頭端是麥克風正在聽的那一段）；播放排空與中斷時清空 |
+| 無狀態重採樣 | 既有的 `wavfile._resample` 是整段線性重採樣，逐塊使用會在接縫處斷裂 | 保留跨塊相位與最後一個樣本的串流式線性內插；比例＝`src_rate / rate` |
+| 幀對齊 | `apply_to_chunk()` 對 512 樣本音框跑 `range(0, 512, 160)`＝4 幀，每幀讀 160 個參考樣本，共消耗 **640** 個，卻只回傳 512 個；參考時間軸因此比擷取快 **1.25 倍** | 以跨音框的 carry 把擷取補齊成整數個 10 ms 幀；每處理一幀才讀 160 個參考樣本；輸出長度仍等於輸入長度 |
+
+第四項是實質的 bug，不是設計取捨：即使把 24 kHz 重採樣修好，只要這個 1.25 倍還在，`aec_delay_ms = 1100` 的意義就被吃掉，ERLE 數字不可重現。**判準寫成不變量**：每處理 N 個擷取樣本，恰好消耗 N 個參考樣本。
+
+**參考緩衝代表的是「已寫入、尚未被聽到」的那一段。** 推入發生在寫入播放器時，讀出發生在擷取時；只要兩者速率相同（上一段的不變量），緩衝長度就穩定在 `aec_delay_ms` 左右的量，FIFO 的頭端就是麥克風當下聽到的內容。串流路徑目前把整句寫完才 `push`，等於在合成期間餵給 AEC 一段全零的參考——必須改成**每寫一個 chunk 就推入該 chunk**，與非串流路徑（先推再寫）一致。
+
+**跨音框 carry 也要收尾。** `process_chunk` 每次最多留 159 個擷取樣本與 159 個已清理樣本，串流結束時要 `flush()` 出剩下的已清理樣本，接到 `pipeline.finish()` 之前，否則最後 10–20 ms 從未進入辨識。另外 AEC 從「播放中」回到閒置時要 `mark_idle()` 把 carry 歸零，並在清空參考緩衝的同一條路徑上呼叫：殘留的上一句尾巴不得接在下一句前面。這兩個動作都在**播放側**（gate 關閉、插話）觸發，不在擷取側的旁路分支——那條分支在真實 session 中不會執行。
+
+**不改播放取樣率。** 把 Edge 的 ffmpeg 直接轉成 16 kHz 看起來更簡單，但它同時決定 `aplay` 的率、`PlaybackGate` 的除數、`synthesize()` 的第二個 ffmpeg、以及 `Spoken.sample_rate` 選喇叭的邏輯——四個耦合點，換來的好處只是省一次重採樣。播放品質用 24 kHz，參考在邊界轉換。
+
+**已知風險**：線性內插在 24k→16k 上不是理想的抗摺疊濾波器，8 kHz 以上的殘餘會摺進頻帶。驗證方式不是推論，是量測：修正後 loopback 抑制量不得低於既有的 41.1 dB，房間合成音不得低於 18.1 dB。低於就是重採樣要換成多相濾波。
 
 ## 使用者的狀態提示
 
@@ -97,7 +223,11 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 | 設定 | 預設 | 意義 |
 | --- | --- | --- |
-| `[audio] playback_margin_ms` | 200 | 時間軸終點之後多等多久才開麥；唯一的可調項 |
+| `[audio] playback_margin_ms` | 200 | 時間軸終點之後多等多久才開麥；播放相關的唯一時間可調項 |
+| `[audio] speech_queue_max` | 8 | 待播句子上限（句）；超過丟棄新句並回報 `truncated` |
+| `barge_in`（寫在 `.mind/calibration.toml`，不是 `mind.toml`） | `half-duplex` | `half-duplex` / `transcript` / `aec`；未知值回退 `half-duplex` 並記 warning |
+
+`barge_in` 是唯一不受「未知鍵即拒絕啟動」約束的值：它由 `mind-audio calibrate` 機器寫入，換機器或手改後不該讓助理起不來。`transcript` 目前**沒有獨立行為**，一律按 `half-duplex` 處理；這是文件與程式之間既有的落差，本輪明確收斂成「等於 half-duplex」，直到它被實作。
 
 `mind-audio calibrate --yes` 會量緩衝量、印出來並寫進 `calibration.toml` 的 `playback_buffer_ms`（本機 1.86 s）。這個數字**每臺機器都不同**（音效卡、PipeWire／PulseAudio 設定都會改變它），所以它屬於校正而不是程式碼常數。開麥判定**不讀它**：時間軸已經吸收了它，讀進來只會重複計算。它的用途是讓人看見那條時間軸為什麼可信，以及換機器後差異有多大。
 
@@ -118,44 +248,65 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | `ERR-AUD-001` | 裝置無法開啟 | 回報核心，降級純文字 |
 | `ERR-AUD-002` | 模型載入失敗 | 同上，指出缺哪個檔 |
 | `ERR-AUD-003` | 播放 underrun | 記錄，續播下一句，不重播 |
-| `ERR-AUD-004` | 行程崩潰 | 核心 5 s 內偵測，降級 |
+| `ERR-AUD-004` | 行程崩潰 | 核心 5 s 內偵測，降級（**未實作**） |
+| `ERR-AUD-005` | 待播佇列達 `speech_queue_max` | 丟棄新句、警告一次，排空時回報 `truncated`；不中斷播放 |
+| `ERR-AUD-006` | `speech.report` 的 `turn_id` 不存在或非 assistant 回合 | 忽略並記 warning；不得因此產生記錄或事件 |
+| `ERR-AUD-007` | 參考緩衝的來源率未知或為 0，或 AEC 在播放中失效 | 停止推入參考，記 warning，本 session 降級為 `half-duplex`（丟棄播放中的收音），並在下次啟動提示重新校正；不得用「沒有 AEC 的殘餘」繼續判定 |
 
 ## VERIFICATION
 
 | 條款 | 方法 | 測試 |
 | --- | --- | --- |
 | 首音 ≤2.0 s | 實機（量測） | T-AUD-01 |
-| 插話 300 ms 內停 | 實機 | T-AUD-02 |
+| 插話 300 ms 內喇叭靜音 | 實機 | T-AUD-02 |
 | partial 不觸發回合 | 整合 | T-AUD-03 |
 | 電視誤觸 ≤1/30 min | 實機（錄音重放） | T-AUD-04 |
-| 自身回音零觸發 | 實機 | T-AUD-05 |
+| 播放中自身回音觸發 0 次 | 實機 | T-AUD-05 |
 | 崩潰降級 | 整合 | T-AUD-06 |
 | 純中文語句明確拒答 | 整合 | T-AUD-07 |
 | 提示只在回合結束後出現 | 單元 | T-AUD-08 |
 | 開麥時間不隨音框數膨脹 | 單元 | T-AUD-09 |
 | 播放緩衝量可量測且寫入會反壓 | 實機 | T-AUD-10 |
+| 寫入在一個切片內回應取消 | 單元（假 sink） | T-AUD-11 |
+| 取消後 `interrupt` 只有一個清除者、閒置期不殘留 | 單元 | T-AUD-12 |
+| 串流產生器關閉不殺掉 speak thread | 單元（假產生器拋 `TimeoutExpired`） | T-AUD-13 |
+| 插話判定使用 AEC 後殘餘訊號 | 單元（合成近端＋回音） | T-AUD-14 |
+| `heard_chars` 只計已播完的句子 | 單元（假時鐘） | T-AUD-15 |
+| 佇列滿時丟新句並回報 `truncated` | 單元 | T-AUD-16 |
+| 參考緩衝重採樣後時間軸與擷取一致 | 單元 | T-AUD-17 |
+| 參考緩衝上限與排空清除 | 單元 | T-AUD-18 |
+| AEC 修正後 ERLE 不低於基線 | 實機 | T-AUD-19 |
+| 每消耗 N 個擷取樣本恰好讀 N 個參考樣本（含 512 樣本音框） | 單元 | T-AUD-20 |
+| 佇列已空時插話仍會停播並回報 | 單元（假 sink＋假時鐘） | T-AUD-21 |
+| 報告回合的切點不是 0（`job.report` 推進計數） | 單元 | T-AUD-22 |
+| delta 遺失時不送 `speech.report` | 單元（`assistant.end` 與本地字串不符） | T-AUD-23 |
+| 串流路徑每寫一個 chunk 就推入參考 | 單元 | T-AUD-24 |
+| AEC 失效時本 session 降級半雙工 | 單元 | T-AUD-25 |
+| 未知 `turn_id` 的回報被忽略 | 單元 | T-AUD-26 |
 
-## 實作狀態（2026-11-18）
+## 實作狀態（2026-11-20）
 
 已實作，可獨立測試：
 
 | 元件 | 檔案 | 狀態 |
 | --- | --- | --- |
-| 音框與時間基準 | `audio/wavfile.py`、`audio/devices.py` | 完成：wav 讀寫、線性重取樣、`arecord`／`aplay` 子行程 |
-| VAD | `audio/vad.py` | **能量式**，自適應噪聲底、hangover、最短語音長度 |
-| 端點與觸發 | `audio/pipeline.py` | 完成：`continuous` 與 `ptt` 共用同一條管線 |
-| AEC | `audio/aec.py` | WebRTC AEC3 包裝、遠端參考緩衝、double-talk 閘門；已接入 `session` |
-| 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`；**英文優先**用 `streaming-zipformer-en-2023-06-26`，模型檔名以 glob 匹配 |
-| TTS | `audio/tts.py` | sherpa-onnx `OfflineTts`（Kokoro） |
-| 前端 | `audio/app.py` | `say`、`transcribe`、`listen`、`session`（麥克風→daemon→喇叭） |
+| 音框與時間基準 | `audio/wavfile.py`、`audio/devices.py` | 完成：wav 讀寫、線性重取樣、`arecord`／`aplay` 子行程；`Speaker.write` 改為 20 ms 切片、可取消 |
+| VAD | `audio/vad.py` | **能量式**，自適應噪聲底、最短語音長度；只判斷開始 |
+| 端點與觸發 | `audio/pipeline.py` | 完成：`continuous` 與 `ptt` 共用同一條管線；結束＝低能量 1200 ms 且轉錄文字 300 ms 未變 |
+| AEC | `audio/aec.py` | WebRTC AEC3、跨音框 carry（每 N 個擷取樣本恰好讀 N 個參考樣本）、參考重採樣與上限；`EchoGate` 已接線 |
+| 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`；英文優先模型，檔名以 glob 匹配 |
+| TTS | `audio/tts.py`、`tts_edge.py`、`tts_gpt_sovits.py` | Kokoro／Edge／GPT-SoVITS，經 registry 抽換 |
+| 前端 | `audio/app.py` | `say`、`transcribe`、`listen`、`session`（麥克風→daemon→喇叭）、`PlaybackLedger`、`_handle_interrupt()`、插話看門狗 |
 
-**與設計的差異，以及原因**
+本節的四項設計（播放可搶佔、插話判定在 AEC 之後、切點回報、參考重採樣）**已實作**。仍待實機驗證：喇叭實際靜音延遲（T-AUD-02）、修正後的 ERLE（T-AUD-19）、`aec` 模式下 10 分鐘不自觸發（REQ-VOICE-011）。
+
+**與早期設計的差異，以及原因**
 
 1. **VAD 是能量式，不是 Silero**。先讓端點邏輯可測；Silero 需要 onnxruntime 與模型，等誤觸率實測不足再換。`REQ-VOICE-005` 目前視為未驗證。
-2. **沒有 AEC**。`session` 在播放時仍在收音，自己會聽到自己。設計要求的 AEC3（`pywebrtc-audio`）尚未接入，因此 `REQ-VOICE-008` 未驗證，插話也不可靠。
-3. **ASR 單趟，不是雙趟**。只用串流 Zipformer（partials＋定稿），SenseVoice 的第二趟定稿尚未接入；`REQ-VOICE-*` 的準確率數字因此以 Zipformer 為準。
-4. **partials 只在本機顯示**，不送給 daemon。`asr.partial` 事件尚未實作；語音前端目前只有自己看得到中間結果。
-5. **模型放在 `.mind/models/`**（gitignored），是可重新下載的資料，不在設計文件的持久資料清單內。
+2. **ASR 單趟，不是雙趟**。只用串流 Zipformer（partials＋定稿），SenseVoice 第二趟未接入且不再是必要條件（見「模型選型」）。
+3. **partials 只在本機顯示**，不送給 daemon。`asr.partial` 事件尚未實作。
+4. **模型放在 `.mind/models/`**（gitignored），是可重新下載的資料，不在設計文件的持久資料清單內。
+5. **端點判定是「文字停止變動 300 ms」**，不是本文件早期寫的 800 ms。800 ms 只在 `audio-pipeline.md` 的舊版與 `pipeline.py` 的註解裡出現過；程式是 300 ms，理由是英文整句在 300 ms 已穩定，800 ms 讓每次對話多等半秒。
 
 **可自行驗證的部分**（不需麥克風）：`pytest -m model` 會用 Kokoro 合成中文、寫成 wav、再交給串流 ASR 辨識；也會用 `espeak-ng` 產生另一組語音做交叉驗證。這是目前唯一不靠人耳的端到端證明。
 
@@ -177,12 +328,12 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **AEC 已接入 `session`**：播放時把送出的樣本推進參考緩衝，擷取端以 `apply_to_chunk()` 取消回音，長度保持不變；沒有播放時完全繞過。真實房間的 ERLE 仍未量測（`REQ-VOICE-008` 未驗證），需要實機喇叭與麥克風校準 `aec_delay_ms`。
 
-**端點判定已改**：原本用能量 VAD 的 hangover，會在句中的低沉音節把句子切斷（實測切在「IN」）。現在 VAD 只負責開始，結束由「辨識文字停止變動 800 ms」決定，英文整句可以完整辨識。
+**端點判定已改**：原本用能量 VAD 的 hangover，會在句中的低沉音節把句子切斷（實測切在「IN」）。現在 VAD 只負責開始，結束由「辨識文字停止變動 300 ms」同時滿足「低能量 1200 ms」決定，英文整句可以完整辨識。
 
 **英文迴路實測**：問題音檔 → 辨識（首字 LIST 誤成 VIST）→ 模型用英文回答 → 合成 → 再辨識回來可讀：
 `FIRST THREE ITEMS IN DIRECTORY FILE DIRECTORY THESE ARE THE FIRST THREE OF A LONGER LISTING SORT`
 
-**還缺**：AEC 接線、Silero VAD（`REQ-VOICE-005`）、`asr.partial` 上報 daemon（目前只在本機顯示）。
+**還缺**：Silero VAD（`REQ-VOICE-005`）、`asr.partial` 上報 daemon；以及只有實機能驗的三項（喇叭實際靜音延遲、修正後 ERLE、`aec` 模式 10 分鐘不自觸發）。
 
 
 ## 調校決定（每一項都有失敗的測試在後面）
@@ -192,7 +343,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 開頭補靜音 | 300 ms | 辨識器的第一個 chunk 需要靜音才初始化；不補就整句空白或掉首字 |
 | pre-roll | 300 ms | VAD 要 200 ms 才觸發；不補回這段，`LIST` 會變成 `IST`，實測首字直接消失 |
 | 尾端補靜音 | 300 ms | 音訊突然結束時最後幾個字會被截掉（`DIRECTORY` → `DIREC`） |
-| 結束判定 | 辨識文字停止變動 800 ms | 能量 VAD 會在句中低沉音節收話，實測切在 `IN`；改成看文字後整句完整 |
+| 結束判定 | 低能量 1200 ms ＋ 文字停止變動 300 ms | 能量 VAD 會在句中低沉音節收話，實測切在 `IN`；只看文字則要多等半秒才確定講完 |
 | VAD 的角色 | 只決定開始 | 它便宜、可靠地判斷「有人在講話」，但不該判斷「講完了」 |
 | AEC 啟用條件 | 只在播放時 | 沒有遠端參考時跑 AEC 只會破壞擷取；閒置時整個繞過 |
 | AEC 呼叫順序 | `(capture, reference)` | 用「混音 vs 單一成分」實驗確認；順序反了會把使用者聲音消掉 |
@@ -316,7 +467,9 @@ uv run mind-audio compare --engines kokoro --out /tmp/x
 uv run mind-audio session --headphones
 ```
 
-判定的實作：`headphones_mode()` 把 `barge_in` 設為 `aec`、`aec` 設為 `false`；對話中若播放時偵測到你連續說話 200 ms（`should_interrupt()`），就中止播放器、清空待播句子、送出 `turn.cancel`，再把你的話當新回合。
+判定的實作：`headphones_mode()` 把 `barge_in` 設為 `aec`、`aec` 設為 `false`；對話中若播放時偵測到你連續說話 200 ms（`should_interrupt()`），就中止播放器、清空待播句子、送出 `turn.cancel` 與 `speech.report{reason:"barge_in"}`，再把你的話當新回合。
+
+耳機模式下 `aec = false`，插話判定用原始音框的能量，因為沒有回音要扣。喇叭模式（`aec = true`）則必須用殘餘訊號，順序見「插話判定：用殘餘訊號，不是原始音框」。
 
 校正程式仍然會量回音路徑（`echo_path`），若量不到就自己判定成 `aec`——那是給「忘了加 `--headphones` 但確實戴著」的人一個自動後路。
 

@@ -12,7 +12,7 @@ from ..core import agent as agent_module
 from ..core.bus import EventBus, Subscription, SubscriptionClosed, make_event
 from ..core.config import Config
 from ..core.jobs import JobManager
-from ..core.memory.store import Memory, new_id
+from ..core.memory.store import PLAYBACK_COMPLETE, Memory, new_id
 from ..core.narration import Narration
 from ..core.tools.gateway import ToolGateway
 
@@ -20,6 +20,14 @@ PROTOCOL = 1
 MAX_LINE_BYTES = 1 << 20
 HELLO_TIMEOUT_S = 10.0
 HEARTBEAT_TIMEOUT_S = 60.0
+SESSION_ID_FORBIDDEN = ("/", "\\", "\x00", "..")
+
+
+def valid_session_id(value: Any) -> bool:
+    """A session id becomes a file name under `sessions/`, so it is never a path."""
+    if not isinstance(value, str) or not value:
+        return False
+    return not any(token in value for token in SESSION_ID_FORBIDDEN)
 
 
 @dataclass
@@ -64,6 +72,9 @@ async def handle_connection(
     try:
         line = await asyncio.wait_for(reader.readline(), timeout=HELLO_TIMEOUT_S)
         hello = json.loads(line)
+        if not isinstance(hello, dict):
+            _write(writer, {"type": "hello.reject", "code": "ERR-DMN-003", "message": "bad handshake"})
+            return
         if hello.get("type") != "hello" or hello.get("protocol") != PROTOCOL:
             _write(writer, {"type": "hello.reject", "code": "ERR-DMN-003", "message": "protocol mismatch"})
             return
@@ -71,6 +82,9 @@ async def handle_connection(
             _write(writer, {"type": "hello.reject", "code": "ERR-DMN-003", "message": "observer mode is not supported"})
             return
         session_id = hello.get("session_id") or new_id()
+        if not valid_session_id(session_id):
+            _write(writer, {"type": "hello.reject", "code": "ERR-DMN-003", "message": "invalid session_id"})
+            return
         conn_id = new_id()
         frontend = str(hello.get("frontend", "cli"))
         if frontend not in ("cli", "voice"):
@@ -106,7 +120,8 @@ async def handle_connection(
             pump.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await pump
-    except (json.JSONDecodeError, asyncio.TimeoutError):
+    except (ValueError, asyncio.TimeoutError):
+        # A long integer literal and a torn UTF-8 sequence both bypass JSONDecodeError.
         _write(writer, {"type": "hello.reject", "code": "ERR-DMN-003", "message": "bad handshake"})
     except (ConnectionResetError, BrokenPipeError):
         pass
@@ -138,8 +153,12 @@ async def _pump(connection: Connection) -> None:
 async def _dispatch(services: Services, connection: Connection, raw: bytes) -> None:
     try:
         message = json.loads(raw)
-    except json.JSONDecodeError:
+    except ValueError:
+        # Python ≥3.11 raises plain `ValueError` for an over-long integer literal.
         _write(connection.writer, {"type": "error", "code": "ERR-DMN-004", "message": "invalid json"})
+        return
+    if not isinstance(message, dict):
+        _write(connection.writer, {"type": "error", "code": "bad_request", "message": "a message is an object"})
         return
     kind = message.get("type")
     request_id = message.get("id")
@@ -154,7 +173,9 @@ async def _dispatch(services: Services, connection: Connection, raw: bytes) -> N
         )
         _write(connection.writer, {"type": "ack", "id": request_id, "accepted": ok})
     elif kind == "turn.cancel":
-        await services.agent.cancel(message.get("turn_id", ""))
+        await _cancel_turn(services, connection, message)
+    elif kind == "speech.report":
+        await _report_playback(services, connection, message)
     elif kind == "job.cancel":
         await services.jobs.cancel(message.get("job_id", ""), reason="user")
     elif kind == "session.new":
@@ -168,6 +189,35 @@ async def _dispatch(services: Services, connection: Connection, raw: bytes) -> N
         _write(connection.writer, {"type": "pong", "id": request_id})
     else:
         _write(connection.writer, {"type": "error", "code": "bad_request", "message": f"unknown type {kind!r}"})
+
+
+async def _cancel_turn(services: Services, connection: Connection, message: dict[str, Any]) -> None:
+    turn_id = message.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id:
+        _write(connection.writer, {"type": "error", "code": "bad_request", "message": "turn.cancel needs a turn_id"})
+        return
+    await services.agent.cancel(connection.session_id, turn_id)
+
+
+async def _report_playback(services: Services, connection: Connection, message: dict[str, Any]) -> None:
+    """Hand the frontend's playback position to the agent; it owns the semantics."""
+    turn_id = message.get("turn_id")
+    heard_chars = message.get("heard_chars")
+    if (
+        not isinstance(turn_id, str)
+        or not turn_id
+        or isinstance(heard_chars, bool)
+        or not isinstance(heard_chars, int)
+        or heard_chars > agent_module.MAX_HEARD_CHARS
+    ):
+        _write(connection.writer, {"type": "error", "code": "bad_request", "message": "malformed speech.report"})
+        return
+    reason = message.get("reason")
+    if not isinstance(reason, str) or not reason:
+        reason = PLAYBACK_COMPLETE
+    await services.agent.note_playback(
+        session_id=connection.session_id, turn_id=turn_id, heard_chars=heard_chars, reason=reason
+    )
 
 
 def _write(writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:

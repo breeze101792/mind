@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 
 from .wavfile import read_wav
+
+WRITE_SLICE_MS = 20
+
+
+def write_slice_samples(rate: int) -> int:
+    """How many samples one cancellable write slice holds at this rate."""
+    return max(1, int(rate * WRITE_SLICE_MS / 1000))
 
 
 def wav_frames(path: Path, frame_samples: int, *, realtime: bool, rate: int = 16000) -> Iterator[list[float]]:
@@ -90,11 +98,25 @@ class Speaker:
     def rate(self) -> int:
         return self._rate
 
-    def write(self, samples: list[float]) -> None:
+    def write(self, samples: list[float], *, cancel: threading.Event | None = None) -> int:
+        """Write in 20 ms slices and return how many samples actually went out.
+
+        A whole-sentence write blocks for seconds, so the interrupt flag was
+        only ever seen after the sentence had been spoken. Slicing bounds that
+        to one slice: the caller calls `abort()` once this returns early.
+        """
         if self._process.stdin is None:
-            return
-        self._process.stdin.write(_encode(samples))
-        self._process.stdin.flush()
+            return 0
+        step = write_slice_samples(self._rate)
+        written = 0
+        for index in range(0, len(samples), step):
+            if cancel is not None and cancel.is_set():
+                break
+            piece = samples[index : index + step]
+            self._process.stdin.write(_encode(piece))
+            self._process.stdin.flush()
+            written += len(piece)
+        return written
 
     def abort(self) -> None:
         """Stop mid-sentence: used when the user starts talking over us."""

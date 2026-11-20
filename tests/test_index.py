@@ -56,9 +56,10 @@ async def test_index_rebuilds_from_files(cfg):
     (cfg.data_dir / "index.db").unlink()
     memory.close()
 
+    # A missing index is detected from the file count, so startup rebuilds it.
     rebuilt = Memory(cfg)
     rebuilt.ensure_layout()
-    assert rebuilt.search("筆記") == []
+    assert rebuilt.search("筆記")
     assert rebuilt.rebuild_index() >= 1
     assert rebuilt.search("筆記")
 

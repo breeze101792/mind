@@ -92,3 +92,31 @@ def test_invalid_action(tmp_path):
     with pytest.raises(config_module.ConfigError) as exc:
         config_module.load(write(tmp_path, body))
     assert exc.value.code == "ERR-CFG-007"
+
+
+def test_reports_default_max_chars(tmp_path):
+    cfg = config_module.load(write(tmp_path, BASE))
+    assert cfg.reports.max_chars == 4096
+
+
+def test_reports_max_chars_is_parsed(tmp_path):
+    body = BASE + "\n[reports]\nmax_chars = 8192\n"
+    cfg = config_module.load(write(tmp_path, body))
+    assert cfg.reports.max_chars == 8192
+
+
+@pytest.mark.parametrize("max_chars", [512, 100000])
+def test_reports_max_chars_out_of_range(tmp_path, max_chars):
+    body = BASE + f"\n[reports]\nmax_chars = {max_chars}\n"
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(write(tmp_path, body))
+    assert exc.value.code == "ERR-CFG-004"
+    assert exc.value.field == "reports.max_chars"
+
+
+def test_reports_unknown_key_is_rejected(tmp_path):
+    body = BASE + "\n[reports]\nbogus = 1\n"
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(write(tmp_path, body))
+    assert exc.value.code == "ERR-CFG-003"
+    assert exc.value.field == "reports.bogus"

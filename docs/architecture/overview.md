@@ -4,7 +4,7 @@
 
 ## 1. 形狀
 
-單一行程的 asyncio daemon，對外只有一個 Unix socket。前端是笨的，核心是唯一的行為來源。語音階段在同一行程內加入 `audio/`，但 CPU 密集的 DSP 另開行程。
+單一行程的 asyncio daemon，對外只有一個 Unix socket。前端是笨的，核心是唯一的行為來源。語音是**另一個行程**的前端，用同一條 socket 與同一組事件，因此 daemon 內沒有任何音訊程式碼。
 
 ```
 ┌──────────────┐   NDJSON over UDS   ┌──────────────────────────────────────┐
@@ -44,11 +44,11 @@
 | MOD-0006 `core/tools/gateway.py` | 權限、驗證、截斷、稽核 | 協議無審批機制，這是唯一攔截點 |
 | MOD-0007 `core/mcp/` | server 生命週期、探索、命名空間 | stdio 子行程需要監督與重連；命名空間是協議缺口 |
 | MOD-0008 `core/llm/` | provider 介面與 adapter | 模型會換，串流與工具呼叫的介面必須定死 |
-| MOD-0009 `core/memory/` | 三層儲存、索引、檢索 | 三種儲存語意不同（append-only／可改寫／可刪），不能混在一個 DAO |
+| MOD-0009 `core/memory/` | 三層儲存、索引、檢索；報告記錄的索引與 `memory.search`／`memory.show` | 三種儲存語意不同（append-only／可改寫／可刪），不能混在一個 DAO；模型需要一個由它自己發起的回溯入口 |
 | MOD-0010 `core/config.py` | 設定載入與驗證 | 門檻與策略集中一處，避免散落在各模組 |
 | MOD-0011 `audio/`（P2） | 擷取、AEC、VAD、ASR、TTS | CPU 密集且需獨立行程；與核心的介面現在就定 |
 | MOD-0012 `toolshell/` | 自家 MCP server | 唯讀 shell 需要自己的 argv 與路徑限制，不能放進 daemon |
-| MOD-0013 `core/subagents/` | 子代理：獨立 context、受限工具、預算、摘要 | 模型要能主動把一件自成一體的事外包出去；以 MCP 工具形式提供，路徑與其他工具相同 |
+| MOD-0013 `core/subagents/` | 子代理：獨立 context、受限工具、預算、帶來源的摘要、報告記錄 | 模型要能主動把一件自成一體的事外包出去；以 MCP 工具形式提供，路徑與其他工具相同 |
 | MOD-0014 `websearch/` | 自家 MCP server：網頁搜尋與抓取 | 對外取用需要自己的逾時、大小上限與格式分流；端點屬個人設定，不得進版控，因此不能寫進 daemon |
 
 合併與否決：
@@ -106,8 +106,9 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 1. 逾時後任務已存在（步驟 6），`agent` 回到 IDLE，任務狀態每次變化寫 journal 並發 `job.update`。
 2. 20 s 未完成 → `narration.progress()` 一句；之後每 60 s 最多一句。
 3. 完成 → `jobs.on_finished()` → `agent.begin_report(job_id)` 排入回合佇列。
-4. `report` 回合：把結構化結果注入，由模型措辭 → `job.report`（可合併多個任務）。
+4. `report` 回合：把結構化結果（結論／來源／未確認／已讀取）注入，由模型措辭 → `job.report`（可合併多個任務）。
 5. 若無前端連線或處於 `quiet_hours` → 報告仍寫入 session，並由 `narration` 寫入 outbox。
+6. 子代理的另一份輸出是報告記錄（`.mind/reports/`）：它進索引但不進自動檢索，只在模型主動 `memory.search`／`memory.show` 時出現（ADR-0011）。
 
 ## 6. 狀態所有權
 
@@ -115,6 +116,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 | --- | --- | --- | --- |
 | 回合狀態 | `agent` | 一個回合 | 不保留；`spoken_text` 已寫入 session |
 | session 逐字稿 | `memory` | 永久 | 保留（來源真相） |
+| 報告記錄 | `subagents` 寫、`memory` 索引 | 永久 | 保留；可重建索引 |
 | 任務註冊表 | `jobs` | daemon 執行期 | journal 保留；執行中標 `orphaned` 並回報 |
 | 朗讀佇列 | `narration` | daemon 執行期 | 不保留（已定稿的句子先入帳） |
 | 記憶索引 | `memory` | daemon 執行期 | 可重建 |

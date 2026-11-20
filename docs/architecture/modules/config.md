@@ -34,7 +34,7 @@ def decision_for(self, server: str, tool: str, args: dict) -> Decision
 | --- | --- |
 | 用途 | 依 `[permissions.rules]` 求決策 |
 | 參數 | `server`、`tool`：已命名的工具；`args`：呼叫參數 |
-| 回傳 | `Decision(action: allow|ask|deny, rule_id: str|None)` |
+| 回傳 | `Decision(action: allow\|ask\|deny, rule_id: str\|None)` |
 | 後條件 | 無符合規則時回 `deny`，`rule_id=None` |
 | 上下文 | 純函式，無狀態，可從任何協程呼叫 |
 
@@ -57,6 +57,8 @@ def decision_for(self, server: str, tool: str, args: dict) -> Decision
 7. `0 < tools.inline_timeout_ms`，且應小於 `MCPManager` 的呼叫逾時（30 s）；違反只記 warning，不拒絕啟動。
 8. `websearch` 的載荷預算為 `result_max_bytes` 的 3/4；`result_max_bytes < 32768` 時記 warning（MOD-0014）。
 9. `0 < subagent.timeout_ms`，且應小於 `MCPManager` 的呼叫逾時（30 s）；違反只記 warning，不拒絕啟動。預設 25000。
+10. `1024 ≤ reports.max_chars ≤ 65536`；預設 4096。`max_chars` 以字元計，不是位元組。
+11. `reports` 必須在 `TOP_KEYS` 與 `SECTION_KEYS` 內；新工具的權限規則（`memory.search`、`memory.show`）不在 `Config` 內判斷，由 `[permissions.rules]` 決定，`default = "deny"` 下未列出即不可見。
 
 ## ERRORS
 

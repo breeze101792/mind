@@ -32,11 +32,17 @@ an internal refactor. Skipping a stage must be stated in the reply.
 
 ## Running
 
-1. `uv run mind daemon` and `uv run mind`, in two terminals. No systemd, no
-   install step, no auto-start.
-2. Persistent data lives in `.mind/`; sockets and pid files live in
+1. `./start.sh daemon` and `./start.sh chat`, in two terminals. No systemd, no
+   install step, no auto-start. `start.sh` picks the host's own environment and
+   appends any extra arguments to the target (`./start.sh calibrate --yes`).
+2. **Every environment is per host.** Development and execution run on different
+   machines, so never use a shared `.venv`. Use `scripts/venv.sh init` once and
+   `scripts/venv.sh run …` for commands, or set
+   `UV_PROJECT_ENVIRONMENT=.venv_$(hostname)` for `uv`. `.venv/` and `.venv_*/`
+   are git-ignored. Never reuse a venv built on another host.
+3. Persistent data lives in `.mind/`; sockets and pid files live in
    `$XDG_RUNTIME_DIR`. Never write user data outside the repository.
-3. `git commit` only after the user has approved the result. Never `git push`.
+4. `git commit` only after the user has approved the result. Never `git push`.
 
 ## Coding
 

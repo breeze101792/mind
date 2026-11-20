@@ -6,6 +6,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Development and execution run on different machines; a shared .venv carries
+# absolute interpreter paths across hosts. Keep one environment per host.
+HOST="$(hostname | tr -d '\n' | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
+export UV_PROJECT_ENVIRONMENT=".venv_$HOST"
+
 WITH_GPT=0
 for arg in "$@"; do
   case "$arg" in
@@ -95,10 +100,10 @@ cat <<'DONE'
 
 Setup done.
 
-  uv run mind daemon            # terminal A
-  uv run mind                   # terminal B (text)
-  uv run mind-audio session     # terminal B (voice)
+  scripts/venv.sh run mind daemon            # terminal A
+  scripts/venv.sh run mind                   # terminal B (text)
+  scripts/venv.sh run mind-audio session     # terminal B (voice)
 
 If the microphone is in a different room than the speaker, run
-`uv run mind-audio calibrate --yes` once.
+`scripts/venv.sh run mind-audio calibrate --yes` once.
 DONE

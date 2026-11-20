@@ -40,16 +40,41 @@ mind/
 ## 常用命令
 
 ```bash
-uv sync                          # 安裝依賴
-uv run mind daemon               # 前景跑 daemon（唯一模式）
-uv run mind                      # 另開終端跑 CLI
-uv run pytest -q                 # 全部測試
-uv run pytest -q -m "not slow"   # 略過慢測試
+./start.sh init                  # 第一次：建立 .venv_<host> 並安裝依賴
+./start.sh daemon                # 前景跑 daemon（唯一模式），終端 A
+./start.sh chat                  # 另一個終端跑 CLI
+./start.sh voice --debug         # 語音 session（等同 mind-audio session）
+./start.sh calibrate --yes       # 量測房間並寫 .mind/calibration.toml
+./start.sh audio compare --out D # 其餘 mind-audio 子命令
+./start.sh status                # mind status；sessions／tools／version 同理
+./start.sh test -q               # pytest；參數原樣接在後面
+```
+
+`start.sh` 會用這臺機器的 `.venv_<host>`，第一次執行自動建立。`--config PATH` 放在目標前面即可（`./start.sh --config x.toml daemon`）。
+
+有 `uv` 的機器仍可直接用（`scripts/venv.sh` 內部也是走同一條路）：
+
+```bash
+export UV_PROJECT_ENVIRONMENT=".venv_$(hostname)"
+uv sync
 uv run pytest -m model -q        # 真模型：串流、工具對話覆蓋（tests/test_live_tools.py）
-uv run pytest -m model -q tests/test_live_tools.py -k fs_find   # 只跑一個工具
 uv run ruff check src tests
 uv run mypy src/mind/core
 ```
+
+**每個 host 一份環境。** 開發機與執行機不同，`uv` 預設的 `.venv` 會把一臺機器的絕對路徑帶到另一臺，症狀是 `python` symlink 指向不存在的 interpreter。一律用 `UV_PROJECT_ENVIRONMENT=.venv_$(hostname)`；`.venv/` 與 `.venv_*/` 都不進版控。沒有 `uv` 時等價做法是 `python -m venv .venv_$(hostname)` 後在裡面 `pip install -e . pytest pytest-asyncio`。
+
+`scripts/venv.sh` 把這件事包成一個指令，兩種機器都能用：
+
+```bash
+scripts/venv.sh init                # 建立 .venv_<host> 並安裝依賴（有 uv 用 uv sync）
+scripts/venv.sh run python -m pytest -q
+scripts/venv.sh run mind daemon
+scripts/venv.sh python -c "import sys; print(sys.prefix)"
+scripts/venv.sh path                # 印出這臺機器的環境目錄
+```
+
+`scripts/setup.sh` 也會設好 `UV_PROJECT_ENVIRONMENT`，所以它的 `uv sync` 不會再建立共用的 `.venv`。如果 `.venv` 又被別臺機器建回來，代表那臺機器還沒設這個變數。
 
 `-m model` 需要真的 Ollama 端點；web 相關案例另需 SearXNG。端點來源：`MIND_LIVE_BASE_URL`、`MIND_LIVE_MODEL`、`MIND_LIVE_SEARXNG_URL`；沒設 `MIND_LIVE_SEARXNG_URL` 時讀本機未進版控的 `mind.toml` 的 `[mcp.servers.web]`，兩者都沒有就 skip 那一組。
 

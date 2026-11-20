@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from .server import Services, handle_connection
 
 SHUTDOWN_GRACE_S = 5.0
 PID_SUFFIX = ".pid"
+SOCKET_MODE = 0o600
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 
 
@@ -96,6 +98,12 @@ async def run(cfg: Config) -> None:
         lambda reader, writer: handle_connection(reader, writer, services),
         path=str(cfg.socket_path),
     )
+    # The socket can land in /tmp when XDG_RUNTIME_DIR is unset: owner-only.
+    try:
+        cfg.socket_path.chmod(SOCKET_MODE)
+    except OSError as exc:
+        # Not fatal: the next start's `_prepare_socket` removes a stale socket.
+        log.warning("could not set mode %o on %s: %s", SOCKET_MODE, cfg.socket_path, exc)
     _write_pid(cfg)
     narration_task = asyncio.create_task(narration.run())
 
@@ -164,7 +172,7 @@ async def _prepare_socket(cfg: Config) -> None:
 
 
 def _write_pid(cfg: Config) -> None:
-    Path(str(cfg.socket_path) + PID_SUFFIX).write_text(str(__import__("os").getpid()), encoding="utf-8")
+    Path(str(cfg.socket_path) + PID_SUFFIX).write_text(str(os.getpid()), encoding="utf-8")
 
 
 def _cleanup(cfg: Config) -> None:

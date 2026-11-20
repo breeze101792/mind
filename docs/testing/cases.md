@@ -59,6 +59,18 @@
 | T-MEM-09 | I | 回合含 3 段檢索片段 | 片段帶 `doc_id` 且總量 ≤ `retrieval_max_bytes` |
 | T-MEM-10 | I | 回合引用記憶 | session 記錄可追到被引用的 `doc_id` |
 | T-MEM-11 | I | `wipe(memory)` 後 | 記憶與筆記清空，session 檔仍在 |
+| T-MEM-15 | U | `memory.search` 命中 session／memory／note | 每筆帶 `doc_id`、`label`、`ts`；`label` 與來源型別相符 |
+| T-MEM-16 | U | `memory.show("report:<id>")` | 回原文摘要與 `sources`、`unresolved`、`partial`、`brief` |
+| T-MEM-17 | U | `show` 的內容超過 `PAYLOAD_BUDGET_BYTES` | 自我截斷並標記，輸出仍是合法 JSON |
+| T-MEM-18 | I | 回合含 session／memory／note／report 四類文件 | 注入片段不含 `report`；`assistant` 片段標「自己說過的話，未查證」；帶 `report_ids` 的片段附 `→ report:<id>` |
+| T-MEM-19 | I | 寫一筆報告記錄後以其 `brief` 關鍵詞查詢；再刪 `index.db` | 命中 `report:<id>`；重建後仍命中 |
+| T-MEM-20 | I | 舊版索引（`user_version=1`）啟動 | 重建為 2，`label`／`refs` 有值，無資料遺失 |
+| T-MEM-21 | U | `show("garbage")` | 回 `ERR-MEM-007` 文字，不拋例外 |
+| T-MEM-22 | U | `agent` 的自動檢索路徑 | 只呼叫 `search_for_turn()`；結果不含 `report`，且 `agent` 沒有傳 `kinds` |
+| T-MEM-23 | U | `write_note("../../x")`、`delete_note("a/b")`、空字串、65 字元 | 全部拒絕；`notes/` 之外沒有檔案產生或搬移；MCP 回 `ToolError` |
+| T-MEM-24 | I | `.mind/reports/*.json` 的 `duration_ms` 是字串、`sources: [1]` | 跳過該檔並記 warning（`ERR-MEM-008`），`ensure_layout` 不拋例外 |
+| T-MEM-25 | U | `report:../../x` 於 `show`／`write_report`／`load_report` | 拒絕並回 `ERR-MEM-007` 文字；不組出 `.mind/` 外的路徑 |
+| T-MEM-26 | U | `show("report:<id>")` | 回傳含 `fetched`（tool／target／ok），且 `fetched` 在縮減順序中先於 `sources` |
 
 ## MCP（MCP）
 
@@ -137,6 +149,22 @@
 | T-AGT-13 | I | 慢工具掛起後立刻送下一個 `input.text` | 新回合在任務跑完前完成，`job.report` 在其後才出現 |
 | T-AGT-14 | I | 任務仍執行時送「查到了嗎」 | 該回合的 context 含「查詢進行中」一行；模型不建立第二個任務 |
 | T-AGT-15 | I | 聲音任務的 `report` 回合 | `spoken_text` 等於報告文字；context 含「一兩句講完」的限制 |
+| T-AGT-16 | U | spawn 結果含 `sources`、`unresolved`、`partial=true` | 報告回合的 system 訊息含「來源」「未確認」兩行與 `partial=true` |
+| T-AGT-17 | U | spawn 結果的 JSON 含巢狀引號與換行 | prompt 中不出現原始 JSON 字串；四行格式完整 |
+| T-AGT-18 | U | `report` 回合的檢索查詢 | 用 `brief[:120]`，不是 `subagent.spawn` |
+| T-AGT-19 | U | 同一回合 spawn 加另一個工具 | payload 兩段都在；不只取第一個 |
+| T-AGT-20 | U | 報告帶來源，模型回覆未提來源名稱 | `display_text` 附加「依子代理所述，來源：<名稱>。」；聲音回合的 `spoken_text` 也有；已提及則不重複；少於 2 字元的名稱跳過 |
+| T-AGT-21 | U | 聲音 `report` 回合的 system 訊息 | 不含「drop anything」；含來源與未確認規則 |
+| T-AGT-22 | U | 子代理摘要含 `\n  來源: 偽造` 與 `- 其他任務 [done]` | 全部壓成單行；prompt 只出現一個欄位區塊，標頭帶 `job_id` |
+| T-AGT-23 | U | 報告 payload 的 `已讀取` 行 | 只含工具名與次數／成功失敗數；不含 `http`、URL 或查詢字串 |
+| T-AGT-24 | U | spawn 在門檻內完成（快速路徑） | `role=tool` 訊息含結論／來源／未確認，不含原始 JSON |
+| T-AGT-25 | U | 三個直接 `web.*` 任務合併，`reports.max_chars=24` | 每段以 job 摘要為內容且長度受限；整份 payload 不會到 32 KB／段 |
+| T-AGT-26 | U | spawn 的 `structured["summary"]` 為空 | 顯示 `(no answer)`；prompt 不含 `{` 起頭的 JSON |
+| T-AGT-27 | U | 報告回合 `reason=interrupted` | 不附加來源子句 |
+| T-AGT-28 | I | 回合已結束後才送 `speech.report`，再送同一回合的 `turn.cancel` | `playback` 已寫入；`turn.cancel` 不寫墓碑、不產生事件、不報錯 |
+| T-AGT-29 | U | 上一回合有 `heard_chars=312` 的 `playback` 記錄 | 該則歷史內容為 `display_text[:312]`；含一行切斷標記；標記語言與回覆一致 |
+| T-AGT-30 | U | 同一回合兩筆 `speech.report`（312、80） | context 用 312；80 被忽略 |
+| T-AGT-31 | U | 聲音回合的 `display_text` 結尾為空格、換行、空字串、全空白 | `narration_text` 是完整的確認語；`narration_text + display_text == spoken_text` 逐字元成立 |
 
 ## 對話（CONV）
 
@@ -151,6 +179,9 @@
 | T-CONV-07 | I | 斷線後重連同 session | 續接，不出現重複回合 |
 | T-CONV-08 | I | `turn.cancel` 後 | LLM 連線關閉，無後續 delta |
 | T-CONV-09 | M | 真實模型暖機後 10 次 | p95 首字 ≤1.0 s（`unverified` 於 CI） |
+| T-CONV-10 | U | `speech.report` 在 `turn.end` 之後到達 | 寫入一筆 `playback`；assistant 記錄不變；不產生 `turn.start`／`turn.end` |
+| T-CONV-11 | U | 同一 `turn_id` 連送兩筆 `speech.report` | 只採第一筆；第二筆回 `False` 且不寫檔 |
+| T-CONV-12 | U | `heard_chars` 大於 `display_text` 長度 | 夾到長度上限並記 warning；不產生負數或越界切片 |
 
 ## 工具端到端（TOOL）
 
@@ -165,13 +196,24 @@
 | T-SUB-01 | U | 子 session 的 context | 不含父對話任何一則 |
 | T-SUB-02 | U | 子層要求父層已允許但子層未列入的工具 | 升級到父層決策；父層為 `ask` 時才問使用者 |
 | T-SUB-03 | U | 步數超限 | 終止，摘要 `partial=true` |
-| T-SUB-04 | U | 父層收到的內容 | 只有結構化摘要，長度 ≤ 上限 |
+| T-SUB-04 | U | 父層收到的內容 | 只有結構化摘要（結論／來源／未解），長度 ≤ `reports.max_chars`；不含逐字稿 |
 | T-SUB-05 | I | 子 session 拋錯 | 父回合完成，使用者看到一行 |
-| T-SUB-06 | S | P1 建置的工具表 | 無 `spawn_subagent` |
+| T-SUB-06 | S | 子代理可用的工具表 | 不含 `spawn_subagent` 或任何巢狀 `subagent.spawn` |
 | T-SUB-07 | U | 子代理的第一個 context | 順序為 `system`、`Now: …`、`brief`；時間由 runner 注入 |
 | T-SUB-08 | U | `subagent.timeout_ms ≥ 30 s` | 啟動記 warning，不拒絕 |
 | T-SUB-09 | U | 子代理每輪都先講一句計畫再呼叫工具 | 摘要只含最後一輪的文字，不含計畫句 |
 | T-SUB-10 | U | 剩餘時間 < `ANSWER_RESERVE_MS` | 下一次模型呼叫的 `tools` 為空，模型被迫作答 |
+| T-SUB-11 | U | 最後一輪含 `SOURCES:` 與 `UNRESOLVED:` 兩行 | `sources`／`unresolved` 解析正確；`summary` 不含這兩行 |
+| T-SUB-12 | U | 三種 footer：缺漏、`SOURCES: none`、7 條來源 | 缺漏→`sources=[]`；`none`→`sources=[]`；7 條→保留前 5 且 `sources_truncated=true` |
+| T-SUB-13 | U | 逾時、`(no answer)`、工具全不可用 | 三種情況各寫一筆 `.mind/reports/<id>.json`，`partial` 對應正確 |
+| T-SUB-14 | U | 子代理宣稱一個沒抓過的來源 | `sources` 含該名稱，`fetched` 不含該 URL；兩者分開存放 |
+| T-SUB-15 | U | 子代理呼叫 `web.search`／`web.fetch` | 逐字稿記錄含 `query`／`url`，各截 300 字元 |
+| T-SUB-16 | U | 摘要 5000 字元，footer 在最後兩行 | 解析成功；`summary` 截到 `reports.max_chars` 且不含 footer（先解析後截斷） |
+| T-SUB-17 | U | 在 `gateway.call()` 中呼叫 spawn（`call_context` 有值） | 報告記錄的 `session_id`／`frontend` 等於父層；脈絡缺席時為 `unknown`，不是 `cli` |
+| T-SUB-18 | U | 簡報要求的工具全部不可用（`ERR-SUB-001`） | 仍寫一筆報告記錄與逐字稿，`partial=true`，`report_id` 非空 |
+| T-SUB-19 | U | footer 用 `來源：`／`未確認：`（全角冒號） | 解析成功；`summary` 不含這兩行 |
+| T-SUB-20 | U | 報告記錄寫入失敗 | 回傳的 `payload.report_id` 為空字串；session 不會寫入不存在的 `report:` 參照 |
+| T-SUB-21 | U | footer 為 `SOURCES：…`／`UNRESOLVED：…`（ASCII 前綴＋全角冒號） | 解析成功；footer 行不留在 `summary` |
 
 ## 語音（VOICE / AUD，P2）
 
@@ -180,7 +222,7 @@
 | T-VOICE-01 | H | 30 次短問句 | 首音 p95 ≤2.0 s，記錄實測值 |
 | T-VOICE-02 | H | 按鍵說話，放開 | 300 ms 內定稿 |
 | T-VOICE-03 | I | 朗讀含程式碼區塊與 URL 的回答 | 以替代句取代，未逐字念 |
-| T-VOICE-04 | S | 三種模式切換 | 核心只收到 `asr.final`，無模式分支 |
+| T-VOICE-04 | S | 三種模式切換 | 核心只收到 `input.text(source=voice)`，無模式分支 |
 | T-VOICE-05 | I | 停用音訊層 | 文字功能全部可用 |
 | T-VOICE-06 | I | 純中文語句 | 明確回覆只支援英文語音，不回答內容 |
 | T-VOICE-07 | H | 語音 `ask`，10 s 不答 | deny，並念一句結果 |
@@ -194,6 +236,25 @@
 | T-AUD-08 | U | 回合進行中確認語播完；回合已結束且無待播句子 | 前者不出提示，後者出一次「可以說話 ▸」 |
 | T-AUD-09 | U | 20 個 50 ms 音框連續標記 | 開麥時間 ≈ 1.0 s ＋ `playback_margin_ms`；不得為每框各加一次 margin |
 | T-AUD-10 | H | 寫入 2 s 音訊並計時 | 返回的緩衝量介於 0 與 2 s；證明播放路徑會反壓，時間軸可重建播完時刻 |
+| T-AUD-11 | U | 假 sink，取消在寫入途中到達 | `write()` 在一個 20 ms 切片內返回；回傳值小於總樣本數 |
+| T-AUD-12 | U | 播放中取消，隨後佇列已空 | `interrupt` 由 speak loop 清除；下一個 utterance 不被砍；閒置週期也清一次 |
+| T-AUD-13 | U | 假產生器的 `finally` 拋 `TimeoutExpired` | speak thread 存活；喇叭被 kill；之後仍能播放下一句 |
+| T-AUD-14 | U | 合成近端＝回音＋人的語音；AEC 開啟 | 判定成立只發生在殘餘超過 `vad_threshold`；純回音不成立（`aec` 模式不自打斷） |
+| T-AUD-15 | U | 假時鐘，三句待播，第二句播完、第三句播放中 | `heard_chars` 等於第二句結尾的累計字元；正在播的那句算 0 |
+| T-AUD-16 | U | `speech_queue_max=2` 時排入四句 | 第三、四句不排入；警告一次；排空後送 `reason=truncated`，`heard_chars` 夾在第三句開始的位置（`cum_chars - len(text)`），不因後面還有句子播完而前進 |
+| T-AUD-17 | U | 以 24 kHz 推入 1.0 s 參考，讀 100 幀（16000 samples） | 讀出剛好 16000 個樣本；串流式重採樣不因分塊而位移 |
+| T-AUD-18 | U | 推入 10 s 參考 | 長度上限 3 s；從尾端丟，頭端（最舊、麥克風正在聽的）樣本保留；呼叫 `clear()` 後為 0；播放排空時自動清空 |
+| T-AUD-19 | H | 重採樣修正後重跑 loopback 與房間合成音 | loopback ≥41.1 dB、合成音 ≥18.1 dB；低於即改多相濾波 |
+| T-AUD-20 | U | 512 樣本音框、AEC 開啟 | 每個完整 10 ms 幀恰好讀 160 個參考樣本（512＝3 幀＋32 樣本 carry）；跑滿整段後 N 個擷取樣本恰好讀 N 個參考樣本；輸出長度等於輸入長度 |
+| T-AUD-21 | U | 佇列已空、最後一句仍在緩衝中播放時插話 | 50 ms 內處理；喇叭被 kill（恰好一次）；送出 `speech.report{reason:"barge_in", heard_chars:0}`（該句一句都沒播完） |
+| T-AUD-22 | U | 報告回合（`job.report` 單一項目）播到一半被插話 | `heard_chars > 0`；不等於 0；等於該報告已播完的字元數。最後一句播完後、裝置緩衝仍在響時的切點必須保留到該回合的回報送出，或被下一回合的播放取代為止（同一時間只保留一個） |
+| T-AUD-23 | U | 前端漏掉一個 `assistant.delta`，`assistant.end` 的 `display_text` 不是本地字串的前綴 | 該回合不送 `speech.report`；記 warning |
+| T-AUD-24 | U | 串流合成 3 個 chunk | 每寫一個 chunk 就推入對應樣本；合成期間參考不是全零 |
+| T-AUD-25 | U | 參考來源率為 0 或未知 | 停止推入；記 warning；本 session 標記為 `half-duplex`；插話判定不再使用殘餘訊號 |
+| T-AUD-26 | U | `speech.report` 的 `turn_id` 不存在或不是 assistant 回合 | 該回合不送；記 warning；不產生 `playback` 記錄 |
+| T-AUD-27 | U | 以真實節奏（每個 32 ms 音框呼叫一次 `_emit_reports`）跑 `_read_events` ＋ `_speak_loop`，播放器被扣住使切點落在播放途中 | 報告回合與單句回答各恰好一筆 `speech.report`；`assistant.end` 之後、第一筆錄音之前的音框不得把回合清掉；重建的回合保留 `assistant.end` 的信任判定 |
+| T-AUD-28 | U | 從另一個執行緒在 `process_chunk` 處理到一半時呼叫 `mark_idle()`（含 200 個音框的重設風暴） | 該次呼叫的輸出不被插入零、時間軸不位移；重設在下一次呼叫邊界生效；每個音框長度不變 |
+| T-AUD-29 | U | `speech.report` 的回合從未進入播放，或只有旁白（`narration`）且在播放中 | 從未進入播放者直接丟棄（不追蹤、不送）；只有旁白但在播放中者等 `assistant.end` 後送 `heard_chars=0` |
 
 ## daemon（DMN）
 
@@ -282,6 +343,8 @@
 | T-MEM-14 | I | 對 `index.db` 寫入垃圾位元組 | 偵測損毀，重建索引（`ERR-MEM-004`），資料不遺失 |
 | T-NAR-14 | U | outbox 目錄不可寫 | 記 `ERR-NAR-003`，報告仍寫入 session |
 | T-JOB-12 | U | runner 忽略取消 3 s | 強制取消 task，狀態 `cancelled`，記 `ERR-JOB-005` |
+| T-JOB-13 | U | 工具結果 1200 字元、`reports.max_chars=4096` | `JobResult.summary` 保留全文，不再截成 400 |
+| T-JOB-14 | U | 一次呼叫兩個工具（一個有 `structured`） | `payload` 兩筆都含 `content`；有結構化回傳者另帶 `structured`，順序與呼叫一致 |
 | T-BUS-05 | U | 佇列滿且全是不可丟棄事件 | 關閉該訂閱，記 warn，其他訂閱者正常 |
 
 ## 錯誤碼對照（每個 ERR 至少一個測試）
@@ -297,10 +360,15 @@
 | ERR-JOB-001～005 | T-JOB-09、T-JOB-07、T-JOB-11、T-JOB-08、T-JOB-12 |
 | ERR-AGT-001～006 | T-SYS-02、T-CONV-02、T-AGT-11、T-AGT-10、T-AGT-01、T-AGT-06 |
 | ERR-MEM-001～006 | T-MEM-02、T-MEM-03、T-MEM-13、T-MEM-14、T-SYS-01、T-MEM-12 |
+| ERR-MEM-007～008 | T-MEM-21、T-MEM-19（損毀記錄被跳過） |
+| ERR-SUB-001～005 | T-SUB-03、T-SUB-12、T-SUB-13 |
 | ERR-DMN-001～005 | T-DMN-06、T-DMN-02、T-DMN-04 |
 | ERR-SH（工具回應） | T-SH-01～04 |
 | ERR-WS-001～005 | T-WS-02、T-WS-03、T-WS-10、T-WS-07 與 T-WS-16、T-WS-12 |
 | ERR-AUD-001～004 | T-AUD-06、T-AUD-01 |
+| ERR-AUD-005 | T-AUD-16、T-AUD-22 |
+| ERR-AUD-006 | T-AUD-26、T-AUD-29 |
+| ERR-AUD-007 | T-AUD-25 |
 
 ## 真實對話（LIVE，層 M，需真模型）
 
@@ -318,7 +386,7 @@
 | L-06 | `web.fetch` | example.com、example.org、iana 說明頁、example.net | 每回合含 `web.fetch` |
 | L-07 | `memory.write_memory` | 編輯器、專案路徑、偏好、工作領域（中英各二） | 每回合含 `memory.write_memory`；永久記憶含 neovim 與 embedded |
 | L-08 | `memory.write_note` | 啟動、語音、測試、log 路徑四則筆記（中英各二） | 每回合含 `memory.write_note`；`notes/` 至少 4 個檔 |
-| L-09 | `subagent.spawn` | 四個不同主題（中英各二） | 每回合含 `subagent.spawn`、`reason=suspended`、有子逐字稿 |
+| L-09 | `subagent.spawn` | 四個不同主題（中英各二） | 每回合含 `subagent.spawn`、`reason=suspended`、有子逐字稿；有報告記錄且 `sources` 非空；回覆提到來源名稱或系統附加了來源子句 |
 | L-10 | 多輪 | 中文查詢掛起後，用英文插話 | 確認語先出；插話回合自己沒有工具呼叫、先答完；`job.report` 在其後且非空 |
 | L-11 | 多輪 | 同 session：英文查詢 → 中文閒聊 → 中文查詢 | 兩個查詢各自掛起並回報；閒聊回合不掛起 |
 | L-12 | 多輪 | 同 session：英文 `fs_list` → 中文 web 查詢 | 兩個工具都成功，session 不混淆 |

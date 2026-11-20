@@ -1,6 +1,6 @@
 # 訊息與設定 schema
 
-狀態：draft · 更新：2026-11-18 · 傳輸細節見 `protocols.md`
+狀態：draft · 更新：2026-11-20 · 傳輸細節見 `protocols.md`
 
 所有訊息為單行 JSON。必填欄位缺漏或型別錯誤即回 `error`（`code = "bad_request"`）。未列出的欄位一律忽略，以保留向前相容。
 
@@ -39,7 +39,26 @@
 {"type":"turn.cancel","id":"c-03","turn_id":"01JEX..."}
 ```
 
-取消進行中的回合一：關閉 LLM 串流；已開始的工具呼叫依 `job` 規則處理（見 `modules/agent-loop.md` 與 `modules/jobs.md`）。
+取消進行中的回合一：關閉 LLM 串流；已開始的工具呼叫依 `job` 規則處理（見 `modules/agent-loop.md` 與 `modules/jobs.md`）。純控制訊息，不帶播放位置。
+
+### `speech.report`
+
+```json
+{"type":"speech.report","id":"c-07","turn_id":"01JEX...","heard_chars":312,"reason":"barge_in"}
+```
+
+回報某回合的播放結果。這是前端唯一能提供、核心無法自行觀測的事實（ADR-0012）。
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `turn_id` | string | 被播放的回合；必須是該 session 既有的 assistant 回合 |
+| `heard_chars` | int | ≥0；該回合 `display_text` 中**已播完**的字元數。計入條件是句子的預計播完時刻已過，不是它已寫入播放器 |
+| `reason` | string | `barge_in` / `truncated` / `complete`；其他值視為 `complete` |
+
+- 允許在 `turn.end` 之後送達：播放本來就晚於回合收尾。
+- 同一 `turn_id` 只採第一筆；之後的重複回報忽略（插話連發時切點不得往回跳）。
+- `heard_chars > len(display_text)` 即夾到長度上限，並記 warning。
+- 只影響下一回合的 context 與 `playback` 記錄，不改寫既有的 assistant 記錄（REQ-CONV-005）。
 
 ### `job.cancel`
 
@@ -113,6 +132,8 @@
 | `asr.partial` | 部分辨識結果，僅顯示 | `text`、`stability` |
 | `asr.final` | 定稿，觸發回合 | `text`、`confidence` |
 
+`audio.state`、`asr.partial`、`asr.final` 目前**沒有 producer**：語音前端直接把定稿文字以 `input.text` 送入，partials 只在本機顯示（`modules/audio-pipeline.md` 的實作狀態）。這三個型別保留給後續實作，不得假設它們已在傳輸中。
+
 ## 3. 設定檔 `./mind.toml`
 
 ```toml
@@ -162,9 +183,16 @@ max_steps = 20
 timeout_ms = 25000               # 須 < MCP 呼叫逾時（30 s），子代理才回得出部分摘要
 token_budget = 100000
 
+[reports]
+max_chars = 4096                 # 報告回合可見的摘要上限；也約束 JobResult.summary（MOD-0005）
+
+# `mind.toml.example` 必須同步此區塊：未知鍵視為錯誤，缺區塊則用預設值。
+
 [permissions.rules]
 "memory.write_memory" = "allow"
 "memory.write_note" = "allow"
+"memory.search" = "allow"
+"memory.show" = "allow"
 
 [mcp.servers.shell]
 transport = "stdio"
@@ -205,3 +233,5 @@ quiet_hours = ["23:00-08:00"]    # 由 narration 讀取（不只語音使用）
 6. 任何 `narration` 都必須同時出現在該回合的 `spoken_text` 中；反之不成立（最終答案不必是 narration）。
 7. `turn.end.reason` 必為五者之一，且 `interrupted` 僅在 `turn.cancel` 或插話後出現。
 8. 所有 `permission.*` 事件帶 `session_id`，只送給綁定該 session 的連線；重連後仍可回答。
+9. 每個 `turn_id` 至多一筆 `speech.report` 被採納；被採納者必有對應的 assistant 記錄。
+10. `speech.report` 可在 `turn.end` 之後送達，且不改變該回合一開始寫定的 `spoken_text`。

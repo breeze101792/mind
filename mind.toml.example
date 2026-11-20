@@ -34,6 +34,9 @@ max_tool_rounds = 8
 inline = []                       # tools that must finish inside the turn; leave empty for voice
 inline_timeout_ms = 25000         # must stay below the MCP call timeout
 
+[reports]
+max_chars = 4096                  # report summary cap in characters; also bounds JobResult.summary
+
 [subagent]
 max_steps = 20
 timeout_ms = 25000                # must stay below the MCP call timeout, so the child can still answer
@@ -48,6 +51,8 @@ session_retention_days = 0
 [permissions.rules]
 "memory.write_memory" = "allow"
 "memory.write_note" = "allow"
+"memory.search" = "allow"
+"memory.show" = "allow"
 "subagent.spawn" = "allow"
 
 [mcp.servers.shell]
@@ -102,6 +107,7 @@ gpt_sovits_python = "python3"      # interpreter inside that checkout's venv
 gpt_sovits_config = "GPT_SoVITS/configs/tts_infer.yaml"
 aec_delay_ms = 0
 playback_margin_ms = 200        # extra hold before the microphone reopens
+speech_queue_max = 8            # sentences waiting to be spoken; extra ones are dropped, not queued
 trigger = "continuous"            # continuous | ptt
 input_device = ""                 # empty = ALSA default
 output_device = ""

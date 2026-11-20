@@ -7,12 +7,16 @@ between them is a property of the device and must be calibrated on hardware.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import deque
+
+logger = logging.getLogger(__name__)
 
 AEC_FRAME_MS = 10
 AEC_FRAME_SAMPLES = 160
 PCM16_SCALE = 32767.0
+DEFAULT_MAX_REFERENCE_S = 3.0
 
 
 class EchoCanceller:
@@ -24,6 +28,21 @@ class EchoCanceller:
         if delay_ms:
             self._aec.stream_delay_ms = delay_ms
         self._frame = int(sample_rate * AEC_FRAME_MS / 1000)
+        self._capture_carry: list[float] = []
+        # The cleaned stream lags capture by up to one frame. Priming the emit
+        # side with one frame of silence lets `process_chunk` return exactly as
+        # many samples as it was given; without it the reference timeline would
+        # have to read a partial frame, which is how it drifted 1.25x.
+        self._cleaned_carry: list[float] = self._silent_carry()
+        # Set by the playback threads, consumed by the capture thread. The
+        # carries are only ever touched here, on the capture thread, because a
+        # reset landing inside the frame loop spliced 159 zeros into a chunk and
+        # then had its own work overwritten by the carry update below.
+        self._idle_pending = False
+
+    @property
+    def frame(self) -> int:
+        return self._frame
 
     def process(self, capture: list[float], reference: list[float]) -> list[float]:
         """Clean one 10 ms capture frame against one reference frame.
@@ -45,17 +64,121 @@ class EchoCanceller:
         cleaned = self._aec.process(_to_pcm16(captured), _to_pcm16(reference))
         return [float(value) / PCM16_SCALE for value in cleaned]
 
+    def process_chunk(self, chunk: list[float], reference: "ReferenceBuffer") -> list[float]:
+        """Cancel echo on a capture chunk of any length, preserving its length.
+
+        Both sides run in whole 10 ms frames, carried across calls: N captured
+        samples consume exactly N reference samples (over the frame cycle), one
+        reference read per processed frame.
+        """
+        # An idle transition requested while we were busy takes effect here, at
+        # the start of a call: never in the middle of one, where it would splice
+        # silence into the chunk and then be overwritten by the carry update.
+        if self._idle_pending:
+            self._idle_pending = False
+            self._capture_carry = []
+            self._cleaned_carry = self._silent_carry()
+        pending = self._capture_carry + list(chunk)
+        index = 0
+        cleaned: list[float] = []
+        while index + self._frame <= len(pending):
+            frame = pending[index : index + self._frame]
+            cleaned.extend(self.process(frame, reference.read(self._frame)))
+            index += self._frame
+        self._capture_carry = pending[index:]
+        emitted = self._cleaned_carry + cleaned
+        out, self._cleaned_carry = emitted[: len(chunk)], emitted[len(chunk) :]
+        return out
+
+    def flush(self) -> list[float]:
+        """The cleaned samples still held back, for the end of the stream.
+
+        `process_chunk` returns exactly what it was given, so up to one frame of
+        cleaned audio is still held when capture stops, and the last 10-20 ms of
+        an utterance lives there. The capture carry is dropped: it never made a
+        whole frame, so the canceller never saw it.
+        """
+        tail, self._cleaned_carry = self._cleaned_carry, self._silent_carry()
+        self._capture_carry = []
+        return tail
+
+    def mark_idle(self) -> None:
+        """Nothing is playing: the carried samples belong to the previous answer.
+
+        Replayed into the next answer they would prepend a stale fragment of the
+        old echo to it, and `flush` would emit one at the end of the session.
+
+        Called from the playback threads, so it only raises a flag; the capture
+        thread applies the reset at the top of its next `process_chunk`. Touching
+        the carries from here raced the frame loop: a reset landing mid-loop
+        spliced silence into the chunk, and one landing before the loop's own
+        carry update was overwritten by it, so the stale tail survived anyway.
+        """
+        self._idle_pending = True
+
+    def _silent_carry(self) -> list[float]:
+        return [0.0] * (self._frame - 1)
+
 
 class ReferenceBuffer:
-    """What we are playing, in the order the microphone will hear it."""
+    """What we are playing, in the order the microphone will hear it.
 
-    def __init__(self) -> None:
+    The buffer owns the capture rate; playback samples are resampled on the way
+    in. Resampling is stateful across pushes, because a per-call linear
+    resample breaks at every seam and walks the timeline.
+    """
+
+    def __init__(self, rate: int, *, max_seconds: float = DEFAULT_MAX_REFERENCE_S) -> None:
+        self._rate = rate
+        self._capacity = max(1, int(rate * max_seconds))
         self._samples: deque[float] = deque()
         self._lock = threading.Lock()
+        self._position = 0.0
+        self._previous = 0.0
+        self._primed = False
 
-    def push(self, samples: list[float]) -> None:
+    def push(self, samples: list[float], src_rate: int) -> bool:
+        """Append playback samples, resampled to the capture rate.
+
+        Returns False when the source rate is unusable (ERR-AUD-007); the caller
+        must stop pushing and degrade the session to half-duplex.
+        """
+        if not samples:
+            return True
+        if src_rate <= 0:
+            logger.warning("reference buffer: unusable source rate %r, dropped %s samples", src_rate, len(samples))
+            return False
+        resampled = self._resample(samples, src_rate)
         with self._lock:
-            self._samples.extend(samples)
+            self._samples.extend(resampled)
+            # Drop from the tail: the head is what the microphone is hearing.
+            for _ in range(len(self._samples) - self._capacity):
+                self._samples.pop()
+        return True
+
+    def _resample(self, samples: list[float], src_rate: int) -> list[float]:
+        ratio = self._rate / src_rate
+        if ratio == 1.0:
+            self._previous = samples[-1]
+            self._primed = True
+            self._position = 0.0
+            return list(samples)
+        # `_position` is the next output sample's place in input-sample units,
+        # kept across pushes, so the output timeline never restarts.
+        extended = [self._previous, *samples] if self._primed else [samples[0], *samples]
+        self._primed = True
+        span = len(samples)
+        step = 1.0 / ratio
+        position = self._position
+        out: list[float] = []
+        while int(position) < span:
+            left = int(position)
+            weight = position - left
+            out.append(extended[left] * (1.0 - weight) + extended[left + 1] * weight)
+            position += step
+        self._position = position - span
+        self._previous = samples[-1]
+        return out
 
     def read(self, count: int) -> list[float]:
         with self._lock:
@@ -95,17 +218,14 @@ def apply_to_chunk(
     """Cancel echo on one capture chunk, preserving its length.
 
     Skipped entirely while nothing is playing: AEC needs a far-end reference,
-    and running it without one only risks damaging the capture.
+    and running it without one only risks damaging the capture. The first idle
+    chunk after playback resets the carried samples, so nothing from the answer
+    that just ended reaches the next one.
     """
     if not far_active.is_set():
+        aec.mark_idle()
         return chunk
-    cleaned: list[float] = []
-    for index in range(0, len(chunk), AEC_FRAME_SAMPLES):
-        frame = chunk[index : index + AEC_FRAME_SAMPLES]
-        if len(frame) < AEC_FRAME_SAMPLES:
-            frame = frame + [0.0] * (AEC_FRAME_SAMPLES - len(frame))
-        cleaned.extend(aec.process(frame, reference.read(AEC_FRAME_SAMPLES)))
-    return cleaned[: len(chunk)]
+    return aec.process_chunk(chunk, reference)
 
 
 def _to_pcm16(samples: "object") -> "object":

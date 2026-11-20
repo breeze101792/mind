@@ -8,6 +8,7 @@ from mind.audio.aec import AEC_FRAME_SAMPLES, EchoCanceller, EchoGate, Reference
 ECHO_SCALE = 0.5
 DECLARED_DELAY_MS = 20
 ERLE_FLOOR_DB = 2.0
+RATE = 16000
 
 
 def bursts(seconds: float, amplitude: float = 0.3, rate: int = 16000) -> list[float]:
@@ -51,7 +52,7 @@ def test_aec_reduces_echo_when_the_delay_is_declared():
 
 
 def test_caller_bypasses_aec_when_the_far_end_is_silent():
-    reference = ReferenceBuffer()
+    reference = ReferenceBuffer(RATE)
     far_active = threading.Event()  # not playing
     aec = EchoCanceller()
     chunk = bursts(0.32, amplitude=0.1)
@@ -68,16 +69,16 @@ def test_gate_rejects_echo_and_accepts_double_talk():
 
 
 def test_reference_buffer_pads_with_silence_when_empty():
-    buffer = ReferenceBuffer()
-    buffer.push([0.1, 0.2, 0.3])
+    buffer = ReferenceBuffer(RATE)
+    buffer.push([0.1, 0.2, 0.3], RATE)
     assert buffer.read(2) == [0.1, 0.2]
     padded = buffer.read(3)
     assert padded[0] == 0.3 and padded[1:] == [0.0, 0.0]
 
 
 def test_cancel_echo_reads_the_reference_only_while_playing():
-    reference = ReferenceBuffer()
-    reference.push([0.0] * (AEC_FRAME_SAMPLES * 4))
+    reference = ReferenceBuffer(RATE)
+    reference.push([0.0] * (AEC_FRAME_SAMPLES * 4), RATE)
     far_active = threading.Event()
     far_active.set()
     aec = EchoCanceller()

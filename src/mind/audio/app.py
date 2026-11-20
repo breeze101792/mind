@@ -7,20 +7,25 @@ import json
 import os
 import queue
 import socket
-import time
+import subprocess
 import sys
 import threading
-from urllib.parse import urlparse
+import time
+from collections import deque
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from ..core import config as config_module
-from .aec import EchoCanceller, ReferenceBuffer, apply_to_chunk
-from .supervisor import ManagedEngine, Supervisor
-from .tts_edge import CONVERT_RATE
+from .aec import EchoCanceller, EchoGate, ReferenceBuffer, apply_to_chunk
 from .devices import Speaker, microphone_frames, play, wav_frames
 from .pipeline import Utterance, VoicePipeline
 from .sanitize import sanitize_for_speech
+from .supervisor import ManagedEngine, Supervisor
+from .tts_edge import CONVERT_RATE
 from .vad import EnergyVad
+from .wavfile import rms
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -109,7 +114,7 @@ def _asr(cfg):
 
 
 def _say(cfg, args) -> int:
-    from .wavfile import duration_s, rms, write_wav
+    from .wavfile import duration_s, write_wav
 
     spoken = _tts(cfg).synthesize(args.text, speed=args.speed)
     write_wav(args.out, spoken.samples, spoken.sample_rate)
@@ -318,19 +323,39 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     )
 
     _dbg(f"connected {cfg.socket_path}")
-    speech: "queue.Queue[str]" = queue.Queue()
+    ledger = PlaybackLedger()
+    speech: "queue.Queue[SpeechItem]" = queue.Queue(maxsize=cfg.audio.speech_queue_max)
     stop = threading.Event()
     interrupt = threading.Event()
+    aec_fault = threading.Event()
     active_turn: list[str | None] = [None]
-    reference = ReferenceBuffer()
+    reference = ReferenceBuffer(cfg.audio.sample_rate) if cfg.audio.aec else None
+    # Opened before the speak thread starts: the thread owns resetting the
+    # canceller when playback drains.
+    aec = _open_aec(cfg)
     far_active = threading.Event()
     finished = threading.Event()
     idle = threading.Event()
     idle.set()
-    threading.Thread(target=_read_events, args=(connection, speech, stop, finished, active_turn), daemon=True).start()
+    threading.Thread(
+        target=_read_events, args=(connection, speech, stop, finished, ledger, active_turn), daemon=True
+    ).start()
     threading.Thread(
         target=_speak_loop,
-        args=(cfg, speech, stop, idle, out, reference, far_active, interrupt, active_turn),
+        args=(
+            cfg,
+            speech,
+            stop,
+            idle,
+            out,
+            reference,
+            far_active,
+            interrupt,
+            active_turn,
+            ledger,
+            aec_fault,
+            aec,
+        ),
         daemon=True,
     ).start()
 
@@ -373,7 +398,9 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             frame_samples=vad.frame_samples,
             device=cfg.audio.input_device,
         )
-    aec = EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms) if cfg.audio.aec else None
+
+    echo_gate = EchoGate()
+    barge_in_mode = [cfg.barge_in]
     speech_ms = 0
     ready = False
     try:
@@ -385,27 +412,66 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     _cue(CUE_READY)
                 _dbg("first frame captured")
                 ready = True
-            loud = sum(sample * sample for sample in chunk) / max(len(chunk), 1) > cfg.audio.vad_threshold ** 2
-            speech_ms = speech_ms + cfg.audio.frame_ms if loud else 0
-            if should_interrupt(far_active=far_active.is_set(), barge_in=cfg.barge_in, speech_ms=speech_ms):
-                interrupt.set()
-                speech_ms = 0
-                if active_turn[0]:
-                    try:
-                        connection.sendall(
-                            (json.dumps({"type": "turn.cancel", "id": "audio", "turn_id": active_turn[0]}) + "\n").encode()
-                        )
-                    except OSError:
-                        pass
-            if far_active.is_set() and cfg.barge_in == "half-duplex":
+            # This thread is the only one that writes the socket, so it is also
+            # the only one that sends speech.report.
+            _emit_reports(connection, ledger, idle)
+            if aec_fault.is_set() and aec is not None:
+                _warn(f"{ERR_AUD_007} the reference signal is unusable; half-duplex for this session")
+                aec = None
+                barge_in_mode[0] = HALF_DUPLEX_MODE
+            far = far_active.is_set()
+            if far and barge_in_mode[0] in HALF_DUPLEX_MODES:
                 # While we are speaking, captured audio is our own voice: AEC
                 # attenuates it by a couple of dB on speech, which is not enough
                 # for the VAD. Calibration decides whether we may listen anyway.
-                reference.read(len(chunk))
+                # Keeping the reference in step is what makes it usable again
+                # the moment playback ends.
+                if reference is not None:
+                    reference.read(len(chunk))
                 continue
-            if aec is not None:
-                chunk = apply_to_chunk(aec, chunk, reference, far_active)
-            utter = pipeline.feed(chunk)
+            near_rms = rms(chunk)
+            residual = chunk
+            aec_ran = False
+            if far and aec is not None:
+                try:
+                    residual = apply_to_chunk(aec, chunk, reference, far_active)
+                except Exception as exc:  # noqa: BLE001 - any failure means no AEC at all
+                    # ERR-AUD-007: an uncancelled residual is the near signal, so
+                    # the gate would be judging our own echo. Stop listening.
+                    _warn(
+                        f"{ERR_AUD_007} echo cancellation failed during playback ({exc}); "
+                        "half-duplex for this session, recalibrate before using aec"
+                    )
+                    aec = None
+                    barge_in_mode[0] = HALF_DUPLEX_MODE
+                    if reference is not None:
+                        reference.clear()
+                    speech_ms = 0
+                    continue
+                aec_ran = True
+            if far and aec_ran:
+                # Double talk, judged on the residual only: the near signal is
+                # our own echo, which is exactly what AEC removed.
+                user_speech = echo_gate.is_user_speech(
+                    near_rms=near_rms, residual_rms=rms(residual), far_active=True
+                )
+            else:
+                user_speech = near_rms > cfg.audio.vad_threshold
+            speech_ms = speech_ms + cfg.audio.frame_ms if user_speech else 0
+            if should_interrupt(far_active=far, barge_in=barge_in_mode[0], speech_ms=speech_ms):
+                interrupt.set()
+                speech_ms = 0
+                if active_turn[0]:
+                    cancel_message = {
+                        "type": "turn.cancel",
+                        "id": SOCKET_ID,
+                        "turn_id": active_turn[0],
+                    }
+                    try:
+                        connection.sendall((json.dumps(cancel_message) + "\n").encode())
+                    except OSError:
+                        pass
+            utter = pipeline.feed(residual)
             if utter is not None and utter.text:
                 _dbg(
                     f"utterance after {(time.monotonic() - speech_onset[0]) if speech_onset[0] else 0.0:.2f}s "
@@ -413,13 +479,23 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     f"partials={len(utter.partials)}, playback_active={far_active.is_set()}"
                 )
                 _send_input(connection, utter)
+        if aec is not None:
+            # The cleaned stream lags capture by up to one frame, so the last
+            # 10-20 ms of the final utterance is still held inside the canceller.
+            tail = _flush_canceller(aec)
+            tail_utter = pipeline.feed(tail) if tail else None
+            if tail_utter is not None and tail_utter.text:
+                _send_input(connection, tail_utter)
         if pipeline.capturing:
             utter = pipeline.finish()
             if utter.text:
                 _send_input(connection, utter)
         if wav is not None:
             finished.wait(timeout=cfg.llm.request_timeout_ms / 1000)
-            _drain(speech, idle, timeout_s=90)
+            _drain(speech, idle, timeout_s=DRAIN_TIMEOUT_S)
+            # The capture loop is over, but playback can have been cut after the
+            # file ended: one last flush so the cut point is not lost.
+            _emit_reports(connection, ledger, idle)
     except KeyboardInterrupt:
         if pipeline.capturing:
             utter = pipeline.finish()
@@ -432,14 +508,58 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     return 0
 
 
-def _drain(speech: "queue.Queue[str]", idle: threading.Event, *, timeout_s: float) -> None:
-    import time
+def _open_aec(cfg) -> EchoCanceller | None:
+    """Echo cancellation, or None with a warning: the session still has to run."""
+    if not cfg.audio.aec:
+        return None
+    try:
+        return EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms)
+    except Exception as exc:  # noqa: BLE001 - a missing binding must not stop the session
+        _warn(f"{ERR_AUD_007} echo cancellation unavailable ({exc}); half-duplex for this session, calibrate again")
+        return None
 
+
+def _flush_canceller(aec: EchoCanceller | None) -> list[float]:
+    """The cleaned samples the canceller still holds, at end of stream.
+
+    A canceller that keeps no carry has nothing to flush and need not implement
+    it; only `process_chunk` is required of the object the session runs with.
+    """
+    flush = getattr(aec, "flush", None)
+    return flush() if flush is not None else []
+
+
+def _idle_canceller(aec: EchoCanceller | None) -> None:
+    """Playback ended: drop the carried samples before the next answer starts."""
+    mark_idle = getattr(aec, "mark_idle", None)
+    if mark_idle is not None:
+        mark_idle()
+
+
+def _emit_reports(connection: socket.socket, ledger: PlaybackLedger, idle: threading.Event) -> None:
+    """Send the reports that are ready. Only the capture thread calls this."""
+    now = time.monotonic()
+    for report in ledger.take_ready(now=now, drained=idle.is_set()):
+        _dbg(f"speech.report {report.turn_id} heard_chars={report.heard_chars} reason={report.reason}")
+        message = {
+            "type": "speech.report",
+            "id": SOCKET_ID,
+            "turn_id": report.turn_id,
+            "heard_chars": report.heard_chars,
+            "reason": report.reason,
+        }
+        try:
+            connection.sendall((json.dumps(message) + "\n").encode())
+        except OSError:
+            return
+
+
+def _drain(speech: "queue.Queue[SpeechItem]", idle: threading.Event, *, timeout_s: float) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if speech.empty() and idle.is_set():
             return
-        time.sleep(0.1)
+        time.sleep(DRAIN_POLL_S)
 
 
 def _send_input(connection: socket.socket, utter: Utterance) -> None:
@@ -459,6 +579,21 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
 
 PLAYBACK_MARGIN_S = 0.2
 BARGE_IN_SPEECH_MS = 200
+SPEECH_GET_TIMEOUT_S = 0.05
+WATCHDOG_TICK_S = 0.05
+DRAIN_TIMEOUT_S = 90.0
+DRAIN_POLL_S = 0.1
+HALF_DUPLEX_MODE = "half-duplex"
+# `transcript` is documented as equal to half-duplex until it gets behaviour.
+HALF_DUPLEX_MODES = frozenset({HALF_DUPLEX_MODE, "transcript"})
+REPORT_BARGE_IN = "barge_in"
+REPORT_TRUNCATED = "truncated"
+REPORTED_TURNS_MEMORY = 16
+TRUSTED_TURNS_MEMORY = 16
+TRACKED_TURNS_MAX = 16
+SOCKET_ID = "audio"
+ERR_AUD_003 = "ERR-AUD-003"
+ERR_AUD_007 = "ERR-AUD-007"
 DEBUG = bool(os.environ.get("MIND_AUDIO_DEBUG"))
 PARTIAL_LINE_OPEN = False
 CUE_STARTING = "starting voice engine..."
@@ -469,7 +604,7 @@ CLEAR_LINE = "\r\033[K"
 
 def should_interrupt(*, far_active: bool, barge_in: str, speech_ms: int) -> bool:
     """The user talking over us is only actionable when we are allowed to listen."""
-    return far_active and barge_in != "half-duplex" and speech_ms >= BARGE_IN_SPEECH_MS
+    return far_active and barge_in not in HALF_DUPLEX_MODES and speech_ms >= BARGE_IN_SPEECH_MS
 
 
 def should_cue_turn(*, turn_active: bool, pending_speech: bool) -> bool:
@@ -497,6 +632,15 @@ def _dbg(message: str) -> None:
     print(f"[{stamp}] {message}", file=sys.stderr, flush=True)
 
 
+def _warn(message: str) -> None:
+    """Say something once, without landing in the middle of a partial line."""
+    global PARTIAL_LINE_OPEN
+    if PARTIAL_LINE_OPEN:
+        sys.stderr.write("\n")
+        PARTIAL_LINE_OPEN = False
+    print(f"warning: {message}", file=sys.stderr, flush=True)
+
+
 def _cue(text: str) -> None:
     if sys.stdout.isatty():
         sys.stdout.write(CLEAR_LINE)
@@ -509,24 +653,37 @@ class PlaybackGate:
     Writing a chunk to the player returns immediately; the sound lasts for the
     chunk's duration. Clearing the gate at write time is what let the assistant
     hear itself, so the gate owns the end time instead of the writer.
+
+    The deadline and the flag are one state under one lock. Written separately
+    they tore: the 50 ms watchdog could read the old deadline, then `mark()`
+    moved it, and `clear()` opened the microphone in the middle of a clip that
+    had just been queued.
     """
 
     def __init__(self, active: threading.Event, *, margin_s: float = PLAYBACK_MARGIN_S) -> None:
+        # `active` is published for the capture thread, which only reads the
+        # event; `_closed` is the gate's own copy, so no reader calls out of the
+        # lock into an event that might call back in.
         self._active = active
+        self._lock = threading.Lock()
         self._until = 0.0
+        self._closed = False
         self._margin_s = margin_s
 
     @property
     def active(self) -> bool:
-        return self._active.is_set()
+        with self._lock:
+            return self._closed
 
     @property
     def pending_s(self) -> float:
         """Audio written but not yet played, in seconds."""
-        return max(0.0, self._until - time.monotonic())
+        with self._lock:
+            until = self._until
+        return max(0.0, until - time.monotonic())
 
-    def mark(self, duration_s: float) -> None:
-        """Queue a clip: playback is FIFO, so durations add up.
+    def mark(self, duration_s: float) -> float:
+        """Queue a clip and return the moment its last sample has been played.
 
         `max(now + duration)` was wrong as soon as two clips were queued while
         the first was still playing: it opened the microphone before the second
@@ -535,22 +692,294 @@ class PlaybackGate:
         The margin is not added here: streaming synthesis marks every chunk, so
         a per-chunk margin kept the microphone closed for 0.2 s times the chunk
         count — ten seconds of dead air after a long answer.
+
+        The returned time is the sentence's cut point: "played" means this
+        moment has passed, never that the samples were handed to the player.
         """
-        start = max(self._until, time.monotonic())
-        self._until = start + duration_s
-        self._active.set()
+        with self._lock:
+            start = max(self._until, time.monotonic())
+            self._until = start + duration_s
+            self._closed = True
+            self._active.set()
+            return self._until
 
     def release(self) -> None:
         """Open the microphone now, regardless of queued audio."""
-        self._until = 0.0
-        self._active.clear()
+        with self._lock:
+            self._until = 0.0
+            self._closed = False
+            self._active.clear()
 
     def tick(self) -> bool:
-        deadline = self._until + self._margin_s
-        if self._active.is_set() and time.monotonic() >= deadline:
+        """Close the gate if the queued audio has played. True on that edge."""
+        with self._lock:
+            if not self._closed or time.monotonic() < self._until + self._margin_s:
+                return False
+            self._closed = False
             self._active.clear()
             return True
-        return False
+
+
+@dataclass(frozen=True)
+class SpeechItem:
+    """One thing to say, and where it ends in its turn's `display_text`.
+
+    `cum_chars` is the count at the end of this item, or None for narration,
+    which is not part of any `display_text` and never advances the cut point.
+    `turn_id` still names the owning turn: a cut during narration belongs to it.
+    """
+
+    turn_id: str | None
+    text: str
+    cum_chars: int | None
+
+
+@dataclass(frozen=True)
+class SpeechReport:
+    turn_id: str
+    reason: str
+    heard_chars: int = 0
+
+
+@dataclass
+class _TurnPlayback:
+    """What one turn has played, and what it may report. Dropped when it is over."""
+
+    ends: list[tuple[int, float]] = field(default_factory=list)
+    first_dropped: int | None = None
+    frozen: int | None = None
+    trusted: bool | None = None
+
+
+class PlaybackLedger:
+    """Where each turn's sentences end, shared by the speak and capture threads.
+
+    The speak thread owns the player and writes here; the capture thread owns
+    the socket and is the only reader that sends. A turn is reported once: a
+    second report would move the cut point backwards, and the daemon keeps the
+    first one anyway.
+
+    A turn only becomes reportable when `assistant.delta` reconstructs a prefix
+    of `assistant.end.display_text`. If a delta was dropped the character offset
+    is a lie, and "no cut point" beats a wrong one (ADR-0012).
+
+    A sentence the queue dropped leaves a hole the user never heard, so the
+    first dropped count caps what may be reported as heard: the last played
+    sentence can be past the hole, and reporting it would tell the model the
+    whole answer was heard.
+
+    The newest finished turn is kept in `_linger`, outside the in-flight table:
+    its last sentence's end time has passed, but the device buffer is still
+    audible, and a cut in that tail is the common case. Deleted on the spot, the
+    turn would be rebuilt empty and report a cut point of zero.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._turns: dict[str, _TurnPlayback] = {}
+        self._pending: list[SpeechReport] = []
+        self._reported: deque[str] = deque(maxlen=REPORTED_TURNS_MEMORY)
+        # The trust decision outlives the turn's playback state: a turn can be
+        # rebuilt by a late record() or request(), and a rebuilt state must not
+        # come back as "assistant.end never arrived".
+        self._trust: dict[str, bool] = {}
+        # Exactly one finished turn, so a cut in its audible tail still has a
+        # state to resolve against.
+        self._linger: dict[str, _TurnPlayback] = {}
+
+    def record(self, turn_id: str | None, *, cum_chars: int, end_monotonic: float) -> None:
+        """A sentence of this turn stops playing at `end_monotonic`."""
+        if not turn_id:
+            return
+        with self._lock:
+            self._turn(turn_id).ends.append((cum_chars, end_monotonic))
+
+    def begin(self, turn_id: str | None) -> None:
+        """This turn has audio reaching the player, so it is in flight.
+
+        Another turn reaching the player retires the lingering one: no cut can
+        arrive for it any more. The same turn reaching it again takes its state
+        back, because its audio is playing once more.
+        """
+        if not turn_id:
+            return
+        with self._lock:
+            state = self._linger.pop(turn_id, None)
+            self._linger.clear()
+            if state is not None:
+                self._turns[turn_id] = state
+            self._turn(turn_id)
+
+    def mark_truncated(self, item: SpeechItem) -> None:
+        """This item was dropped by the queue cap: playback has a hole here.
+
+        The clamp is where the dropped sentence would have *started*, not where
+        it would have ended: reporting its end would claim the user heard the
+        sentence nobody spoke.
+        """
+        if not item.turn_id:
+            return
+        if item.cum_chars is not None:
+            start = max(0, item.cum_chars - len(item.text))
+            with self._lock:
+                state = self._turn(item.turn_id)
+                state.first_dropped = start if state.first_dropped is None else min(state.first_dropped, start)
+        self.request(item.turn_id, REPORT_TRUNCATED)
+
+    def request(self, turn_id: str, reason: str) -> None:
+        with self._lock:
+            if turn_id in self._reported:
+                return
+            if turn_id in self._turns or turn_id in self._trust or turn_id in self._linger:
+                self._request_locked(turn_id, reason)
+                return
+        # Nothing recorded it, no assistant.end described it, and no audio
+        # reached the player for it: a report here would wait for a trust
+        # decision that is already behind us. Logged outside the lock, so a slow
+        # terminal cannot stall the capture thread.
+        _dbg(f"speech.report dropped: {reason} for unknown turn {turn_id}")
+
+    def _request_locked(self, turn_id: str, reason: str) -> None:
+        if reason == REPORT_BARGE_IN:
+            # The barge-in is the precise fact; keep only that one. Its cut
+            # point is frozen here: a sentence still in the speak thread can be
+            # recorded after the interrupt and must not move it forward.
+            state = self._turn(turn_id)
+            if state.frozen is None:
+                state.frozen = self._heard_locked(turn_id, time.monotonic())
+            self._pending = [report for report in self._pending if report.turn_id != turn_id]
+        elif any(report.turn_id == turn_id for report in self._pending):
+            return
+        self._pending.append(SpeechReport(turn_id, reason))
+
+    def resolve(self, turn_id: str, *, trusted: bool) -> None:
+        """Record whether this turn's locally reconstructed text can be trusted."""
+        with self._lock:
+            self._turn(turn_id).trusted = trusted
+            self._trust[turn_id] = trusted
+            while len(self._trust) > TRUSTED_TURNS_MEMORY:
+                del self._trust[next(iter(self._trust))]
+
+    def heard_chars(self, turn_id: str, *, now: float) -> int:
+        """Characters heard so far: the last sentence whose end time has passed.
+
+        Capped by the first dropped sentence and by a frozen barge-in cut point.
+        """
+        with self._lock:
+            return self._heard_locked(turn_id, now)
+
+    def drained(self, turn_id: str, *, now: float) -> bool:
+        with self._lock:
+            return self._drained_locked(turn_id, now)
+
+    def take_ready(self, *, now: float, drained: bool) -> list[SpeechReport]:
+        """Reports that may be sent now; the rest wait for the next frame.
+
+        The cut point is resolved here, under the lock, so the send is one
+        message and the turn's state can be dropped in the same step.
+        """
+        ready: list[SpeechReport] = []
+        keep: list[SpeechReport] = []
+        with self._lock:
+            for report in self._pending:
+                state = self._state_locked(report.turn_id)
+                if state is None or state.trusted is False or any(r.turn_id == report.turn_id for r in ready):
+                    continue
+                if state.trusted is None:
+                    # assistant.end has not arrived: the prefix check is not done.
+                    keep.append(report)
+                    continue
+                if report.reason == REPORT_TRUNCATED and not (drained and self._drained_locked(report.turn_id, now)):
+                    keep.append(report)
+                    continue
+                ready.append(
+                    SpeechReport(report.turn_id, report.reason, self._heard_locked(report.turn_id, now))
+                )
+            self._pending = keep
+            for report in ready:
+                self._reported.append(report.turn_id)
+                self._turns.pop(report.turn_id, None)
+                self._linger.pop(report.turn_id, None)
+            self._forget_finished_locked(now, keep)
+        return ready
+
+    def _heard_locked(self, turn_id: str, now: float) -> int:
+        state = self._state_locked(turn_id)
+        if state is None:
+            return 0
+        heard = 0
+        for cum_chars, end_monotonic in state.ends:
+            if end_monotonic <= now:
+                heard = cum_chars
+        if state.first_dropped is not None:
+            heard = min(heard, state.first_dropped)
+        if state.frozen is not None:
+            heard = min(heard, state.frozen)
+        return heard
+
+    def _drained_locked(self, turn_id: str, now: float) -> bool:
+        state = self._state_locked(turn_id)
+        if state is None:
+            return True
+        return all(end_monotonic <= now for _, end_monotonic in state.ends)
+
+    def _forget_finished_locked(self, now: float, pending: list[SpeechReport]) -> None:
+        """Keep only turns in flight, and the newest one that has just finished.
+
+        A turn is over once it has recorded something, its text is final, and
+        everything it recorded has played. A turn with no recordings is *not*
+        over: `assistant.end` arrives while the first sentence is still being
+        synthesized, and treating that as finished deleted the state before the
+        barge-in that was about to report against it — the report then waited
+        for a `resolve()` that had already happened, and was lost.
+
+        The newest finished turn moves to `_linger` instead of being deleted:
+        its last sentence's end time has passed, but the card is still playing
+        the buffered tail, and that is exactly where a barge-in lands.
+        """
+        busy = {report.turn_id for report in pending}
+        finished = [t for t in self._turns if t not in busy and self._finished_locked(t, now)]
+        if not finished:
+            return
+        newest = finished[-1]
+        for turn_id in finished:
+            if turn_id != newest:
+                del self._turns[turn_id]
+        self._linger = {newest: self._turns.pop(newest)}
+
+    def _finished_locked(self, turn_id: str, now: float) -> bool:
+        state = self._turns[turn_id]
+        return bool(state.ends) and state.trusted is not None and self._drained_locked(turn_id, now)
+
+    def _state_locked(self, turn_id: str) -> _TurnPlayback | None:
+        """The turn's state, in flight or lingering after its tail played."""
+        state = self._turns.get(turn_id)
+        if state is not None:
+            return state
+        return self._linger.get(turn_id)
+
+    def _turn(self, turn_id: str) -> _TurnPlayback:
+        state = self._turns.get(turn_id)
+        if state is None:
+            # A late sentence, or a cut inside the audible tail: the lingering
+            # turn is playing again, so it takes back its own state.
+            state = self._linger.pop(turn_id, None)
+            if state is None:
+                state = _TurnPlayback(trusted=self._trust.get(turn_id))
+            self._turns[turn_id] = state
+            self._trim_locked()
+        return state
+
+    def _trim_locked(self) -> None:
+        # A turn that never resolved would otherwise stay for the session; the
+        # oldest one is the safest to forget, and a report for it never came.
+        # The cap covers turns in flight; the single linger turn lives outside
+        # it, so the ledger holds at most one turn more than the cap.
+        while len(self._turns) > TRACKED_TURNS_MAX:
+            oldest = next(iter(self._turns))
+            del self._turns[oldest]
+            self._linger.pop(oldest, None)
+            self._pending = [report for report in self._pending if report.turn_id != oldest]
 
 
 def _sentence_end(text: str) -> int | None:
@@ -569,13 +998,35 @@ def _sentence_end(text: str) -> int | None:
 
 def _read_events(
     connection: socket.socket,
-    speech: "queue.Queue[str]",
+    speech: "queue.Queue[SpeechItem]",
     stop: threading.Event,
     finished: threading.Event,
+    ledger: PlaybackLedger,
     active_turn: list[str | None] | None = None,
 ) -> None:
     buffer = b""
-    pending = ["", ""]
+    turn_id: str | None = None
+    pending = ""
+    consumed = 0
+    display = ""
+    first_delta = False
+    warned_truncation = False
+
+    def enqueue(item: SpeechItem) -> None:
+        nonlocal warned_truncation
+        try:
+            speech.put_nowait(item)
+        except queue.Full:
+            # ERR-AUD-005: drop the new sentence, never the oldest. Dropping the
+            # oldest would leave a silence hole mid-answer while display_text
+            # still contains that sentence; dropping the new one lets the answer
+            # simply end where it fell behind, or carry on once the queue drains.
+            # Either way the hole caps what may be reported as heard.
+            ledger.mark_truncated(item)
+            if not warned_truncation:
+                _warn(f"speech queue is full ({speech.maxsize} sentences): dropping new sentences")
+                warned_truncation = True
+
     while not stop.is_set():
         try:
             chunk = connection.recv(65536)
@@ -595,53 +1046,265 @@ def _read_events(
             kind = event.get("type")
             if kind in ("turn.start", "turn.end", "assistant.end", "job.report"):
                 _dbg(f"event {kind} {event.get('reason') or ''}".rstrip())
-            if kind == "turn.start" and active_turn is not None:
-                active_turn[0] = event.get("turn_id")
-            elif kind == "turn.end" and active_turn is not None:
-                active_turn[0] = None
-            if kind == "narration":
+            if kind == "turn.start":
+                turn_id = event.get("turn_id")
+                pending, consumed, display = "", 0, ""
+                if active_turn is not None:
+                    active_turn[0] = turn_id
+            elif kind == "turn.end":
+                if active_turn is not None:
+                    active_turn[0] = None
+                if event.get("reason") != "suspended":
+                    # A suspended turn is normal here: the answer arrives later as a report.
+                    finished.set()
+            elif kind == "narration":
                 text = event.get("text") or ""
                 if text.strip():
                     print(f"mind › {text}", flush=True)
                     if event.get("speakable", False):
-                        speech.put(text)
+                        # Narration is not part of any display_text: it never
+                        # advances the cut point, so it carries no count.
+                        enqueue(SpeechItem(event.get("turn_id"), text, None))
             elif kind == "assistant.delta":
                 # Speak sentence by sentence while the model is still writing:
                 # waiting for the full answer is what made a reply feel slow.
-                if not pending[1]:
+                text = event.get("text") or ""
+                delta_turn = event.get("turn_id") or turn_id
+                if not first_delta:
                     _dbg("first delta")
                     print("mind › ", end="", flush=True)
-                    pending[1] = "1"
-                print(event.get("text", ""), end="", flush=True)
-                pending[0] += event.get("text", "")
-                while (boundary := _sentence_end(pending[0])) is not None:
-                    sentence, pending[0] = pending[0][: boundary + 1], pending[0][boundary + 1 :]
+                    first_delta = True
+                print(text, end="", flush=True)
+                display += text
+                pending += text
+                while (boundary := _sentence_end(pending)) is not None:
+                    sentence, pending = pending[: boundary + 1], pending[boundary + 1 :]
+                    consumed += len(sentence)
                     if sentence.strip():
-                        speech.put(sentence)
+                        enqueue(SpeechItem(delta_turn, sentence, consumed))
             elif kind == "assistant.end":
                 # The report turn prints its text through job.report instead, so
                 # the answer is not shown twice.
-                rest, pending[0], pending[1] = pending[0], "", ""
+                rest, pending, first_delta = pending, "", False
+                consumed += len(rest)
+                ended_turn = event.get("turn_id") or turn_id
                 if rest.strip():
                     print(rest, flush=True)
-                    speech.put(rest)
+                    enqueue(SpeechItem(ended_turn, rest, consumed))
                 elif not rest:
                     print(flush=True)
-                if event.get("kind") == "report":
+                display_text = event.get("display_text") or ""
+                if not ended_turn:
                     continue
+                if display_text.startswith(display):
+                    ledger.resolve(ended_turn, trusted=True)
+                else:
+                    # assistant.delta is the only droppable event on the bus: our
+                    # character offset no longer maps onto display_text, so this
+                    # turn gets no cut point at all.
+                    ledger.resolve(ended_turn, trusted=False)
+                    _warn(f"assistant.delta for {ended_turn} is not a prefix of display_text: no speech.report for it")
             elif kind == "job.report":
                 text = event.get("text") or ""
                 if text.strip():
                     print(f"mind › {text}", flush=True)
-                    speech.put(text)
-            elif kind == "turn.end" and event.get("reason") != "suspended":
-                # A suspended turn is normal here: the answer arrives later as a report.
-                finished.set()
+                    # A report turn's text arrives only here, in one piece, and
+                    # it is that turn's whole display_text.
+                    enqueue(SpeechItem(event.get("turn_id") or turn_id, text, len(text)))
+
+
+def _close_stream(stream: list[Iterator[list[float]] | None]) -> None:
+    """Close the TTS generator without letting its teardown end the thread.
+
+    `tts_edge.stream` waits on its decoder in `finally`; closing it mid-clip can
+    raise `TimeoutExpired`, and an uncaught one kills the speak thread for good.
+    Safe to call twice and safe when the slot is already empty: the slot is
+    cleared first, so a second call finds None.
+    """
+    generator, stream[0] = stream[0], None
+    if generator is None:
+        return
+    _close_generator(generator)
+
+
+def _close_generator(generator: Iterator[list[float]]) -> None:
+    try:
+        generator.close()
+    except BaseException as exc:  # noqa: BLE001 - a teardown must not escape its thread
+        _warn(f"closing the tts stream raised {type(exc).__name__}: {exc}")
+
+
+def _close_stream_async(stream: list[Iterator[list[float]] | None]) -> None:
+    """Close the TTS generator off the interrupt path.
+
+    `tts_edge.stream` spends up to 12 s in teardown (`wait(10)` plus `join(2)`)
+    before it returns. Run there, it delayed reopening the microphone and
+    reporting the cut by the same amount, so the teardown moves to its own
+    thread. The slot is emptied here, in the caller's thread, so the speak loop
+    can start the next stream without racing this one.
+
+    The thread is a daemon: Ctrl-C must not wait twelve seconds for a decoder
+    that is being abandoned anyway. If the process exits first, the decoder sees
+    EOF on its pipes and stops.
+    """
+    generator, stream[0] = stream[0], None
+    if generator is None:
+        return
+    threading.Thread(target=_close_generator, args=(generator,), name="tts-close", daemon=True).start()
+
+
+class _SpeakerSlot:
+    """The live player, shared by the speak thread and the mute watchdog.
+
+    The speak thread blocks inside the synthesizer for the first chunk of a
+    sentence, and the audio already written keeps playing from `aplay` during
+    that block. A handle in a local variable is invisible to anyone else, so the
+    player lives here instead: one owner at a time, taken atomically.
+
+    `mute` is idempotent and never blocks on a player it just took, so the
+    watchdog and the interrupt path cannot abort the same process twice.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._speaker: Speaker | None = None
+        self._cut = False
+
+    def open(self, rate: int, device: str = "") -> Speaker:
+        """The player at this rate, replacing one that speaks at another."""
+        with self._lock:
+            current = self._speaker
+            if current is not None and current.rate == rate:
+                return current
+            self._speaker = None
+        if current is not None:
+            current.close()
+        player = Speaker(rate, device=device)
+        with self._lock:
+            self._speaker = player
+        return player
+
+    def take(self) -> Speaker | None:
+        with self._lock:
+            player, self._speaker = self._speaker, None
+        return player
+
+    def discard(self, player: Speaker) -> None:
+        """Drop a player that died, so the next sentence reopens the device.
+
+        ERR-AUD-003: a player that stopped accepting audio is not reused. Left in
+        the slot, `open()` would hand the same dead process to every sentence and
+        the rest of the session would be silent.
+        """
+        with self._lock:
+            if self._speaker is not player:
+                return
+            self._speaker = None
+        try:
+            player.abort()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _warn(f"could not stop the player cleanly: {exc}")
+
+    def mute(self, *, playing: bool) -> bool:
+        """Abort the live player. Returns whether there was one to abort.
+
+        `playing` records whether audio was still buffered at this moment. The
+        interrupt handler can run after the gate's own deadline has passed, so
+        the kill itself is the only reliable trace that a sentence was cut.
+        """
+        player = self.take()
+        if player is None:
+            return False
+        if playing:
+            with self._lock:
+                self._cut = True
+        try:
+            player.abort()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _warn(f"could not stop the player cleanly: {exc}")
+        return True
+
+    def take_cut(self) -> bool:
+        """Whether a mute cut audio since the last check; clears it."""
+        with self._lock:
+            cut, self._cut = self._cut, False
+        return cut
+
+    def close(self) -> None:
+        player = self.take()
+        if player is not None:
+            player.close()
+
+
+def _write(player: Speaker, samples: list[float], cancel: threading.Event) -> int:
+    """Write, counting a player killed mid-clip as a cancelled write."""
+    try:
+        return player.write(samples, cancel=cancel)
+    except (OSError, ValueError) as exc:
+        # The watchdog aborts the player between two slices, so the pipe can be
+        # closed under the writer: that is the mute path, not a crash.
+        _dbg(f"player write stopped: {type(exc).__name__}: {exc}")
+        return 0
+
+
+def _handle_interrupt(
+    *,
+    stream: list[Iterator[list[float]] | None],
+    speaker: Speaker | None,
+    gate: PlaybackGate | None,
+    speech: "queue.Queue[SpeechItem]",
+    idle: threading.Event,
+    interrupt: threading.Event,
+    ledger: PlaybackLedger,
+    reference: ReferenceBuffer | None = None,
+    turn_id: str | None = None,
+    muted_mid_clip: bool = False,
+    aec: EchoCanceller | None = None,
+) -> None:
+    """Stop playback now. The only place that clears `interrupt`.
+
+    The order is load-bearing. Killing `aplay` is what silences the room, so it
+    comes first; the gate, the queue and `idle` follow, because they are what
+    reopens the microphone and tells the user it is their turn; the report
+    comes next, while the cut point is still the current one. Only then is the
+    flag cleared, and only then is the generator closed — and off this thread,
+    because `tts_edge.stream` can spend twelve seconds in teardown. A path that
+    clears the flag anywhere else loses the evidence and the cut point never
+    reaches the core.
+
+    `speaker` is whatever `_SpeakerSlot.take()` returned, so None means the mute
+    watchdog already killed it: there is nothing left to abort.
+    """
+    audio_cut = muted_mid_clip or (gate is not None and gate.active)
+    if speaker is not None:
+        try:
+            speaker.abort()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _warn(f"could not stop the player cleanly: {exc}")
+    if gate is not None:
+        gate.release()
+    if reference is not None:
+        reference.clear()
+    # Playback is over here too, so the canceller must not carry the cut clip's
+    # tail into the next answer.
+    _idle_canceller(aec)
+    while True:
+        try:
+            speech.get_nowait()
+        except queue.Empty:
+            break
+    idle.set()
+    if audio_cut and turn_id:
+        # What the user actually heard is settled here; the capture thread,
+        # which owns the socket, sends it on its next frame.
+        ledger.request(turn_id, REPORT_BARGE_IN)
+    interrupt.clear()
+    _close_stream_async(stream)
 
 
 def _speak_loop(
     cfg,
-    speech: "queue.Queue[str]",
+    speech: "queue.Queue[SpeechItem]",
     stop: threading.Event,
     idle: threading.Event,
     out: Path | None = None,
@@ -649,87 +1312,152 @@ def _speak_loop(
     far_active: threading.Event | None = None,
     interrupt: threading.Event | None = None,
     active_turn: list[str | None] | None = None,
+    ledger: PlaybackLedger | None = None,
+    aec_fault: threading.Event | None = None,
+    aec: EchoCanceller | None = None,
 ) -> None:
     from .wavfile import write_wav
 
-    t=time.monotonic(); tts = _tts(cfg)
+    started_at = time.monotonic()
+    tts = _tts(cfg)
     # Kokoro builds its engine on the first call (~1.5 s). Do that now, while the
     # user is still talking, instead of when the first reply is ready.
     tts.synthesize("ok")
-    _dbg(f"tts warmed up in {time.monotonic()-t:.2f}s")
+    _dbg(f"tts warmed up in {time.monotonic()-started_at:.2f}s")
     index = 0
-    speaker: Speaker | None = None
+    players = _SpeakerSlot()
     gate = (
         PlaybackGate(far_active, margin_s=cfg.audio.playback_margin_ms / 1000)
         if far_active is not None
         else None
     )
+    cancel = interrupt if interrupt is not None else threading.Event()
+    ledger = ledger if ledger is not None else PlaybackLedger()
+    stream: list[Iterator[list[float]] | None] = [None]
+    playing_turn: str | None = None
+
+    def stop_playback() -> None:
+        """The single interrupt entry point; it also owns clearing the flag."""
+        _handle_interrupt(
+            stream=stream,
+            speaker=players.take(),
+            gate=gate,
+            speech=speech,
+            idle=idle,
+            interrupt=cancel,
+            ledger=ledger,
+            reference=reference,
+            turn_id=playing_turn,
+            muted_mid_clip=players.take_cut(),
+            aec=aec,
+        )
 
     def watch_playback() -> None:
         while not stop.is_set():
+            if cancel.is_set() and players.mute(playing=gate is not None and gate.active):
+                # The speak thread can sit inside the synthesizer for the first
+                # chunk of the next sentence while the previous one is still
+                # playing from the player's buffer. Silence is needed now, not
+                # when that call returns. Muting is all this does: the flag, the
+                # queue and the ledger stay with `_handle_interrupt`.
+                _dbg("barge-in: muted the player while the speak thread was busy")
             if gate is not None and gate.tick() and out is None:
+                if reference is not None:
+                    # Playback drained: nothing in the buffer is still ahead of
+                    # the microphone, and the next answer starts a new timeline.
+                    reference.clear()
+                # The capture side only calls the canceller while we are
+                # talking, so this is the reset that actually runs: it still
+                # holds up to one frame of the answer that just ended.
+                _idle_canceller(aec)
                 turn_active = bool(active_turn and active_turn[0])
                 _dbg(f"playback finished, mic reopens (turn_active={turn_active})")
                 if should_cue_turn(turn_active=turn_active, pending_speech=not idle.is_set()):
                     _cue(CUE_YOUR_TURN)
-            time.sleep(0.05)
+            time.sleep(WATCHDOG_TICK_S)
 
     threading.Thread(target=watch_playback, daemon=True).start()
     while not stop.is_set():
         try:
-            text = speech.get(timeout=0.5)
+            item = speech.get(timeout=SPEECH_GET_TIMEOUT_S)
         except queue.Empty:
+            # The most common barge-in lands while the last sentence is still in
+            # the player and the queue is already empty: the timeout branch has
+            # to act, not just loop.
+            if cancel.is_set():
+                stop_playback()
             continue
-        if interrupt is not None and interrupt.is_set():
-            # The user talked over us: drop the rest and stop the player.
-            interrupt.clear()
-            if speaker is not None:
-                speaker.abort()
-                speaker = None
-            if gate is not None:
-                gate.release()
-            while not speech.empty():
-                speech.get_nowait()
-            idle.set()
+        if cancel.is_set():
+            stop_playback()
             continue
-        _dbg(f"speak queued: {text[:48]!r}")
-        speakable = sanitize_for_speech(text)
+        _dbg(f"speak queued: {item.text[:48]!r}")
+        speakable = sanitize_for_speech(item.text)
         if not speakable:
             idle.set()
             continue
         idle.clear()
         queued_at = time.monotonic()
+        ended_at: float | None = None
+        # Only a display sentence defines a cut point, but every item names the
+        # turn that owns it: a barge-in during narration is that turn's cut, not
+        # the previous one's. It becomes "the sentence being cut" once it reaches
+        # the player, not while it is still being synthesized: the audio a
+        # barge-in cuts is whatever was already written.
+        if item.turn_id is not None:
+            # The ledger must know the turn before a cut can be reported for it.
+            ledger.begin(item.turn_id)
         if hasattr(tts, "stream") and out is None:
             # Engines that can stream start playing after the first chunk; the
             # gate is marked per chunk so the microphone stays closed for the
             # whole clip without waiting for it to finish downloading.
-            streamed: list[float] = []
-            speaker_rate = None
+            written = 0
             gate_reported = False
+            failed_player: Speaker | None = None
             was_playing = gate is not None and gate.active
-            for chunk in tts.stream(speakable, speed=cfg.audio.tts_speed):
-                if speaker is None:
-                    speaker = Speaker(CONVERT_RATE, device=cfg.audio.output_device)
-                    speaker_rate = CONVERT_RATE
+            stream[0] = tts.stream(speakable, speed=cfg.audio.tts_speed)
+            for chunk in stream[0]:
+                if cancel.is_set():
+                    break
+                player = players.open(CONVERT_RATE, cfg.audio.output_device)
+                if reference is not None and not reference.push(chunk, CONVERT_RATE) and aec_fault is not None:
+                    aec_fault.set()
                 if gate is not None:
                     # Mark before writing: a blocking write would otherwise push
                     # the estimate past the real end of the clip.
-                    gate.mark(len(chunk) / (speaker_rate or CONVERT_RATE))
+                    ended_at = gate.mark(len(chunk) / CONVERT_RATE)
                     if not gate_reported:
                         # The device is already speaking when a second clip is
                         # queued behind the first; saying "playback starts" there
                         # was wrong and made the log look scrambled.
                         _dbg(f"audio queued (device playing={was_playing})")
                         gate_reported = True
-                speaker.write(chunk)
-                streamed.extend(chunk)
+                if item.turn_id is not None:
+                    playing_turn = item.turn_id
+                count = _write(player, chunk, cancel)
+                written += count
+                if count < len(chunk):
+                    # The watchdog muted the player, or the player died. Only the
+                    # first case is a barge-in; neither one is playing.
+                    failed_player = None if cancel.is_set() else player
+                    break
             synth_s = time.monotonic() - queued_at
             _dbg(
-                f"tts streamed {synth_s:.2f}s for {len(streamed) / CONVERT_RATE:.2f}s audio"
+                f"tts streamed {synth_s:.2f}s for {written / CONVERT_RATE:.2f}s audio"
                 + (f", queue ends in {gate.pending_s:.2f}s" if gate is not None else "")
             )
-            if reference is not None:
-                reference.push(streamed)
+            if cancel.is_set():
+                # The interrupt path owns the generator now: it closes it off
+                # this thread, because the teardown can block for seconds.
+                stop_playback()
+                continue
+            _close_stream(stream)
+            if failed_player is not None:
+                # ERR-AUD-003: do not claim the sentence was heard, do not replay
+                # it, and do not hand the dead player to the next sentence.
+                _warn(ERR_AUD_003 + " the player stopped accepting audio; the rest of the sentence was dropped")
+                players.discard(failed_player)
+            elif ended_at is not None and item.cum_chars is not None:
+                ledger.record(item.turn_id, cum_chars=item.cum_chars, end_monotonic=ended_at)
             if speech.empty():
                 idle.set()
             continue
@@ -742,24 +1470,37 @@ def _speak_loop(
             print(f"spoke -> {path}", file=sys.stderr)
             index += 1
         else:
-            if reference is not None:
-                reference.push(spoken.samples)
-            if speaker is None or speaker.rate != spoken.sample_rate:
-                if speaker is not None:
-                    speaker.close()
-                speaker = Speaker(spoken.sample_rate, device=cfg.audio.output_device)
+            player = players.open(spoken.sample_rate, cfg.audio.output_device)
+            if (
+                reference is not None
+                and not reference.push(spoken.samples, spoken.sample_rate)
+                and aec_fault is not None
+            ):
+                aec_fault.set()
             if gate is not None:
                 # Before the write: this one blocks for the whole clip.
-                gate.mark(spoken.duration_s)
+                ended_at = gate.mark(spoken.duration_s)
                 _dbg(
                     f"audio queued {spoken.duration_s:.2f}s "
                     f"(device playing={gate.active}, queue ends in {gate.pending_s:.2f}s)"
                 )
-            speaker.write(spoken.samples)
+            if item.turn_id is not None:
+                playing_turn = item.turn_id
+            written = _write(player, spoken.samples, cancel)
+            if written < len(spoken.samples):
+                if cancel.is_set():
+                    stop_playback()
+                else:
+                    # ERR-AUD-003: the same dead player must not be reused, and
+                    # `idle` still has to be set below, or the frontend waits on
+                    # a sentence that will never play.
+                    _warn(ERR_AUD_003 + " the player stopped accepting audio; the sentence was dropped")
+                    players.discard(player)
+            elif ended_at is not None and item.cum_chars is not None:
+                ledger.record(item.turn_id, cum_chars=item.cum_chars, end_monotonic=ended_at)
         if speech.empty():
             idle.set()
-    if speaker is not None:
-        speaker.close()
+    players.close()
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from ..bus import now_iso
 from ..config import Config
 from ..jobs import Budget, Job, RunContext
 from ..memory.store import Memory, new_id
-from .runner import DEFAULT_TOOL_SET, SubagentRunner, SubagentSpec
+from .runner import DEFAULT_TOOL_SET, SubagentRunner, SubagentSpec, call_origin
 
 DESCRIPTION = (
     "Hand one self-contained task to a child that has its own context. It cannot see this "
@@ -25,7 +25,7 @@ def build_server(*, provider: Any, gateway: Any, memory: Memory, cfg: Config) ->
     @server.tool(description=DESCRIPTION)
     async def spawn(brief: str, tools: list[str] | None = None) -> dict[str, Any]:
         job_id = new_id()
-        session_id = memory.active_session or "subagent"
+        session_id, frontend = call_origin()
         job = Job(
             job_id=job_id,
             session_id=session_id,
@@ -40,7 +40,7 @@ def build_server(*, provider: Any, gateway: Any, memory: Memory, cfg: Config) ->
             memory=memory,
             cancel=asyncio.Event(),
             origin_session=session_id,
-            frontend="cli",
+            frontend=frontend,
             turn_id=f"sub-{job_id}",
             job=job,
             progress=lambda: None,
@@ -49,6 +49,6 @@ def build_server(*, provider: Any, gateway: Any, memory: Memory, cfg: Config) ->
         )
         spec = SubagentSpec(brief=brief, tools=tuple(tools) if tools else DEFAULT_TOOL_SET)
         result = await SubagentRunner(spec).run(job, context)
-        return {"summary": result.summary, "partial": result.partial}
+        return result.payload
 
     return server
