@@ -22,7 +22,7 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 97 條可驗證需求。
+2. `requirements/requirements.md` — 101 條可驗證需求。
 3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
@@ -37,7 +37,7 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 97 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
+| REQ | `requirements/requirements.md` | 101 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
 | — | `requirements/flows.md` | F-01～F-12 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
@@ -68,6 +68,7 @@
 | ADR-0010 | `architecture/decisions/ADR-0010-no-system-install.md` | 不落地到系統 | accepted |
 | ADR-0011 | `architecture/decisions/ADR-0011-report-provenance-and-recall.md` | 報告帶引註，舊記錄用拉的 | accepted |
 | ADR-0012 | `architecture/decisions/ADR-0012-playback-cut-report.md` | 播放切點由前端回報位置，文字仍由核心定稿 | accepted |
+| ADR-0013 | `architecture/decisions/ADR-0013-door-barge-in.md` | `door` 模式：門檻取自自身回音，判定用原始音框，低於門檻不進辨識 | accepted |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
@@ -115,7 +116,7 @@
 - 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
 - P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、TTS（Kokoro／Edge／GPT-SoVITS）、麥克風／喇叭前端與 AEC；**插話的機制尚未實作**（見下條）。
 - 插話的四項設計已完成、待實作：切點回報（ADR-0012、`speech.report`、`playback` 記錄）、可搶佔播放（20 ms 切片）、待播佇列上限、AEC 參考重採樣。四項的契約在 `architecture/modules/audio-pipeline.md`、`agent-loop.md`、`contracts/schemas.md`；驗證案例 T-AUD-11～26、T-CONV-10～12、T-AGT-28～30。
-- AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間真人語句僅 1.5–1.7 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式；本機判定為 `half-duplex`，因此 `aec` 模式只能靠耳機驗證。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
+- AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間真人語句僅 1.5–1.7 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式（`half-duplex`／`aec`／`door`，ADR-0013）；`door` 已實作，門檻是第 2 步量到的自身回音 × 2，實機 10 分鐘觀察尚未執行。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
 - 未解問題：`requirements.md` 的 OPEN-1～OPEN-3（說話者辨識、中文 TTS、記憶漂移）與 OPEN-5（來源可被捏造，`sources`／`fetched` 已分開存放，尚無自動比對）。
 - P1.3（報告引註與回溯查詢）已實作：footer 解析、`.mind/reports/`、`memory.search`／`memory.show`、報告 renderer 與來源子句；210 個測試通過（`test_tts_edge.py` 需要 ffmpeg，本機未安裝）。`mind.toml` 已加 `[reports]` 與兩個工具權限，**daemon 需重啟**才生效。
 - 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
@@ -131,6 +132,10 @@
 | 2026-11-20 | ADR-0011：報告帶引註（footer → `sources`／`unresolved`）、`JobResult.summary` 上限改為 `reports.max_chars` 並廢除 400 字元、`.mind/reports/` 與 `memory.search`／`memory.show`、檢索 `label` 與 `AUTO_RETRIEVAL_KINDS`。需求 86→96、測試 191→215（案例數以 `cases.md` 的 ID 為準，順帶修正 NARR 的舊誤差）。起因是一次天氣查詢：子代理標了推估，報告只講了結論。 |
 | 2026-11-20 | ADR-0011 實作與兩輪審查修正：payload 補 `brief`（報告標題與檢索查詢不再落成工具名）；`ERR-SUB-001` 仍寫報告記錄；renderer 把插入值壓成單行、標頭帶 `job_id`、`已讀取` 只給次數；來源子句改為「依子代理所述」且只進聲音回合的 `spoken_text`；`report_id`／筆記 `slug` 驗證（修掉既有的路徑穿越）；索引啟動時真的重建。需求 96→97、測試 215→229。 |
 | 2026-11-21 | ADR-0012 實作與兩輪審查：`speech.report`（切點凍結、洞口夾在丟棄句起點、narration 自帶回合）、可搶佔播放（20 ms 切片 + 50 ms 靜音看門狗）、佇列上限、AEC 幀對齊／重採樣／carry flush；核心側 `cancel` 四分支（suspended 不再被 `last_finalised` 遮蔽）、`narration_text` 入記錄、`speech.report` 讀取移出事件迴圈、session id 路徑限制與 socket `chmod 0600`。測試案例 229→242、測試函式 220→278；22＋4 個變異檢查。 |
+| 2026-11-25 | 回歸防護：新增 `tests/test_calibrate_cli.py`（CAL-01～11：步驟選擇、部分覆蓋、dry-run、壞檔、報告與未量測輸入），`door` 的中斷補上「恰好一次 `turn.cancel` 與一次 `speech.report`」，`headphones` 覆寫與 `inf` 門檻補測，TTS stderr 三條規則各有測試（T-AUD-34～37）。測試 300→312，案例 242→274；順手修掉 `cases.md` 重複的 `T-NAR-13`（改為 T-NAR-15）與統計表的舊誤差。
+| 2026-11-25 | 語音中斷的 stderr 噪音：`tts_edge.stream` 接管 ffmpeg 的 stderr，取消造成的 `Broken pipe` 永不印；真正的解碼失敗只在 `--debug` 印一行。`edge_tts` 的非同步產生器改在自己的事件迴圈內 `aclose()` 修掉洩漏，並在一般模式過濾 `Unclosed client session` 與 `Task was destroyed but it is pending` 這兩則（只濾這兩個字串，其他 asyncio 錯誤照常）。
+| 2026-11-25 | ADR-0013：`door` 模式（`barge_in` 第三個值）。門檻 `barge_in_door = speech_level_rms × 2`，判定用原始音框、不用殘餘（本機 ERLE 0.6–1.7 dB，殘餘比值恆真）；低於門檻的音框不進辨識，否則等於把自己的句子錄成使用者的。`transcript` 移除（從來沒有行為）；6–15 dB 這一帶改落 `door`。REQ-VOICE-011 收斂為 `aec` 專屬，新增 REQ-VOICE-014；案例 T-AUD-30～33。 |
+| 2026-11-25 | 校正拆成三個可獨立執行的步驟（`mind-audio calibrate [1-3\|名稱]`），只覆蓋該步量到的欄位；衍生值（`echo_path`、`vad_threshold`、`barge_in`）只在相關量測這次跑過時重算，避免過期 ERLE 把人工判定的 `half-duplex` 改回 `aec`。第 2 步多印 `barge-in door`＝原始回音 + 6 dB，也就是使用者要壓過才能插話的音量；用原始回音而非 AEC 殘餘，避免不穩定的 ERLE 進入門檻。`calibration.toml` 格式不變。 |
 
 ## 已知的設計債
 

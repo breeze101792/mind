@@ -209,6 +209,28 @@ class EchoGate:
         return residual_rms > near_rms * self._ratio
 
 
+class DoorGate:
+    """While the far end is active, only the level above our own echo counts.
+
+    The threshold is the echo of our own voice at this microphone, times the
+    margin calibration measured. It is deliberately applied to the raw frame,
+    not the residual: the number was measured on the raw signal, and a room
+    like this swings from 0.6 to 21 dB of ERLE, which is no basis for a
+    threshold. `residual_rms` and `far_active` exist only so this can stand in
+    for `EchoGate`.
+    """
+
+    def __init__(self, *, threshold: float) -> None:
+        self._threshold = threshold
+
+    @property
+    def threshold(self) -> float:
+        return self._threshold
+
+    def is_user_speech(self, *, near_rms: float, residual_rms: float, far_active: bool) -> bool:
+        return near_rms > self._threshold
+
+
 def apply_to_chunk(
     aec: EchoCanceller,
     chunk: list[float],

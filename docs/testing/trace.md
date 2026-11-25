@@ -1,6 +1,6 @@
 # 追溯矩陣
 
-狀態：draft · 更新：2026-11-21（MOD-0011／ADR-0012 主機測試，第四輪；T-AUD-22 已由 `xfail` 轉為通過，見 §7）· `結果` 由 `tester` 在實作後填入
+狀態：draft · 更新：2026-11-25（ADR-0013 `door` 模式；T-AUD-30～33 主機通過，實機觀察未執行）· `結果` 由 `tester` 在實作後填入
 
 ## 1. 每個需求是否都有測試
 
@@ -92,6 +92,7 @@
 | REQ-VOICE-009 | T-VOICE-04 | 未執行 |
 | REQ-VOICE-010 | T-VOICE-05 | 未執行 |
 | REQ-VOICE-011 | T-AUD-14、T-AUD-05 | 部分通過（T-AUD-14 · 1）；T-AUD-05 為實機案例，未執行 |
+| REQ-VOICE-014 | T-AUD-30、T-AUD-31、T-AUD-32、T-AUD-33 | 主機案例通過（4）；`door` 的實機 10 分鐘觀察未執行，見 §5 |
 | REQ-VOICE-012 | T-AUD-16、T-AUD-22、T-AUD-27 | 通過（3） |
 | REQ-VOICE-013 | T-AUD-17、T-AUD-18、T-AUD-19、T-AUD-20、T-AUD-24、T-AUD-28 | 部分通過（T-AUD-17、18、20、24、28 · 5）；T-AUD-19 為實機案例，未執行 |
 | REQ-SYS-001 | T-SYS-01 | 未執行 |
@@ -107,7 +108,7 @@
 | REQ-SYS-011 | T-SYS-09、T-SYS-11、T-SYS-12 | 未執行 |
 | REQ-SYS-012 | T-SYS-10 | 未執行 |
 
-未對應需求：**0**（97 條全部至少一個測試）。
+未對應需求：**0**（98 條全部至少一個測試；REQ-VOICE-014 的案例已列出，實作前標記為未實作）。
 
 ## 2. 每個測試是否追溯到需求或契約
 
@@ -154,6 +155,7 @@
 | REQ-VOICE-001 的真實延遲 | 需實機音訊 | P2 進入時量測 30 次 |
 | REQ-VOICE-002 的實際靜音延遲 | 主機只能測「寫入在切片內返回」，量不到喇叭 | `hil-tester` 以錄音量測 20 次 |
 | REQ-VOICE-011 的自觸發率 | 需要房間、喇叭與 AEC | 實機播放 10 分鐘，統計插話觸發 |
+| REQ-VOICE-014 的門檻是否合適 | 需要房間與實際音量 | 同一個 `barge_in_door` 下播放 10 分鐘（自觸發 0 次），再由人用平常音量試插話 10 次（成功次數與需不需要提高音量） |
 | 工具描述 rug pull 的真實行為 | 需惡意 server | 以 `RecordedMCP` 模擬 schema 變更 |
 | T-SYS-08（逾時檢視） | 屬人工檢視 | 由 `code-reviewer` 複核 |
 
@@ -166,15 +168,16 @@
 | CONV | 9 | 12 | T-CONV |
 | TOOL | 15 | 1＋14＋7＋6 | T-TOOL、T-GW、T-MCP、T-SH |
 | JOB | 9 | 14 | T-JOB |
-| NARR | 7 | 14 | T-NAR |
+| NARR | 7 | 15 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 13 | 7＋29 | T-VOICE、T-AUD |
+| VOICE | 14 | 7＋37 | T-VOICE、T-AUD |
 | SYS | 12 | 13＋9＋5＋7＋6 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | WEB | 7 | 17 | T-WS |
 | 回合機制（不對應單一需求） | — | 31 | T-AGT |
+| 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 3＋12 | T-MODEL、L |
-| **合計** | **100** | **242** | |
+| **合計** | **101** | **274** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 的 12 個真實模型案例計入但不在 `cases.md` 的表格中。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。
 
@@ -221,6 +224,25 @@
 | T-AUD-23 | `test_audio_playback.py::test_a_missing_delta_suppresses_the_report_and_warns` | 通過 |
 | T-AUD-24 | `test_audio_playback.py::test_the_streaming_path_pushes_the_reference_before_each_chunk_is_written` | 通過 |
 | T-AUD-25 | `test_audio_barge_in.py::test_an_unusable_reference_rate_degrades_the_session_to_half_duplex`、`::test_an_unusable_source_rate_is_refused` | 通過（2） |
+| T-AUD-30 | `test_audio_barge_in.py::test_door_mode_never_feeds_the_recogniser_below_the_threshold` | 通過 |
+| T-AUD-31 | `test_audio_barge_in.py::test_door_mode_interrupts_only_after_two_hundred_milliseconds` | 通過 |
+| T-AUD-32 | `test_calibration.py::test_door_without_a_usable_threshold_falls_back_to_half_duplex` | 通過 |
+| T-AUD-33 | `test_calibration.py::test_a_removed_mode_falls_back_to_half_duplex` | 通過 |
+| T-AUD-34 | `test_audio_barge_in.py::test_door_mode_interrupts_only_after_two_hundred_milliseconds`（另見 `test_door_mode_never_feeds_the_recogniser_below_the_threshold`） | 通過（2） |
+| T-AUD-35 | 無自動測試：實機打斷 TTS 串流後檢查 stderr | 手動驗證（2026-11-25，兩種模式乾淨） |
+| T-AUD-36 | `test_tts_edge.py::test_a_decode_that_fails_on_its_own_is_quiet_without_debug`、`::test_a_decode_that_fails_on_its_own_is_reported_under_debug`、`::test_a_broken_pipe_from_an_interrupt_is_not_reported` | 通過（3） |
+| T-AUD-37 | `test_audio.py::test_the_pending_task_message_is_dropped_but_a_real_loop_error_is_not` | 通過 |
+| CAL-01 | `test_calibrate_cli.py::test_all_three_steps_run_by_default_and_report_their_number` | 通過 |
+| CAL-02 | `test_calibrate_cli.py::test_one_step_only_overwrites_the_fields_it_measured` | 通過 |
+| CAL-03 | `test_calibrate_cli.py::test_a_dry_run_writes_nothing` | 通過 |
+| CAL-04 | `test_calibrate_cli.py::test_a_dry_run_leaves_an_existing_file_untouched` | 通過 |
+| CAL-05 | `test_calibrate_cli.py::test_an_unknown_step_is_refused_before_anything_runs` | 通過 |
+| CAL-06 | `test_calibrate_cli.py::test_missing_yes_refuses_before_measuring` | 通過 |
+| CAL-07 | `test_calibrate_cli.py::test_step_two_reports_the_door_and_the_derived_values` | 通過 |
+| CAL-08 | `test_calibrate_cli.py::test_a_corrupt_file_is_replaced_instead_of_crashing` | 通過 |
+| CAL-09 | `test_calibrate_cli.py::test_step_numbers_and_names_select_the_same_step` | 通過 |
+| CAL-10 | `test_calibrate_cli.py::test_a_mode_that_needs_a_missing_input_is_reported_as_unknown` | 通過 |
+| CAL-11 | `test_calibrate_cli.py::test_a_hand_judged_mode_survives_a_run_that_does_not_measure_the_echo` | 通過 |
 | T-AUD-26 | `test_agent_playback.py::test_a_report_for_an_unknown_turn_writes_nothing` | 通過 |
 | T-CONV-10 | `test_agent_playback.py::test_a_report_after_turn_end_adds_only_a_playback_record` | 通過 |
 | T-CONV-11 | `test_agent_playback.py::test_only_the_first_report_for_a_turn_is_recorded` | 通過 |

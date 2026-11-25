@@ -113,7 +113,7 @@
 | T-NAR-10 | U | 任務執行中、未達進度門檻 | 除權限請求外無任何播報 |
 | T-NAR-11 | U | 確認語與最終答案 | `spoken_text` 不含重複句 |
 | T-NAR-12 | U | 佇列已滿 256 句 | 丟最低優先序者，其餘照常，記 warn |
-| T-NAR-13 | U | 音訊層未啟動（P2 關閉） | 只發事件不發聲，記 info 一次 |
+| T-NAR-15 | U | 音訊層未啟動（P2 關閉） | 只發事件不發聲，記 info 一次 |
 
 ## 任務（JOB）
 
@@ -255,6 +255,30 @@
 | T-AUD-27 | U | 以真實節奏（每個 32 ms 音框呼叫一次 `_emit_reports`）跑 `_read_events` ＋ `_speak_loop`，播放器被扣住使切點落在播放途中 | 報告回合與單句回答各恰好一筆 `speech.report`；`assistant.end` 之後、第一筆錄音之前的音框不得把回合清掉；重建的回合保留 `assistant.end` 的信任判定 |
 | T-AUD-28 | U | 從另一個執行緒在 `process_chunk` 處理到一半時呼叫 `mark_idle()`（含 200 個音框的重設風暴） | 該次呼叫的輸出不被插入零、時間軸不位移；重設在下一次呼叫邊界生效；每個音框長度不變 |
 | T-AUD-29 | U | `speech.report` 的回合從未進入播放，或只有旁白（`narration`）且在播放中 | 從未進入播放者直接丟棄（不追蹤、不送）；只有旁白但在播放中者等 `assistant.end` 後送 `heard_chars=0` |
+| T-AUD-30 | U | `barge_in = door`，播放中每個音框的能量都低於 `barge_in_door` | 不取消回合；`pipeline.feed()` 一次都沒有被呼叫；`speech_ms` 保持 0 |
+| T-AUD-31 | U | `barge_in = door`，播放中連續 3 個擷取音框（96 ms）超過門檻後停止，再連續 7 個（224 ms）超過 | 第一段不取消（<200 ms）；第二段恰好取消一次；只有超過門檻的音框被餵入，其餘被丟棄且 `speech_ms` 歸零（判定單位是 32 ms 擷取音框，6 個＝192 ms 仍不成立） |
+| T-AUD-32 | U | `calibration.toml` 寫 `barge_in = door` 但沒有 `barge_in_door`，或值為 0／負數／`inf`／字串／bool | 載入不失敗；模式回退 `half-duplex`；記 warning；`cfg.barge_in_door` 為 0 |
+| T-AUD-33 | U | `calibration.toml` 仍寫著已移除的 `barge_in = transcript` | 載入不失敗；模式回退 `half-duplex`；記 warning |
+| T-AUD-34 | U | `barge_in = door`，播放中超過門檻的音框持續 224 ms | 恰好送出一次 `turn.cancel`（`turn_id` 為當前回合）與一次 `speech.report{reason:"barge_in"}` |
+| T-AUD-35 | U | 中斷 TTS 串流（第一個 chunk 之前與之後各一次） | stderr 沒有任何 `Broken pipe` 或 ffmpeg 訊息；正常播完不受影響 |
+| T-AUD-36 | U | ffmpeg 解碼失敗（整段讀完但非零退出） | 一般模式不印；`MIND_AUDIO_DEBUG=1` 印一行 `tts: ffmpeg failed (...)` |
+| T-AUD-37 | U | asyncio 記錄 `Task was destroyed but it is pending`，以及另一則真正的 loop 錯誤；一般模式 | 第一則被丟棄；第二則照常顯示（過濾器只認那一則字串） |
+
+## 校正（CAL）
+
+| ID | 層 | 內容 | 預期 |
+| --- | --- | --- | --- |
+| CAL-01 | U | `calibrate` 不給步驟 | 依序跑 `noise`、`echo`、`buffer`，表頭為 `[1/3]`～`[3/3]`；檔案含五個量測值、`barge_in = door`、`barge_in_door` |
+| CAL-02 | U | 檔案已有完整值，只跑第 2 步 | 只改 `delay_ms`、`speech_level_rms`、`echo_erle_db` 與兩個衍生值；噪音底與播放緩衝保持原值 |
+| CAL-03 | U | `--dry-run`，檔案不存在 | 不產生 `calibration.toml` |
+| CAL-04 | U | `--dry-run`，檔案已存在 | 位元組內容完全不變 |
+| CAL-05 | U | `calibrate 9` | 回 2；一個量測都沒跑；錯誤訊息列出三個可選步驟 |
+| CAL-06 | U | 少了 `--yes` | 回 2；一個量測都沒跑；提示重跑 |
+| CAL-07 | U | 已有噪音底，只跑第 2 步 | 印出 `barge-in door` 與 `door threshold`，模式標為 `updated` |
+| CAL-08 | U | `calibration.toml` 無法解析 | 不崩潰；重建檔案並寫入新值 |
+| CAL-09 | U | 步驟用名字與用數字 | 選到同一步，跑的量測相同 |
+| CAL-10 | U | 全新機器只跑第 2 步 | 模式印為 `unknown; run steps 1 and 2`；檔案有 `barge_in_door` 但沒有 `barge_in` |
+| CAL-11 | U | 檔案是人手判定的 `half-duplex` 但留著 21 dB 的舊 ERLE；只跑第 1 步 | 模式保持 `half-duplex`，報表標為 `kept from calibration.toml` |
 
 ## daemon（DMN）
 

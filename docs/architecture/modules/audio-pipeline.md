@@ -109,25 +109,43 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 300 ms 的預算分配：最多 50 ms 偵測 + 20 ms 切片 + `aplay` 終止（實測 < 100 ms）+ 排程抖動。超過就是 bug，不是調校問題。
 
-## 插話判定：用殘餘訊號，不是原始音框
+**取消時 stderr 要安靜。** 中斷時我們先關掉 ffmpeg 的輸出管線，它下一次送封包就失敗，並印一整串 `Error submitting a packet to the muxer: Broken pipe`。那是取消的正常路徑，不是故障，所以不分模式、永不印。真正的解碼失敗（整段讀完但 ffmpeg 非零退出）只在 `--debug` 印一行 `tts: ffmpeg failed (...)`：一般情況使用者只會聽到沒有聲音，解釋留給旗標。
 
-現況在 AEC **之前**用原始音框的 RMS 判定（`app.py` 的 `loud` 計算），而 AEC 對 soundbar 寬頻回音只有 1.5–1.7 dB（實測）。結果是：一旦 `barge_in = aec`，助手自己的聲音在每則回答的第 2 個音框就超過門檻，200 ms 後自打斷。
+`edge_tts` 的非同步產生器必須在自己的事件迴圈裡 `aclose()`；留給 `asyncio.run` 結束後才回收，aiohttp 會留下一個沒人關的 session，下一個迴圈收尾時印 `Unclosed client session` 與 `Task was destroyed but it is pending`。那兩則是**我們自己的洩漏**，所以修因（`aclose()`）之外還在一般模式把這兩個特定訊息濾掉（`_quiet_teardown_noise()`）：只濾這兩個字串，其他 asyncio 錯誤照常顯示，`--debug` 下則全部保留。
 
-判定順序改為固定五步：
+## 插話判定：三種模式，兩種門檻
+
+`barge_in` 只有三個值（`config.BARGE_IN_MODES`）：`half-duplex`、`aec`、`door`。它回答的是「播放中要不要收音」，第二個問題「憑什麼判斷是使用者」由模式自己決定。
+
+| 模式 | 播放中收音 | 判定依據 | 餵給辨識 | 成立條件 |
+| --- | --- | --- | --- | --- |
+| `half-duplex` | 不收音，整段丟棄 | 無 | 無 | 任何環境（預設） |
+| `aec` | 收音 | AEC 後殘餘的比值：`EchoGate`（`residual_ratio=0.35`、`floor=0.01`） | 全部（殘餘已乾淨） | 沒有回音路徑，或校正 ERLE ≥ 15 dB |
+| `door` | 收音 | 原始音框能量 > `barge_in_door`（校正量到的「我的回音 × 2」） | **只有超過門檻的音框** | 有回音路徑但 ERLE < 15 dB |
+
+兩點必須寫死的理由：
+
+- **`aec` 的判定只能用殘餘。** AEC 對 soundbar 寬頻回音只有 1.5–1.7 dB（實測），原始音框會讓助手在第 2 個音框就自打斷（見 `operations/calibration.md` §9）。`aec = false` 時不得走 `EchoGate`：殘餘等於近端，比值幾乎恆真，門檻會退化成 `near_rms > floor=0.01`，比 `vad_threshold` 嚴格約 1.6 倍，靈敏度悄悄變成另一個值。`--headphones` 正是這條路徑，直接用 `near_rms > vad_threshold`。
+- **`door` 的門檻只能用原始音框。** 它由校正的 `speech_level_rms × 2` 得來，同一條訊號才有可比性；若改用殘餘，門檻就會跟著不穩定的 ERLE 漂移。代價是 AEC 有效時使用者比實際需要的更費力，這是保守方向。門檻綁在校正當時的播放音量上，音量改變就必須重跑第 2 步。
+
+**`door` 的核心是「不餵」：低於門檻的音框不得進入 `pipeline.feed()`。** 只擋取消是不夠的——回音在這個房間只比使用者小 2 dB，餵進辨識等於叫助理把自己的句子寫成使用者的訊息。`aec` 模式沒有這個問題，因為 15 dB 以上的殘餘已經是乾淨的近端。
+
+`door` 模式下 AEC 不啟用（`aec = false`，與 `--headphones` 同路徑）：判定不看殘餘，殘餘也沒有別的消費者，跑它只是浪費 CPU。因此 `ReferenceBuffer` 在這個模式下不存在（`_open_aec` 直接回 `None`），沒有需要讀掉的參考。
+
+判定順序：
 
 | # | 步驟 | 條件 |
 | --- | --- | --- |
-| 1 | 半雙工丟棄 | `far_active && barge_in == half-duplex` → 丟棄，不判定 |
+| 1 | 丟棄 | `far_active && barge_in == half-duplex` → 丟棄，不判定 |
 | 2 | AEC | `far_active && aec 可用` 時對每個 10 ms 幀做 `apply_to_chunk()` |
-| 3 | 能量 | 近端 RMS 用原始音框；殘餘 RMS 用 AEC 之後的音框。**AEC 不可用時，殘餘＝近端**，走第 4 步的第二個分支 |
-| 4 | 雙講判定 | `far_active && AEC 有實際作用` → `EchoGate.is_user_speech(near_rms, residual_rms, far_active)`；否則 `near_rms > vad_threshold` |
-| 5 | 持續時間 | 連續 `user_speech` 累積 ≥ `BARGE_IN_SPEECH_MS`（200 ms）才成立 |
+| 3 | 門檻 | `aec` 且 AEC 有實際作用 → `EchoGate`；`door` → `near_rms > barge_in_door`；其餘（含 `--headphones`）→ `near_rms > vad_threshold` |
+| 4 | 持續時間 | 連續 `user_speech` 累積 ≥ `BARGE_IN_SPEECH_MS`（200 ms）才成立 |
+| 5 | 餵入 | `door` 且 `user_speech` 為假 → 丟棄該音框、`speech_ms = 0`；其餘模式照舊餵 |
 
-`EchoGate` 已經寫好但沒有任何呼叫者（`audio/aec.py`，`residual_ratio=0.35`、`floor=0.01`）；第 4 步就是它的用途。門檻先沿用程式常數，不在這一輪做成設定鍵——沒有實測曲線之前，可調參數只會產生無法解釋的設定。
+降級：`barge_in = door` 但 `calibration.toml` 沒有正的 `barge_in_door`，或值不合法 → `half-duplex` 並記 warning（設定不該讓助理起不來）。AEC 在播放中失效（`ERR-AUD-007`）→ `half-duplex`。
 
-**`aec = false` 時不得走 `EchoGate`。** 沒有消除時殘餘等於近端，`residual_rms > near_rms × 0.35` 幾乎恆真，門檻會退化成 `near_rms > floor=0.01`，比 `vad_threshold`（本機校正後 0.0061）嚴格約 1.6 倍——靈敏度悄悄變成另一個值。`--headphones` 正是這條路徑：沒有回音可扣，直接用 `near_rms > vad_threshold`。
+`door` 的代價寫清楚：使用者在播放中開口，第一段（200 ms 的判定窗 + 取消延遲）不會進辨識，所以句子開頭會被切掉；切點由 `speech.report` 回報，不假裝完整。
 
-`half-duplex` 不受影響：播放中照舊完全不收音、不判定。AEC 若在播放中失效（見 `ERR-AUD-007`），本 session 降級為 `half-duplex`，不得用「沒有 AEC 的殘餘」繼續判定。
 
 ## 切點回報：已播完，不是已寫入
 
@@ -225,11 +243,22 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | --- | --- | --- |
 | `[audio] playback_margin_ms` | 200 | 時間軸終點之後多等多久才開麥；播放相關的唯一時間可調項 |
 | `[audio] speech_queue_max` | 8 | 待播句子上限（句）；超過丟棄新句並回報 `truncated` |
-| `barge_in`（寫在 `.mind/calibration.toml`，不是 `mind.toml`） | `half-duplex` | `half-duplex` / `transcript` / `aec`；未知值回退 `half-duplex` 並記 warning |
+| `barge_in`（寫在 `.mind/calibration.toml`，不是 `mind.toml`） | `half-duplex` | `half-duplex` / `aec` / `door`；未知值回退 `half-duplex` 並記 warning |
+| `barge_in_door`（同上，`barge_in = door` 才有作用） | 無 | 播放中要壓過的能量門檻；由第 2 步寫入。缺值或非正數 → 回退 `half-duplex` 並記 warning |
 
-`barge_in` 是唯一不受「未知鍵即拒絕啟動」約束的值：它由 `mind-audio calibrate` 機器寫入，換機器或手改後不該讓助理起不來。`transcript` 目前**沒有獨立行為**，一律按 `half-duplex` 處理；這是文件與程式之間既有的落差，本輪明確收斂成「等於 half-duplex」，直到它被實作。
+`barge_in` 與 `barge_in_door` 是唯一不受「未知鍵即拒絕啟動」約束的值：它們由 `mind-audio calibrate` 機器寫入，換機器或手改後不該讓助理起不來。曾存在的 `transcript` 已移除（它沒有行為，只是名字）；舊檔案若含該值，回退 `half-duplex` 並記 warning。
 
 `mind-audio calibrate --yes` 會量緩衝量、印出來並寫進 `calibration.toml` 的 `playback_buffer_ms`（本機 1.86 s）。這個數字**每臺機器都不同**（音效卡、PipeWire／PulseAudio 設定都會改變它），所以它屬於校正而不是程式碼常數。開麥判定**不讀它**：時間軸已經吸收了它，讀進來只會重複計算。它的用途是讓人看見那條時間軸為什麼可信，以及換機器後差異有多大。
+
+校正分成三個可獨立執行的步驟（`mind-audio calibrate [1-3|名稱]`，見 `operations/calibration.md` 第 10 節）：
+
+| # | 步驟 | 對應設定 |
+| --- | --- | --- |
+| 1 | `noise` | `vad_threshold` 的下限 |
+| 2 | `echo` | `aec_delay_ms`、`speech_level_rms`、`echo_erle_db` → `barge_in` |
+| 3 | `buffer` | `playback_buffer_ms` |
+
+每個步驟只覆蓋它量到的欄位；`echo_path`、`vad_threshold`、`barge_in`、`barge_in_door` 只在相關量測這次跑過時重算，否則保留檔案裡的值。第 2 步另外印出 `barge-in door`（原始回音 + 6 dB），也就是使用者要壓過才能插話的音量；這個數字只用原始回音，不經 AEC，避免把不穩定的 ERLE 帶進門檻。
 
 `mark()` 必須在 `speaker.write()` **之前**呼叫。
 
@@ -457,8 +486,8 @@ uv run mind-audio compare --engines kokoro --out /tmp/x
 
 | 情況 | 判定 | 行為 |
 | --- | --- | --- |
-| 喇叭外放，回音大 | 校正 → `half-duplex` | 播放中不收音，不能插話 |
-| 喇叭外放，AEC 足夠 | 校正 → `aec` | 播放中照常收音 |
+| 喇叭外放，回音大（本機） | 校正 → `door` | 播放中收音，但只收超過「我的回音 × 2」的音框；要大聲才插得斷 |
+| 喇叭外放，AEC 足夠（ERLE ≥ 15 dB） | 校正 → `aec` | 播放中照常收音，殘餘判定 |
 | **戴耳機** | `--headphones` | 執行時覆寫：不跑 AEC、播放中照常收音 |
 
 耳機不需要校正，因為根本沒有回音路徑。`--headphones` 只影響那一次執行，不寫入設定：
@@ -467,9 +496,9 @@ uv run mind-audio compare --engines kokoro --out /tmp/x
 uv run mind-audio session --headphones
 ```
 
-判定的實作：`headphones_mode()` 把 `barge_in` 設為 `aec`、`aec` 設為 `false`；對話中若播放時偵測到你連續說話 200 ms（`should_interrupt()`），就中止播放器、清空待播句子、送出 `turn.cancel` 與 `speech.report{reason:"barge_in"}`，再把你的話當新回合。
+判定的實作：`headphones_mode()` 把 `barge_in` 設為 `aec`、`aec` 設為 `false`；`door` 同理只把 `aec` 設為 `false`，判定改用 `barge_in_door`；對話中若播放時偵測到你連續說話 200 ms（`should_interrupt()`），就中止播放器、清空待播句子、送出 `turn.cancel` 與 `speech.report{reason:"barge_in"}`，再把你的話當新回合。
 
-耳機模式下 `aec = false`，插話判定用原始音框的能量，因為沒有回音要扣。喇叭模式（`aec = true`）則必須用殘餘訊號，順序見「插話判定：用殘餘訊號，不是原始音框」。
+耳機模式下 `aec = false`，插話判定用原始音框的能量，因為沒有回音要扣。`aec` 模式（`aec = true`）必須用殘餘訊號，`door` 模式必須用原始音框——兩種門檻不能互換，理由見「插話判定：三種模式，兩種門檻」。
 
 校正程式仍然會量回音路徑（`echo_path`），若量不到就自己判定成 `aec`——那是給「忘了加 `--headphones` 但確實戴著」的人一個自動後路。
 

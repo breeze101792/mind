@@ -8,6 +8,9 @@ neural voices, which is why it sounds better than its price suggests.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,7 +62,6 @@ class EdgeTTS:
         chunks, so playback can start after the first few hundred milliseconds
         rather than after the full sentence has been downloaded and decoded.
         """
-        import subprocess
         import threading
 
         rate = self._rate if speed == 1.0 else f"{(speed - 1.0) * 100:+.0f}%"
@@ -69,19 +71,30 @@ class EdgeTTS:
              "-ac", "1", "pipe:1"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         assert decoder.stdin is not None and decoder.stdout is not None
+        assert decoder.stderr is not None
 
         async def feed() -> None:
             import edge_tts
 
             communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=self._pitch)
+            chunks = communicate.stream()
             try:
-                async for chunk in communicate.stream():
+                async for chunk in chunks:
                     if chunk.get("type") == "audio" and chunk.get("data"):
                         decoder.stdin.write(chunk["data"])
                         decoder.stdin.flush()
             finally:
+                # Close the websocket inside the loop that owns it. An async
+                # generator dropped after `asyncio.run` returns leaves aiohttp
+                # with a session nobody can close, and asyncio prints "Task was
+                # destroyed but it is pending" when the next loop tears down.
+                try:
+                    await chunks.aclose()
+                except Exception:
+                    pass
                 try:
                     decoder.stdin.close()
                 except OSError:
@@ -95,17 +108,22 @@ class EdgeTTS:
 
         feeder = threading.Thread(target=run_feed, daemon=True)
         feeder.start()
+        completed = False
         try:
             while True:
                 raw = decoder.stdout.read(8192)
                 if not raw:
+                    completed = True
                     break
                 samples = [value / 32768.0 for value in _decode16(raw)]
                 if samples:
                     yield samples
         finally:
-            decoder.stdout.close()
-            decoder.wait(timeout=10)
+            try:
+                decoder.stdout.close()
+            except OSError:
+                pass
+            _stop_decoder(decoder, completed=completed)
             feeder.join(timeout=2)
 
     def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Spoken:
@@ -132,13 +150,45 @@ class EdgeTTS:
 
     @staticmethod
     def _to_wav(source: Path, target: Path) -> None:
-        import subprocess
-
         subprocess.run(
             ["ffmpeg", "-loglevel", "error", "-y", "-i", str(source), "-ar", str(CONVERT_RATE), "-ac", "1", str(target)],
             check=True,
             timeout=60,
         )
+
+
+def _stop_decoder(decoder: "subprocess.Popen[bytes]", *, completed: bool) -> None:
+    """Wait for ffmpeg and only report it when the clip was read to the end.
+
+    Closing the pipe early is how an interrupt stops synthesis. ffmpeg then
+    fails to submit its next packet and prints a screenful of "Broken pipe" to
+    stderr; that is the normal cancel path, not a fault, and it used to land in
+    the user's terminal. A decode that fails on its own is reported only under
+    `--debug`: in a normal session the user just hears nothing, and the flag is
+    there for the case that needs explaining.
+    """
+    try:
+        decoder.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        decoder.kill()
+        try:
+            decoder.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            return
+    detail = ""
+    try:
+        if decoder.stderr is not None:
+            detail = decoder.stderr.read().decode("utf-8", "replace").strip()
+            decoder.stderr.close()
+    except OSError:
+        return
+    if completed and detail and decoder.returncode not in (0, None) and _debug_enabled():
+        print(f"tts: ffmpeg failed ({detail})", file=sys.stderr)
+
+
+def _debug_enabled() -> bool:
+    """`--debug` sets this in the frontend; `MIND_AUDIO_DEBUG` is the other way in."""
+    return bool(os.environ.get("MIND_AUDIO_DEBUG"))
 
 
 def _decode16(raw: bytes):

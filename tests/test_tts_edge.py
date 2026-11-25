@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from mind.audio.tts_edge import EdgeTTS
+from mind.audio.tts_edge import EdgeTTS, _stop_decoder
 
 
 @pytest.fixture
@@ -76,3 +76,36 @@ def test_chinese_text_uses_the_chinese_voice(mp3, monkeypatch):
 
     tts.synthesize("I will check the logs")
     assert seen["voice"] == "en-US-GuyNeural"
+
+
+def _failing_decoder(message: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", f"import sys; sys.stderr.write({message!r}); sys.exit(1)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
+def test_a_broken_pipe_from_an_interrupt_is_not_reported(capsys, monkeypatch):
+    monkeypatch.setenv("MIND_AUDIO_DEBUG", "1")
+    decoder = _failing_decoder("Error submitting a packet to the muxer: Broken pipe")
+    # The consumer stopped before the end: ffmpeg failing here is the cancel path.
+    _stop_decoder(decoder, completed=False)
+    assert "ffmpeg failed" not in capsys.readouterr().err
+
+
+def test_a_decode_that_fails_on_its_own_is_quiet_without_debug(capsys, monkeypatch):
+    monkeypatch.delenv("MIND_AUDIO_DEBUG", raising=False)
+    decoder = _failing_decoder("Invalid data found when processing input")
+    _stop_decoder(decoder, completed=True)
+    assert capsys.readouterr().err == ""
+
+
+def test_a_decode_that_fails_on_its_own_is_reported_under_debug(capsys, monkeypatch):
+    monkeypatch.setenv("MIND_AUDIO_DEBUG", "1")
+    decoder = _failing_decoder("Invalid data found when processing input")
+    _stop_decoder(decoder, completed=True)
+    err = capsys.readouterr().err
+    assert "tts: ffmpeg failed" in err
+    assert "Invalid data found" in err

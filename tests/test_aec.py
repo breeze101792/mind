@@ -3,7 +3,14 @@ from __future__ import annotations
 import math
 import threading
 
-from mind.audio.aec import AEC_FRAME_SAMPLES, EchoCanceller, EchoGate, ReferenceBuffer, apply_to_chunk
+from mind.audio.aec import (
+    AEC_FRAME_SAMPLES,
+    DoorGate,
+    EchoCanceller,
+    EchoGate,
+    ReferenceBuffer,
+    apply_to_chunk,
+)
 
 ECHO_SCALE = 0.5
 DECLARED_DELAY_MS = 20
@@ -66,6 +73,16 @@ def test_gate_rejects_echo_and_accepts_double_talk():
     assert gate.is_user_speech(near_rms=0.30, residual_rms=0.25, far_active=True) is True
     assert gate.is_user_speech(near_rms=0.03, residual_rms=0.03, far_active=False) is True
     assert gate.is_user_speech(near_rms=0.001, residual_rms=0.001, far_active=False) is False
+
+
+def test_door_gate_judges_the_raw_capture_against_one_threshold():
+    gate = DoorGate(threshold=0.08)
+    # Our own echo sits under the door; only louder audio is the user.
+    assert gate.is_user_speech(near_rms=0.07, residual_rms=0.07, far_active=True) is False
+    assert gate.is_user_speech(near_rms=0.09, residual_rms=0.01, far_active=True) is True
+    # The residual is ignored on purpose: it is not what the threshold was measured on.
+    assert gate.is_user_speech(near_rms=0.09, residual_rms=0.0, far_active=True) is True
+    assert gate.threshold == 0.08
 
 
 def test_reference_buffer_pads_with_silence_when_empty():

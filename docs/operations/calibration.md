@@ -1,6 +1,6 @@
 # 音訊校正
 
-狀態：draft · 更新：2026-11-18
+狀態：draft · 更新：2026-11-25
 
 `[audio]` 的數值不是猜的，但有些只能在實際房間決定。這份文件寫清楚哪些要量、怎麼量、量到之後填哪裡。
 
@@ -103,6 +103,8 @@ AEC 的呼叫順序是 `process(capture, reference)`。這個順序是實驗確�
 2. 在 `session` 加「播放中預設不開新回合」的閘門，只在 double-talk 偵測到足夠殘餘時才允許插話；目前 `EchoGate` 已實作但未接上 VAD 起點。
 3. 換線性度較好的輸出裝置（soundbar 的 DSP 是問題來源之一）。
 
+不管走哪條，判斷「插話可不可行」的最小數字是 `barge-in door`：第 2 步會印出「我自己的回音 + 6 dB」，也就是你的聲音要壓過它才算插話。它直接用原始回音計算，不經過 AEC，所以不會被量測不穩的 ERLE 帶歪；代價是 AEC 有效時你會比實際需要的更費力——保守的方向。這個數字就是 `door` 模式的門檻（`barge_in_door`），會一起寫進 `calibration.toml`。
+
 在 1 或 2 完成前，插話功能不可靠，`REQ-VOICE-002` 也不該宣稱達成。
 
 
@@ -130,35 +132,42 @@ AEC 的呼叫順序是 `process(capture, reference)`。這個順序是實驗確�
 
 ## 10. 自動校正（`mind-audio calibrate`）
 
-手動量測已包成一個子命令，因為這些值全部依設備而變。
+手動量測已包成一個子命令，因為這些值全部依設備而變。量測分成三個步驟，可以一次跑完，也可以只跑其中一步：換了喇叭只重跑第 2 步，不必重聽噪音底。
 
 ```bash
-uv run mind-audio calibrate --yes      # 會播放兩次音訊，約 6 秒
-uv run mind-audio calibrate --yes --dry-run   # 只量測，不寫檔
+uv run mind-audio calibrate --yes              # 1→3，約 12 秒
+uv run mind-audio calibrate 2 --yes            # 只跑第 2 步；數字或名字都可以
+uv run mind-audio calibrate noise echo --yes
+uv run mind-audio calibrate --yes --dry-run    # 只量測，不寫檔
 ```
 
-量四件事：
+| # | 步驟 | 方法 | 寫入 |
+| --- | --- | --- | --- |
+| 1 | `noise` | 靜音 1.5 s | `noise_floor_rms` |
+| 2 | `echo` | 播放一句，量延遲、語句音量、ERLE | `delay_ms`、`speech_level_rms`、`echo_erle_db`、`barge_in`、`barge_in_door` |
+| 3 | `buffer` | 播放 5 s 音調 | `playback_buffer_ms` |
 
-| 量測 | 方法 | 用途 |
-| --- | --- | --- |
-| 噪音底 | 靜音 1.5 s | `vad_threshold` 的下限 |
-| 語句音量 | 播放固定句子時麥克風收到的音量 | `vad_threshold` 的上限（不超過語音的 1/4） |
-| 回音延遲 | 播放與收音的互相關 | `aec_delay_ms` |
-| 語句 ERLE | 同一段錄音跑 AEC | 決定插話模式 |
+結果寫進 `.mind/calibration.toml`，**不覆寫 `mind.toml`**（保留註解），載入設定時覆蓋 `[audio]` 的 `vad_threshold`、`aec_delay_ms`，以及 `barge_in` 與 `barge_in_door`。
 
-結果寫進 `.mind/calibration.toml`，**不覆寫 `mind.toml`**（保留註解），載入設定時覆蓋 `[audio]` 的 `vad_threshold`、`aec_delay_ms`，以及 `barge_in`。
+每個步驟只覆蓋它量到的欄位，其餘保留。`echo_path`、`vad_threshold`、`barge_in`、`barge_in_door` 是衍生值，從檔案裡合併後的值重算——但**只有相關的量測這次跑過才重算**。否則一份過期的 ERLE（合成刺激量到的 21 dB）會在只跑第 1 步時，把人工判斷過的 `half-duplex` 悄悄改回 `aec`。報表會標明每個衍生值是 `updated` 還是 `kept from calibration.toml`。手改 `calibration.toml` 的 `barge_in` 只在下一次第 2 步之前有效；第 2 步一旦跑過，模式就重新由量到的 ERLE 決定。
+
+一個刻意留下的不一致：只跑第 1 步可能把 `echo_path` 算成 `false`，而 `barge_in` 因為 ERLE 不是這次量的而維持 `half-duplex`。檔案會同時說「沒有回音路徑」和「播放中不收音」；兩行都在報表裡，看得到就不會誤讀。
 
 插話模式的判定：
 
-| 語句 ERLE | 模式 | 行為 |
+| 量到什麼 | 模式 | 行為 |
 | --- | --- | --- |
-| ≥ 15 dB | `aec` | 播放中照常收音，靠 AEC 與殘餘雙講判定 |
-| 6–15 dB | `transcript` | 需要文字比對閘門（**未實作**）；目前一律按 `half-duplex` 處理，並記 warning |
-| < 6 dB | `half-duplex` | 播放中丟棄收音 |
+| 沒有回音路徑（`echo_path = false`） | `aec` | 播放中照常收音；判定用 `near_rms > vad_threshold`，等於耳機 |
+| ERLE ≥ 15 dB | `aec` | 播放中照常收音，靠 AEC 與殘餘雙講判定 |
+| 有回音路徑、ERLE < 15 dB | `door` | 播放中只收超過 `barge_in_door` 的音框；要大聲才插得斷 |
+
+`barge_in_door` = `speech_level_rms × 2`，也就是「我的回音 + 6 dB」。它綁在**校正當時的播放音量**上：喇叭音量改變就必須重跑第 2 步，否則門檻會太低（自打斷）或太高（插不斷）。
+
+6–15 dB 這一帶曾經對應 `transcript`（文字比對閘門）。那個值已刪除：它一直沒有行為，等於 `half-duplex`。文字閘門仍是想做的事，但沒有實作前不該留一個名字假裝有。現在這一帶落到 `door`。
 
 **這個數字是上界，不是承諾。** 校正用合成刺激音量到的 ERLE（本機 18–21 dB）比真人語句在同一間房間的量測（1.5–1.7 dB）高一個量級，因為 soundbar 的等化讓回音在語音頻段上非線性。因此：
 
-- `barge_in = aec` 只是「允許嘗試」，不是「插話可用」。
+- `barge_in = aec` 只是「允許嘗試」，不是「插話可用」；`door` 也一樣，它保證的是「不會把自己的話錄成你的」，不是「你一定能插斷」。
 - 真正的判準是 `session --debug` 的 `playback_active=True` 出現率：某個 utterance 在播放中被定稿，就是聽到了自己。這個觀測為 0，才表示 `aec` 模式在這間房間成立。
 - 校正**不能**證明插話可用；它只能把明顯不可能的設備先排除。
 
@@ -182,7 +191,6 @@ barge-in mode: half-duplex
 也就是說：這一組設備的判定要**以觀測為準**。歷史上同一個房間量到過 2.9 dB（`parec` 缺陷未修）、21.3 dB（修正後、合成刺激）、以及 1.5–1.7 dB（真人語句）。三個數字都對，指向的是不同的訊號；決定插話可用性的是最後一個，而它落在 `half-duplex`。換耳機或換線性度更好的喇叭再跑一次，模式會跟著變——這就是校正程式存在的理由。
 
 `barge_in` 的實作順序（殘餘訊號判定、可搶佔播放）在 MOD-0011；兩者都不改變這張表，只是把「允許插話」變成「插話真的會停」。
-
 
 ## 11. 英文模型與實機現況（2026-11-18）
 

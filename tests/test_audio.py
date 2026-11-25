@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 
+from mind.audio import app
 from mind.audio.pipeline import VoicePipeline
 from mind.audio.vad import EnergyVad, VadEvent, frames
 from mind.audio.wavfile import duration_s, read_wav, rms, write_wav
@@ -143,3 +145,18 @@ def test_wav_roundtrip_and_resample(tmp_path):
 
     resampled = read_wav(path, 8000)
     assert abs(duration_s(resampled, 8000) - 0.25) < 0.02
+
+
+def test_the_pending_task_message_is_dropped_but_a_real_loop_error_is_not(caplog):
+    asyncio_log = logging.getLogger("asyncio")
+    noise = app._DropPendingTaskNoise()
+    asyncio_log.addFilter(noise)
+    try:
+        with caplog.at_level("ERROR", logger="asyncio"):
+            asyncio_log.error("Task was destroyed but it is pending!")
+            asyncio_log.error("a real loop failure")
+    finally:
+        asyncio_log.removeFilter(noise)
+
+    assert "Task was destroyed" not in caplog.text
+    assert "a real loop failure" in caplog.text

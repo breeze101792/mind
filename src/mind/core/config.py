@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import logging
+import math
 import os
 import re
 import sys
@@ -22,9 +23,10 @@ REPORT_MAX_CHARS_DEFAULT = 4096
 VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 ALLOWED_ACTIONS = ("allow", "ask", "deny")
 TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-# `transcript` has no behaviour of its own yet; see `audio-pipeline.md`.
-BARGE_IN_MODES = ("half-duplex", "transcript", "aec")
+# `door` is the energy gate over our own echo; see `audio-pipeline.md`.
+BARGE_IN_MODES = ("half-duplex", "aec", "door")
 BARGE_IN_DEFAULT = "half-duplex"
+BARGE_IN_DOOR = "door"
 
 TOP_KEYS = {"schema_version", "daemon", "llm", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice", "reports"}
 SECTION_KEYS: dict[str, set[str]] = {
@@ -254,6 +256,7 @@ class Config:
     reports: ReportConfig
     servers: tuple[ServerConfig, ...]
     barge_in: str = "half-duplex"
+    barge_in_door: float = 0.0
 
     def decision_for(self, server: str, tool: str, args: dict[str, Any]) -> Decision:
         key = f"{server}.{tool}"
@@ -411,6 +414,32 @@ def _barge_in(value: object) -> str:
     return BARGE_IN_DEFAULT
 
 
+def _door_threshold(value: object) -> float:
+    """Calibration writes this too; a malformed value must not stop startup.
+
+    `bool` is refused before `float()` sees it: `True` would become 1.0 and a
+    door at 1.0 never opens, silently. So is anything non-finite for the same
+    reason.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        threshold = float(value)  # calibration writes numbers; a string here is a mistake
+    except (TypeError, ValueError):
+        return 0.0
+    return threshold if math.isfinite(threshold) and threshold > 0 else 0.0
+
+
+def _barge_in_mode(mode: str, door: float) -> str:
+    """`door` without a measured threshold cannot decide anything, so it must not run."""
+    if mode == BARGE_IN_DOOR and door <= 0:
+        logging.getLogger(__name__).warning(
+            "calibration barge_in=door without barge_in_door; using %s", BARGE_IN_DEFAULT
+        )
+        return BARGE_IN_DEFAULT
+    return mode
+
+
 def _calibration_overrides(data_dir: Path) -> dict[str, object]:
     import tomllib
 
@@ -502,6 +531,7 @@ def load(path: Path | None = None) -> Config:
             _require(Path(root).exists(), "ERR-CFG-006", f"mcp.servers.{server.name}.allowed_roots", f"{root} does not exist")
 
     calibration = _calibration_overrides(data_dir)
+    door = _door_threshold(calibration.get("barge_in_door", 0.0))
     audio_cfg = AudioConfig(
         enabled=bool(audio.get("enabled", False)),
         asr_model_dir=str(_resolve(base, audio.get("asr_model_dir", ""), "audio.asr_model_dir"))
@@ -610,5 +640,9 @@ def load(path: Path | None = None) -> Config:
         ),
         reports=reports_cfg,
         servers=servers,
-        barge_in=_barge_in(calibration.get("barge_in", BARGE_IN_DEFAULT)),
+        barge_in=_barge_in_mode(
+            _barge_in(calibration.get("barge_in", BARGE_IN_DEFAULT)),
+            door,
+        ),
+        barge_in_door=door,
     )

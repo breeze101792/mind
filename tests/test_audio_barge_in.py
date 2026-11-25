@@ -159,7 +159,17 @@ class _RecordingLedger(app.PlaybackLedger):
         super().request(turn_id, reason)
 
 
-def _run_session(monkeypatch, cfg, *, frames, canceller=None, reference_factory=None, events=()):
+def _run_session(
+    monkeypatch,
+    cfg,
+    *,
+    frames,
+    canceller=None,
+    reference_factory=None,
+    events=(),
+    barge_in="aec",
+    door=0.0,
+):
     """Run one `_session` against fakes; returns the rig once it exits."""
     rig = Rig()
     connection = _SessionSocket(events)
@@ -186,7 +196,8 @@ def _run_session(monkeypatch, cfg, *, frames, canceller=None, reference_factory=
 
     tuning = replace(
         cfg,
-        barge_in="aec",
+        barge_in=barge_in,
+        barge_in_door=door,
         llm=replace(cfg.llm, request_timeout_ms=200),
         audio=replace(cfg.audio, playback_margin_ms=0, end_silence_ms=1200),
     )
@@ -265,6 +276,101 @@ def test_loud_playback_is_judged_on_the_residual_not_the_near_signal(cfg, monkey
 
     reports = [message for message in connection.sent if message.get("type") == "speech.report"]
     assert [(message["turn_id"], message["reason"]) for message in reports] == [(TURN, "barge_in")]
+
+
+class _SpyPipeline(app.VoicePipeline):
+    """The real pipeline, recording the first sample of every fed chunk."""
+
+    fed: list[float] = []
+
+    def feed(self, chunk):
+        _SpyPipeline.fed.append(chunk[0])
+        return super().feed(chunk)
+
+
+DOOR = 0.2
+QUIET = 0.05   # below the door: our own echo
+LOUD_VOICE = 0.3  # above the door: the user
+
+
+# T-AUD-30
+def test_door_mode_never_feeds_the_recogniser_below_the_threshold(cfg, monkeypatch):
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(BARGE_IN_FRAMES * 3)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.playing.is_set(), "the answer must have been played"
+    assert not [message for message in connection.sent if message.get("type") == "turn.cancel"]
+    assert rig.aborts == 0
+    # Everything below the door was discarded, so it never reached the recogniser.
+    assert _SpyPipeline.fed == []
+
+
+# T-AUD-31
+def test_door_mode_interrupts_only_after_two_hundred_milliseconds(cfg, monkeypatch):
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+    cancels: list[int] = []
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        # 96 ms above the door is under the 200 ms gate; the capture chunk is
+        # 32 ms, so six chunks (192 ms) still do not commit and seven do.
+        # Six chunks is 192 ms: under the 200 ms gate, so it must not commit.
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(6)]
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(2)]
+        cancels.append(len([m for m in connection.sent if m.get("type") == "turn.cancel"]))
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(BARGE_IN_FRAMES)]
+        _wait_until(
+            lambda: rig.ledger is not None and (TURN, "barge_in") in rig.ledger.requests, timeout=1.0
+        )
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert cancels and cancels[0] == 0, "192 ms above the door must not interrupt"
+    assert rig.aborts == 1, "sustained speech above the door must interrupt, exactly once"
+    assert [m for m in connection.sent if m.get("type") == "turn.cancel"] == [
+        {"type": "turn.cancel", "id": "audio", "turn_id": TURN}
+    ]
+    # The user-visible part: the cut is reported once, for this turn.
+    reports = [m for m in connection.sent if m.get("type") == "speech.report"]
+    assert [(m["turn_id"], m["reason"]) for m in reports] == [(TURN, "barge_in")]
+    # The frames above the door are the user, so they do reach the recogniser.
+    assert any(abs(level - LOUD_VOICE) < 1e-9 for level in _SpyPipeline.fed)
+
+
+def test_door_mode_turns_echo_cancellation_off(cfg):
+    from dataclasses import replace
+
+    tuned = replace(cfg, barge_in="door", barge_in_door=0.2, audio=replace(cfg.audio, aec=True))
+    assert app.door_mode(tuned).audio.aec is False
+    # The mode itself and the threshold must survive: the session prints both.
+    assert app.door_mode(tuned).barge_in == "door"
+    assert app.door_mode(tuned).barge_in_door == 0.2
+
+
+def test_headphones_still_override_the_mode_and_turn_aec_off(cfg):
+    from dataclasses import replace
+
+    tuned = replace(cfg, barge_in="door", barge_in_door=0.2, audio=replace(cfg.audio, aec=True))
+    headphones = app.headphones_mode(tuned)
+    assert headphones.barge_in == "aec"
+    assert headphones.audio.aec is False
 
 
 # T-AUD-25

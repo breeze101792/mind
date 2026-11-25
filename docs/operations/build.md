@@ -44,7 +44,7 @@ mind/
 ./start.sh daemon                # 前景跑 daemon（唯一模式），終端 A
 ./start.sh chat                  # 另一個終端跑 CLI
 ./start.sh voice --debug         # 語音 session（等同 mind-audio session）
-./start.sh calibrate --yes       # 量測房間並寫 .mind/calibration.toml
+./start.sh calibrate --yes       # 量測房間並寫 .mind/calibration.toml（1→3，約 12 秒）
 ./start.sh audio compare --out D # 其餘 mind-audio 子命令
 ./start.sh status                # mind status；sessions／tools／version 同理
 ./start.sh test -q               # pytest；參數原樣接在後面

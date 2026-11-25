@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import math
 import os
 import queue
 import socket
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -18,7 +21,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..core import config as config_module
-from .aec import EchoCanceller, EchoGate, ReferenceBuffer, apply_to_chunk
+from .aec import DoorGate, EchoCanceller, EchoGate, ReferenceBuffer, apply_to_chunk
 from .devices import Speaker, microphone_frames, play, wav_frames
 from .pipeline import Utterance, VoicePipeline
 from .sanitize import sanitize_for_speech
@@ -59,6 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
     listen.add_argument("--realtime", action="store_true", help="pace playback like a live microphone")
 
     calibrate = sub.add_parser("calibrate", help="measure this room and write .mind/calibration.toml")
+    calibrate.add_argument(
+        "steps",
+        nargs="*",
+        metavar="STEP",
+        help="1 noise, 2 echo, 3 buffer; numbers or names; default: all three",
+    )
     calibrate.add_argument("--yes", action="store_true", help="required: plays audio through the speakers")
     calibrate.add_argument("--dry-run", action="store_true", help="measure and report without writing calibration.toml")
 
@@ -79,6 +88,10 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "debug", False):
         global DEBUG
         DEBUG = True
+        # `tts_edge` runs in this process and reads the switch from the
+        # environment; `MIND_AUDIO_DEBUG` is the documented equivalent.
+        os.environ["MIND_AUDIO_DEBUG"] = "1"
+    _quiet_teardown_noise()
     try:
         cfg = config_module.load(args.config)
     except config_module.ConfigError as exc:
@@ -95,10 +108,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "listen":
         return _listen(cfg, args.wav, args.realtime)
     if args.command == "calibrate":
-        return _calibrate(cfg, yes=args.yes, dry_run=args.dry_run)
+        return _calibrate(cfg, yes=args.yes, dry_run=args.dry_run, steps=args.steps)
     if args.command == "compare":
         return _compare(cfg, args.out, args.engines)
     return _session(cfg, args.wav, args.out, headphones=getattr(args, "headphones", False))
+
+
+class _DropPendingTaskNoise(logging.Filter):
+    """Drops asyncio's report of a task we deliberately abandoned."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not str(record.getMessage()).startswith("Task was destroyed but it is pending")
+
+
+def _quiet_teardown_noise() -> None:
+    """Keep the two teardown messages of our own stream out of a normal session.
+
+    Closing an edge_tts stream leaves asyncio and aiohttp reporting a pending
+    task and an unclosed session. They name a leak on our side rather than
+    something the user can act on, so a normal run does not print them; under
+    `--debug` they stay, because that is where a leak is worth seeing.
+    """
+    if DEBUG:
+        return
+    logging.getLogger("asyncio").addFilter(_DropPendingTaskNoise())
+    warnings.filterwarnings("ignore", message="Unclosed client session.*")
+    warnings.filterwarnings("ignore", message="Unclosed connector.*")
 
 
 def _tts(cfg):
@@ -221,32 +256,81 @@ def _compare(cfg, out: Path, engine_list: str) -> int:
     return 0 if index else 1
 
 
-def _calibrate(cfg, *, yes: bool, dry_run: bool) -> int:
-    from .calibrate import PLAYBACK_RATE, build_stimulus, run_measurements, write
+def _calibrate(cfg, *, yes: bool, dry_run: bool, steps: list[str]) -> int:
+    from . import calibrate as cal
     from .devices import Speaker
 
-    if not yes:
-        print("This plays audio through the speakers twice (~6 s). Re-run with --yes.", file=sys.stderr)
+    try:
+        selected = cal.resolve_steps(steps)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
+    if not yes:
+        print("This plays audio through the speakers. Re-run with --yes.", file=sys.stderr)
+        return 2
+
     out_dir = cfg.data_dir / "calibration"
-    stimulus = build_stimulus(_tts(cfg), out_dir)
-    calibration = run_measurements(
-        stimulus=stimulus,
-        out_dir=out_dir,
-        open_speaker=lambda: Speaker(PLAYBACK_RATE, device=cfg.audio.output_device),
-    )
-    print(f"noise floor : {calibration.noise_floor_rms:.5f}")
-    print(f"speech level: {calibration.speech_level_rms:.5f}")
-    print(f"echo delay  : {calibration.delay_ms} ms")
-    print(f"echo ERLE   : {calibration.echo_erle_db:.1f} dB")
-    print(f"vad threshold: {calibration.vad_threshold}")
-    print(f"barge-in mode: {calibration.barge_in}")
-    print(f"playback buffer: {calibration.playback_buffer_ms / 1000:.2f} s")
+    values = cal.load_calibration(cal.calibration_path(cfg.data_dir))
+    measured: set[str] = set()
+    refreshed: set[str] = set()
+
+    for step in selected:
+        print(f"[{cal.STEPS.index(step) + 1}/{len(cal.STEPS)} {step}] {cal.STEP_TITLES[step]}")
+        if step == cal.STEP_NOISE:
+            result = cal.measure_noise()
+        elif step == cal.STEP_ECHO:
+            result = cal.measure_echo(cal.build_stimulus(_tts(cfg), out_dir))
+        else:
+            result = cal.measure_buffer(
+                lambda: Speaker(cal.PLAYBACK_RATE, device=cfg.audio.output_device)
+            )
+        values.update(result)
+        measured.update(result)
+        _print_measurement(step, result)
+        derived = cal.derive(values, fresh=frozenset(measured))
+        values.update(derived)
+        refreshed.update(derived)
+
+    _print_derived(values, refreshed)
     if dry_run:
+        print("dry run: nothing written")
         return 0
-    path = write(calibration, cfg.data_dir)
-    print(f"wrote {path}")
+    print(f"wrote {cal.write_values(values, cfg.data_dir)}")
     return 0
+
+
+def _print_measurement(step: str, values: dict[str, object]) -> None:
+    from . import calibrate as cal
+
+    if step == cal.STEP_NOISE:
+        print(f"  noise floor  : {float(values['noise_floor_rms']):.5f}")
+    elif step == cal.STEP_ECHO:
+        print(f"  delay        : {int(values['delay_ms'])} ms")
+        print(f"  speech level : {float(values['speech_level_rms']):.5f}  (my voice at your microphone)")
+        print(f"  ERLE         : {float(values['echo_erle_db']):.2f} dB  (a real sentence, not a tone)")
+        door = cal.barge_in_door(values)
+        if door is not None:
+            print(
+                f"  barge-in door: {door:.5f}  (my echo + "
+                f"{20 * math.log10(cal.BARGE_IN_MARGIN):.0f} dB; you must be louder than this at the microphone)"
+            )
+    else:
+        print(f"  buffer       : {int(values['playback_buffer_ms']) / 1000:.2f} s")
+
+
+def _print_derived(values: dict[str, object], refreshed: set[str]) -> None:
+    print("[derived]")
+    for key, label in (
+        ("echo_path", "echo path"),
+        ("vad_threshold", "vad threshold"),
+        ("barge_in", "barge-in mode"),
+        ("barge_in_door", "door threshold"),
+    ):
+        if key not in values:
+            print(f"  {label:<14}: unknown; run steps 1 and 2")
+            continue
+        note = "updated" if key in refreshed else "kept from calibration.toml"
+        print(f"  {label:<14}: {values[key]}  ({note})")
 
 
 def _supervise(cfg) -> Supervisor:
@@ -281,18 +365,31 @@ def headphones_mode(cfg):
     """Headphones mean the microphone cannot hear the speaker: listen while talking."""
     from dataclasses import replace as _replace
 
-    return _replace(cfg, barge_in="aec", audio=_replace(cfg.audio, aec=False))
+    return _replace(cfg, barge_in=BARGE_IN_AEC, audio=_replace(cfg.audio, aec=False))
+
+
+def door_mode(cfg):
+    """The door gate judges the raw capture, so AEC has nothing left to do."""
+    from dataclasses import replace as _replace
+
+    return _replace(cfg, audio=_replace(cfg.audio, aec=False))
 
 
 def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphones: bool = False) -> int:
     _dbg(
-        f"config: barge_in={cfg.barge_in} vad={cfg.audio.vad_threshold:.4f} "
-        f"aec_delay_ms={cfg.audio.aec_delay_ms} margin_ms={cfg.audio.playback_margin_ms} "
-        f"trigger={cfg.audio.trigger}"
+        f"config: barge_in={cfg.barge_in} door={cfg.barge_in_door:.4f} "
+        f"vad={cfg.audio.vad_threshold:.4f} aec_delay_ms={cfg.audio.aec_delay_ms} "
+        f"margin_ms={cfg.audio.playback_margin_ms} trigger={cfg.audio.trigger}"
     )
     if headphones:
         cfg = headphones_mode(cfg)
         print("headphones mode: you can interrupt while I speak", file=sys.stderr)
+    elif cfg.barge_in == BARGE_IN_DOOR:
+        cfg = door_mode(cfg)
+        print(
+            f"door mode: speak above {cfg.barge_in_door:.4f} to interrupt while I talk",
+            file=sys.stderr,
+        )
     supervisor = _supervise(cfg)
     if wav is None and supervisor.managed:
         print(CUE_STARTING, file=sys.stderr, flush=True)
@@ -399,7 +496,8 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             device=cfg.audio.input_device,
         )
 
-    echo_gate = EchoGate()
+    echo_gate = EchoGate() if cfg.barge_in == BARGE_IN_AEC else None
+    door_gate = DoorGate(threshold=cfg.barge_in_door) if cfg.barge_in == BARGE_IN_DOOR else None
     barge_in_mode = [cfg.barge_in]
     speech_ms = 0
     ready = False
@@ -420,7 +518,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 aec = None
                 barge_in_mode[0] = HALF_DUPLEX_MODE
             far = far_active.is_set()
-            if far and barge_in_mode[0] in HALF_DUPLEX_MODES:
+            if far and barge_in_mode[0] == HALF_DUPLEX_MODE:
                 # While we are speaking, captured audio is our own voice: AEC
                 # attenuates it by a couple of dB on speech, which is not enough
                 # for the VAD. Calibration decides whether we may listen anyway.
@@ -449,14 +547,27 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     speech_ms = 0
                     continue
                 aec_ran = True
-            if far and aec_ran:
+            if far and aec_ran and echo_gate is not None:
                 # Double talk, judged on the residual only: the near signal is
                 # our own echo, which is exactly what AEC removed.
                 user_speech = echo_gate.is_user_speech(
                     near_rms=near_rms, residual_rms=rms(residual), far_active=True
                 )
+            elif far and door_gate is not None:
+                # The door was measured on the raw capture, so it is judged there.
+                user_speech = door_gate.is_user_speech(
+                    near_rms=near_rms, residual_rms=rms(residual), far_active=True
+                )
             else:
                 user_speech = near_rms > cfg.audio.vad_threshold
+            if far and door_gate is not None and not user_speech:
+                # Below the door it is our own voice. Feeding it would put my
+                # words into your turn, which is the whole reason this gate
+                # exists; only what clears the door reaches the recogniser.
+                if reference is not None:
+                    reference.read(len(chunk))
+                speech_ms = 0
+                continue
             speech_ms = speech_ms + cfg.audio.frame_ms if user_speech else 0
             if should_interrupt(far_active=far, barge_in=barge_in_mode[0], speech_ms=speech_ms):
                 interrupt.set()
@@ -584,8 +695,8 @@ WATCHDOG_TICK_S = 0.05
 DRAIN_TIMEOUT_S = 90.0
 DRAIN_POLL_S = 0.1
 HALF_DUPLEX_MODE = "half-duplex"
-# `transcript` is documented as equal to half-duplex until it gets behaviour.
-HALF_DUPLEX_MODES = frozenset({HALF_DUPLEX_MODE, "transcript"})
+BARGE_IN_AEC = "aec"
+BARGE_IN_DOOR = "door"
 REPORT_BARGE_IN = "barge_in"
 REPORT_TRUNCATED = "truncated"
 REPORTED_TURNS_MEMORY = 16
@@ -604,7 +715,7 @@ CLEAR_LINE = "\r\033[K"
 
 def should_interrupt(*, far_active: bool, barge_in: str, speech_ms: int) -> bool:
     """The user talking over us is only actionable when we are allowed to listen."""
-    return far_active and barge_in not in HALF_DUPLEX_MODES and speech_ms >= BARGE_IN_SPEECH_MS
+    return far_active and barge_in != HALF_DUPLEX_MODE and speech_ms >= BARGE_IN_SPEECH_MS
 
 
 def should_cue_turn(*, turn_active: bool, pending_speech: bool) -> bool:
