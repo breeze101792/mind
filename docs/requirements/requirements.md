@@ -16,6 +16,7 @@
 | REQ-CONV-007 | 使用者可取消進行中的回合（`turn.cancel`），LLM 串流在 1 s 內關閉。 | I |
 | REQ-CONV-008 | 回合結束事件帶 `reason`：`complete`／`interrupted`／`error`／`budget`／`suspended`。`suspended` 表示工具已轉為背景任務，結果稍後以新回合報告。 | I |
 | REQ-CONV-009 | 本 session 有任務仍在執行時，回合的 context 帶一行「查詢進行中」；使用者問起時要說還在查，且不得為同一個問題再啟動一次查詢。 | I |
+| REQ-CONV-010 | 併入背景結果的 `user` 回合：assistant 記錄的 `kind` 仍為 `user`，並帶 `report_ids`；該回合不發 `job.report`。`report_ids` 產生的索引 refs 與獨立報告回合相同（「你是在哪裡看到的」在下一回合追得到）。 | I |
 
 ## 工具與權限（TOOL）
 
@@ -57,7 +58,7 @@
 | --- | --- | --- |
 | REQ-JOB-001 | 任務有 id、標題、狀態；狀態只能 `queued → running → {done,failed,cancelled,orphaned}`，`waiting_permission` 可往返 `running`。 | U |
 | REQ-JOB-002 | 任務在背景執行，不阻塞對話回合；同時最多 `max_concurrent_jobs`（預設 3）。 | I |
-| REQ-JOB-003 | 每個任務恰好出現在一則報告中；同一報告可涵蓋多個同時完成的任務。 | I |
+| REQ-JOB-003 | 每個任務恰好被回報一次：一則合併報告，或併入一則使用者回合（ADR-0015）。同一報告可涵蓋多個同時完成的任務。 | I |
 | REQ-JOB-004 | 取消任務在 2 s 內停止執行，最終報告標明未完成並說明已產出什麼。 | I |
 | REQ-JOB-005 | 任務狀態變化即寫入 `jobs/<job_id>.json`；重啟後執行中的任務標記 `orphaned` 並回報一次，不得無聲消失。 | I |
 | REQ-JOB-006 | 任務失敗時以使用者語言報告原因與一個可行的下一步，不含堆疊或結束碼。 | I |
@@ -74,8 +75,9 @@
 | REQ-NARR-003 | 執行中除非權限請求或進度門檻，否則不發聲。 | U |
 | REQ-NARR-004 | 進度播報在 `progress_threshold_ms`（20 s）後首次，之後至少間隔 `progress_interval_ms`（60 s）；90 s 的任務最多三句。 | U |
 | REQ-NARR-005 | 播報文字由模板產生，經同一條朗讀佇列輸出；不得與最終答案重複。 | U |
-| REQ-NARR-006 | 使用者正在說話時，任何播報或報告排隊等待，不插話。 | H |
+| REQ-NARR-006 | 使用者正在擷取語句時（`input.state` 的 `capturing=true`），任何播報句與報告都不得開始播放或開始生成；語音前端在每一句開始播放之前檢查，核心不得在此期間開始 `report` 回合。釋放後 100 ms 內開始合成佇列中的第一句（首音延遲另計）。等待有 120 s 的防呆上限，超過即放行並記一次警告（狀態恢復後重新計）；等待中的句子遇到插話即丟棄，不得延後播出。 | H |
 | REQ-NARR-007 | `quiet_hours` 內不發聲，改寫入 outbox 並於下次啟動回報。 | I |
+| REQ-NARR-008 | 在使用者擷取語句期間完成的任務不另起 `report` 回合；下一則 `input.text` 併入該回合，使用者收到恰好一則回覆：先回答問題，再以一句講出結果（含來源與未確認項目）。等待上限 `report_hold_max_ms`（60 s）；到期或連線中斷即改排獨立報告回合，結果不得遺失。合併回合在任何文字產生之前被取消、以 `error` 結束、自己掛起（`suspended`）、或在排隊中被取消時，該任務回到待回報並另排報告回合；合併回合不寫 outbox。 | I |
 
 ## 記憶（MEM）
 
@@ -113,7 +115,7 @@
 | REQ-SUB-010 | 每次子代理執行（含逾時、失敗、`(no answer)`、工具全不可用）都寫入一筆 `.mind/reports/<report_id>.json`，欄位見 `architecture/data-model.md` §10。記錄由 runner 寫，不經模型。 | U |
 | REQ-SUB-011 | 報告回合的輸入含結論、來源、未解項目與「已讀取」統計（工具名與成功／失敗次數，不含 URL 或查詢字串）。`partial=true` 或 `unresolved` 非空時，使用者看到的回覆必須說明哪一項未確認；不得把推估講成事實。快速路徑（工具在 `ack_threshold_ms` 內完成）與掛起路徑使用同一個 renderer，模型不得看到原始 JSON。 | I |
 | REQ-SUB-012 | 子逐字稿的每筆工具記錄帶呼叫參數（`web.search` 的 `query`、`web.fetch` 的 `url`，各截 300 字元），使「實際讀了哪些頁面」可由檔案重建，不必讀稽核。 | U |
-| REQ-SUB-013 | 報告帶 `sources` 而最終回覆沒有提到任何一個來源名稱時，`agent` 在定稿前附加一個來源子句（中文「依子代理所述，來源：<名稱>。」／英文「According to the subagent, source: <name>.」）。只在報告回合 `reason=complete` 時附加；子句進入 `display_text`，並僅在聲音回合進入 `spoken_text`；名稱少於 2 字元時跳過；已提及任何名稱時不加；不含 URL。措辭必須標明是子代理宣稱，不是程式查證。 | I |
+| REQ-SUB-013 | 報告帶 `sources` 而最終回覆沒有提到任何一個來源名稱時，`agent` 在定稿前附加一個來源子句（中文「依子代理所述，來源：<名稱>。」／英文「According to the subagent, source: <name>.」）。只在 `reason=complete` 的報告回合，或帶背景結果的 `user` 回合（合併路徑，ADR-0015）時附加；子句進入 `display_text`，並僅在聲音回合進入 `spoken_text`；名稱少於 2 字元時跳過；已提及任何名稱時不加；不含 URL。措辭必須標明是子代理宣稱，不是程式查證。 | I |
 
 ## 語音（VOICE，P2）
 
@@ -133,6 +135,7 @@
 | REQ-VOICE-012 | 待播句子有上限（`speech_queue_max`，預設 8）；超過即丟棄新句並在播放排空時回報 `truncated`，不得無界堆積延遲。 | U |
 | REQ-VOICE-013 | AEC 的遠端參考與擷取同取樣率，時間軸代表麥克風接下來會聽到的內容；參考緩衝有上限且於播放排空或中斷時清空。 | U |
 | REQ-VOICE-014 | `door` 模式以 `barge_in_door`（校正量到的「自身回音 × 2」）為門檻，判定只用原始音框能量；播放中低於門檻的音框不得進入辨識，因此播放 10 分鐘不得自觸發插話，也不得把播報內容寫成使用者訊息。門檻缺值或非正數時回退 `half-duplex`。 | H |
+| REQ-VOICE-015 | 語音前端在擷取開始與結束各送一次 `input.state`（只送邊緣，重複值忽略）；對應的 `input.text`（若有）必先於 `capturing=false` 送出。三條沒有 `input.text` 的結束路徑（插話判定被拒、`pipeline.discard()`、串流結束或 Ctrl-C）同樣要送 `false`。核心回 `bad_request` 的情況不得使前端停止收音或停止送後續狀態。 | U |
 
 ## 系統（SYS）
 

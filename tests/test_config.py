@@ -120,3 +120,22 @@ def test_reports_unknown_key_is_rejected(tmp_path):
         config_module.load(write(tmp_path, body))
     assert exc.value.code == "ERR-CFG-003"
     assert exc.value.field == "reports.bogus"
+
+
+# T-CFG-10
+def test_report_hold_max_ms_zero_loads(tmp_path):
+    body = BASE.replace("progress_interval_ms = 300", "progress_interval_ms = 300\nreport_hold_max_ms = 0")
+    cfg = config_module.load(write(tmp_path, body))
+    assert cfg.narration.report_hold_max_ms == 0
+
+
+# T-CFG-11
+@pytest.mark.parametrize("value", ["-1", '"5000"'])
+def test_report_hold_max_ms_must_be_a_non_negative_integer(tmp_path, value):
+    body = BASE.replace(
+        "progress_interval_ms = 300", f"progress_interval_ms = 300\nreport_hold_max_ms = {value}"
+    )
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(write(tmp_path, body))
+    assert exc.value.code == "ERR-CFG-004"
+    assert exc.value.field == "narration.report_hold_max_ms"

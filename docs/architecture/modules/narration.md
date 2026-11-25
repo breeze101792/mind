@@ -102,8 +102,8 @@ def mark_reported(self, ids: list[str]) -> None
 | 任務 ≥ 門檻 | 恰好一句 `ack` |
 | 執行中未達進度門檻 | 靜默 |
 | `progress_threshold_ms` 到 | 一句 `progress`，之後每 `progress_interval_ms` 最多一句 |
-| 任務完成 | `report` 回合（模型措辭）；合併由 `agent` 負責，不在本模組 |
-| 使用者正在說話（P2） | 全部排隊 |
+| 任務完成 | `report` 回合（模型措辭），或在使用者說話時併入下一則回覆（ADR-0015）；合併由 `agent` 負責，不在本模組 |
+| 使用者正在說話（P2） | `ack`／`progress` 由前端的播放閘門排隊，核心照常送出句子；任務報告**不**排隊，延後到使用者下一次發話併入該回合（ADR-0015） |
 | `quiet_hours` | 只對**任務報告**入 outbox；`ack`、`progress` 直接丟棄（不入 outbox，避免無限成長） |
 | `/quiet on` | 只影響顯示，不入 outbox（使用者就在螢幕前） |
 | 連續 `progress` 近似重複（相似度 ≥ 0.9） | 丟棄後者；`ack`／`report` 不受此限，跨回合重複也要出聲 |
@@ -158,4 +158,4 @@ def mark_reported(self, ids: list[str]) -> None
 | `close_turn` 後不再產生句子 | 單元（延遲計時器） | T-NAR-06 |
 | 合併報告 | 整合 | T-NAR-07 |
 | quiet hours 只入報告 | 單元 | T-NAR-08 |
-| 使用者說話時排隊（P2） | 實機 | T-NAR-09 |
+| 使用者說話時不開播，結果併入下一則回覆 | 整合 ＋ 實機 | T-NAR-09、T-AGT-32、T-AGT-33 |

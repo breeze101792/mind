@@ -55,15 +55,18 @@ async def handle_connection(reader: StreamReader, writer: StreamWriter, ctx: Ser
 
 | 輸入 | 動作 |
 | --- | --- |
-| `input.text` | `agent.handle_input()` |
+| `input.text` | `agent.handle_input()`（先於同一次定稿的 `input.state{capturing:false}`；順序即語意，ADR-0015） |
+| `input.state` | `agent.note_input_state(session_id, capturing)`；驗證 `capturing` 是真正的 bool，否則回 `bad_request`；不帶 `id`、不回 `ack` |
 | `permission.answer` | `gateway.resolve_permission()` |
 | `turn.cancel` | `agent.cancel(session_id, turn_id)` |
 | `speech.report` | `agent.note_playback(session_id=…, turn_id=…, heard_chars=…, reason=…)`（可在該回合 `turn.end` 之後；見 ADR-0012） |
 | `job.cancel` | `jobs.cancel()` |
-| `session.new` / `session.resume` | 換 session（僅主控連線） |
+| `session.new` / `session.resume` | 換 session（僅主控連線）；換之前以 `capturing=false` 清掉舊 session 的擷取狀態 |
 | `ping` | 回 `pong` |
 
 分派表是**封閉集合**：未列出的 `type` 回 `error(bad_request)`。新增指令需改此表與 `contracts/schemas.md`。
+
+連線結束時（`finally`）必須以 `capturing=false` 呼叫一次 `note_input_state()`：前端崩潰或斷線不會送 `false`，而被扣住的報告不能跟著一起消失。同一條路徑也是 `input.state` 唯一的釋放保證，`report_hold_max_ms` 只是第二道保險。
 
 連線生命週期同時是**前端存在狀態**的來源：連上時 `publish(frontend.state, connected=n)`，斷線時同樣發布。`agent` 與 `narration` 據此決定報告要送前端還是進 outbox。daemon 不判斷「該不該播」，只提供事實。
 

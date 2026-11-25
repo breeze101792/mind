@@ -44,6 +44,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "progress_threshold_ms",
         "progress_interval_ms",
         "report_coalesce_ms",
+        "report_hold_max_ms",
         "quiet_hours",
     },
     "permissions": {"default", "timeout_text_ms", "timeout_voice_ms", "reask_max_per_turn", "rules"},
@@ -136,6 +137,7 @@ class NarrationConfig:
     progress_threshold_ms: int = 20000
     progress_interval_ms: int = 60000
     report_coalesce_ms: int = 1500
+    report_hold_max_ms: int = 60000
     quiet_hours: tuple[str, ...] = ()
 
 
@@ -489,6 +491,9 @@ def load(path: Path | None = None) -> Config:
         progress_threshold_ms=_int(narration.get("progress_threshold_ms", 20000), "narration.progress_threshold_ms"),
         progress_interval_ms=_int(narration.get("progress_interval_ms", 60000), "narration.progress_interval_ms"),
         report_coalesce_ms=_int(narration.get("report_coalesce_ms", 1500), "narration.report_coalesce_ms"),
+        report_hold_max_ms=_int(
+            narration.get("report_hold_max_ms", 60000), "narration.report_hold_max_ms"
+        ),
         quiet_hours=tuple(narration.get("quiet_hours", [])),
     )
     _require(
@@ -496,6 +501,12 @@ def load(path: Path | None = None) -> Config:
         "ERR-CFG-004",
         "narration",
         "expected 1 <= ack < progress < interval",
+    )
+    _require(
+        narration_cfg.report_hold_max_ms >= 0,
+        "ERR-CFG-004",
+        "narration.report_hold_max_ms",
+        "expected >= 0",
     )
 
     tools_cfg = ToolsConfig(

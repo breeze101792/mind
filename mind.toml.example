@@ -18,6 +18,7 @@ ack_threshold_ms = 800
 progress_threshold_ms = 20000
 progress_interval_ms = 60000
 report_coalesce_ms = 1500
+report_hold_max_ms = 60000       # wait this long for the user to stop talking before merging
 quiet_hours = []
 
 [permissions]

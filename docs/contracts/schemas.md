@@ -25,6 +25,24 @@
 {"type":"input.text","id":"c-01","text":"幫我看一下 /tmp 有什麼","source":"cli"}
 ```
 
+### `input.state`
+
+```json
+{"type":"input.state","capturing":true}
+```
+
+宣告這個 session 的使用者是否正在說話（正在擷取一個語句）。只有語音前端會送；`cli` 從不送，核心視為 `false`。
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `capturing` | bool | `true`＝已開始擷取、尚未定稿；`false`＝沒有進行中的語句 |
+
+- 只送**邊緣**：`false → true` 與 `true → false` 各一次；重複值忽略。開場不必送 `false`。
+- 不帶 `id`，不回 `ack`；欄位缺漏或非 bool 回 `error{code:"bad_request"}`。
+- 狀態屬於連線綁定的 `session_id`。`session.new` 之後回到 `false`。
+- **順序**：`input.text`（若有）必先於對應的 `capturing=false`。同連線內 NDJSON 保序，因此核心處理 `input.text` 時一定還看到 `capturing=true`，可以安全地把待回報的任務併入該回合。
+- 核心不得假設它一定會來：連線中斷即視為 `false`；超過 `narration.report_hold_max_ms` 未見 `false` 也視為釋放（ADR-0015）。
+
 ### `permission.answer`
 
 ```json
@@ -124,6 +142,8 @@
 
 `narration` 與 `job.report` 分開，是因為前者是模板產生、不經模型；後者是真正的模型回合，有自己的 `turn_id` 與記憶紀錄。
 
+**合併路徑沒有 `job.report`。** 任務在使用者說話期間完成時，結果併入下一個 `user` 回合（ADR-0015）：該回合的事件只有 `turn.start`／`assistant.delta`／`assistant.end`／`turn.end`，`assistant.end.display_text` 同時含答案與結果。消費者不得以 `job.report` 的出現次數推斷任務數，也不得在合併回合另外期待一個報告事件。
+
 ### 語音（P2，先定義不實作）
 
 | `type` | 用途 | 主要欄位 |
@@ -133,6 +153,8 @@
 | `asr.final` | 定稿，觸發回合 | `text`、`confidence` |
 
 `audio.state`、`asr.partial`、`asr.final` 目前**沒有 producer**：語音前端直接把定稿文字以 `input.text` 送入，partials 只在本機顯示（`modules/audio-pipeline.md` 的實作狀態）。這三個型別保留給後續實作，不得假設它們已在傳輸中。
+
+反方向上唯一實作的語音訊息是 `input.state`（§1）：它描述「使用者是否正在說話」，不是完整的音訊狀態機，因此不由 `audio.state` 取代。前端仍然自行決定何時開麥、何時播放；核心只拿到一個布林值。
 
 ## 3. 設定檔 `./mind.toml`
 
@@ -157,6 +179,7 @@ ack_threshold_ms = 800
 progress_threshold_ms = 20000
 progress_interval_ms = 60000
 report_coalesce_ms = 1500
+report_hold_max_ms = 60000      # 等待使用者講完以合併結果的上限；到期改排獨立報告回合
 
 [permissions]
 default = "deny"
@@ -229,7 +252,7 @@ quiet_hours = ["23:00-08:00"]    # 由 narration 讀取（不只語音使用）
 2. `tool.call` 必有對應 `tool.result`（失敗亦然），`call_id` 相同。
 3. `permission.request` 必有對應 `permission.resolved`，即使逾時。
 4. `job.update` 的 `state` 只能前進：`queued → running → {done,failed,cancelled}`；`waiting_permission` 可由 `running` 進入並回到 `running`。
-5. 每個 `job_id` 恰好出現在一則 `job.report` 的 `job_ids` 中。
+5. 每個未被 `wait()` 認領的 `job_id` 恰好被回報一次：一則 `job.report` 的 `job_ids`，或一則合併了它的回合（該回合發 `assistant.end` 而非 `job.report`，其 assistant 記錄帶 `report_ids`，ADR-0015）。
 6. 任何 `narration` 都必須同時出現在該回合的 `spoken_text` 中；反之不成立（最終答案不必是 narration）。
 7. `turn.end.reason` 必為五者之一，且 `interrupted` 僅在 `turn.cancel` 或插話後出現。
 8. 所有 `permission.*` 事件帶 `session_id`，只送給綁定該 session 的連線；重連後仍可回答。

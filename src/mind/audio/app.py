@@ -428,6 +428,10 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     interrupt = threading.Event()
     # A tentative barge-in: the player stops writing, everything else stays.
     pause = threading.Event()
+    # Set while an utterance is in progress. The speak thread holds every new
+    # sentence until it clears; the capture thread owns the edges (ADR-0015).
+    capture_active = threading.Event()
+    utterance_active = [False]
     aec_fault = threading.Event()
     active_turn: list[str | None] = [None]
     reference = ReferenceBuffer(cfg.audio.sample_rate) if cfg.audio.aec else None
@@ -458,6 +462,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             aec_fault,
             aec,
             pause,
+            capture_active,
         ),
         daemon=True,
     ).start()
@@ -490,6 +495,25 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
         end_silence_ms=cfg.audio.end_silence_ms,
         vad_threshold=cfg.audio.vad_threshold,
     )
+    # `pipeline.capturing` is an utterance edge only in continuous: ptt primes it
+    # from construction and again after every finalise, and the key edges that
+    # would delimit a ptt utterance are not read here yet.
+    continuous = cfg.audio.trigger == "continuous"
+
+    def _sync_capture_state(capturing: bool) -> None:
+        """Tell the daemon an utterance started or ended; a repeat is not sent."""
+        if capturing == utterance_active[0]:
+            return
+        utterance_active[0] = capturing
+        if capturing:
+            capture_active.set()
+        else:
+            capture_active.clear()
+        try:
+            connection.sendall((json.dumps({"type": "input.state", "capturing": capturing}) + "\n").encode())
+        except OSError:
+            return
+
     if wav is not None:
         stream = wav_frames(wav, vad.frame_samples, realtime=False, rate=cfg.audio.sample_rate)
     else:
@@ -514,8 +538,11 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 _dbg("first frame captured")
                 ready = True
             # This thread is the only one that writes the socket, so it is also
-            # the only one that sends speech.report.
+            # the only one that sends speech.report and input.state.
             _emit_reports(connection, ledger, idle)
+            # Before every branch that can `continue`: the half-duplex drop and
+            # the door gate below would otherwise miss the frame.
+            _sync_capture_state(pipeline.capturing if continuous else False)
             if aec_fault.is_set() and aec is not None:
                 _warn(f"{ERR_AUD_007} the reference signal is unusable; half-duplex for this session")
                 aec = None
@@ -629,6 +656,9 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             utter = pipeline.finish()
             if utter.text:
                 _send_input(connection, utter)
+        # `input.text` for a finalised utterance has already gone out: the
+        # release is sent only now, so the daemon sees the text first.
+        _sync_capture_state(False)
         if wav is not None:
             finished.wait(timeout=cfg.llm.request_timeout_ms / 1000)
             _drain(speech, idle, timeout_s=DRAIN_TIMEOUT_S)
@@ -640,8 +670,11 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             utter = pipeline.finish()
             if utter.text:
                 _send_input(connection, utter)
+        _sync_capture_state(False)
     finally:
         stop.set()
+        # The loop can also end mid-utterance; the release must still go out.
+        _sync_capture_state(False)
         connection.close()
         # The reader is the only thread that opens a streamed answer line;
         # joining it makes terminal.close() the last writer.
@@ -761,6 +794,9 @@ WATCHDOG_TICK_S = 0.05
 DRAIN_TIMEOUT_S = 90.0
 DRAIN_POLL_S = 0.1
 READER_JOIN_S = 1.0
+# A failsafe, not a product knob: the core gives up merging after 60 s, the
+# frontend gives up silence last.
+CAPTURE_HOLD_MAX_S = 120.0
 HALF_DUPLEX_MODE = "half-duplex"
 BARGE_IN_AEC = "aec"
 BARGE_IN_DOOR = "door"
@@ -1579,6 +1615,7 @@ def _speak_loop(
     aec_fault: threading.Event | None = None,
     aec: EchoCanceller | None = None,
     pause: threading.Event | None = None,
+    capture_active: threading.Event | None = None,
 ) -> None:
     from .wavfile import write_wav
 
@@ -1590,6 +1627,7 @@ def _speak_loop(
     _dbg(f"tts warmed up in {time.monotonic()-started_at:.2f}s")
     index = 0
     players = _SpeakerSlot()
+    warned_capture_hold = False
     gate = (
         PlaybackGate(far_active, margin_s=cfg.audio.playback_margin_ms / 1000)
         if far_active is not None
@@ -1671,6 +1709,33 @@ def _speak_loop(
             idle.set()
             continue
         idle.clear()
+        # Never start a new sentence while the user is speaking: it would cut
+        # the half-sentence the VAD is listening to (ADR-0015). An item that is
+        # already playing is a barge-in and is not held.
+        if capture_active is not None and capture_active.is_set():
+            held_at = time.monotonic()
+            while capture_active.is_set() and not cancel.is_set() and not stop.is_set():
+                if time.monotonic() - held_at >= CAPTURE_HOLD_MAX_S:
+                    # The capture side may have lost the edge. Silence is the
+                    # cheaper failure here only up to a point, so speak anyway.
+                    if not warned_capture_hold:
+                        _warn(f"still capturing after {CAPTURE_HOLD_MAX_S:.0f}s; speaking anyway")
+                        warned_capture_hold = True
+                    break
+                time.sleep(WATCHDOG_TICK_S)
+            if not capture_active.is_set():
+                # Recovered: a later stuck episode deserves its own warning.
+                warned_capture_hold = False
+            if cancel.is_set():
+                # This item is out of the queue already, so `_handle_interrupt()`
+                # cannot reach it; dropping it here keeps a stale sentence from
+                # playing after the interruption.
+                stop_playback()
+                if speech.empty():
+                    idle.set()
+                continue
+            if stop.is_set():
+                break
         queued_at = time.monotonic()
         ended_at: float | None = None
         # Only a display sentence defines a cut point, but every item names the

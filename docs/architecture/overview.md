@@ -105,7 +105,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 
 1. 逾時後任務已存在（步驟 6），`agent` 回到 IDLE，任務狀態每次變化寫 journal 並發 `job.update`。
 2. 20 s 未完成 → `narration.progress()` 一句；之後每 60 s 最多一句。
-3. 完成 → `jobs.on_finished()` → `agent.begin_report(job_id)` 排入回合佇列。
+3. 完成 → `jobs.on_finished()` → `agent.job_finished(job)`；`report_coalesce_ms` 到期後排入 **一個** `report` 回合。若使用者正在說話（`input.state.capturing`），先不排：留在 `pending_reports`，下一則 `input.text` 把它併進同一個回合（ADR-0015）。
 4. `report` 回合：把結構化結果（結論／來源／未確認／已讀取）注入，由模型措辭 → `job.report`（可合併多個任務）。
 5. 若無前端連線或處於 `quiet_hours` → 報告仍寫入 session，並由 `narration` 寫入 outbox。
 6. 子代理的另一份輸出是報告記錄（`.mind/reports/`）：它進索引但不進自動檢索，只在模型主動 `memory.search`／`memory.show` 時出現（ADR-0011）。
@@ -128,7 +128,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 | # | 問題 | 機制 |
 | --- | --- | --- |
 | 1 | 確認語與結果競態（講了「我查一下」又講一次） | 每個（回合，工具）只 arm 一次；narration 去重；單一佇列消費者 |
-| 2 | 任務結果遺失 | job 狀態含 `delivered`；報告先寫 session 再送前端；重啟掃 journal 補報 |
+| 2 | 任務結果遺失 | job 狀態含 `delivered`；報告先寫 session 再送前端；重啟掃 journal 補報**仍在執行**的任務。已 `done` 但尚未回報的批次只存在記憶體，重啟即失去播報（記錄與索引仍在，可檢索）——等待使用者說完會把這個窗口從 1.5 s 放大到 60 s，見 ADR-0015 |
 | 3 | 重複朗讀（工具續答後模型重講） | 回饋給模型的是定稿的 `spoken_text`，不是原始 delta；相鄰近重複句去重 |
 | 4 | context 漂移（自以為講過別的、把截斷結果當完整） | `spoken_text` 帶切斷標記；截斷結果帶明確註記；記憶版本化 |
 | 5 | 插話撞上已執行的工具 | 每個呼叫帶 `turn_id`；死回合的遲到結果丟棄但記錄副作用，並告知使用者實際執行了什麼 |

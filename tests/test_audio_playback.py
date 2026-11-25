@@ -273,6 +273,7 @@ class SpeakRig:
         reference=None,
         margin_ms: int = 200,
         interrupt: threading.Event | None = None,
+        capture_active: threading.Event | None = None,
         player_hook=None,
     ) -> None:
         self.players: list[FakePlayer] = []
@@ -313,6 +314,7 @@ class SpeakRig:
                 "interrupt": self.interrupt,
                 "active_turn": self.active_turn,
                 "ledger": self.ledger,
+                "capture_active": capture_active,
             },
             daemon=True,
         )

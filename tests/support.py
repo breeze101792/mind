@@ -36,7 +36,7 @@ async def gateway_stack(cfg, server):
 
 
 @asynccontextmanager
-async def agent_stack(cfg, server, scripts=None, provider=None):
+async def agent_stack(cfg, server, scripts=None, provider=None, frontends=None):
     bus = EventBus()
     memory = Memory(cfg)
     memory.ensure_layout()
@@ -53,7 +53,7 @@ async def agent_stack(cfg, server, scripts=None, provider=None):
             jobs,
             narration,
             memory,
-            frontends=lambda: 1,
+            frontends=frontends or (lambda: 1),
         )
         await agent.start()
         narration_task = asyncio.create_task(narration.run())

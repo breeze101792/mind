@@ -1,6 +1,6 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1 已實作；P2 進行中；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-25
+狀態：draft（P1、P1.1 已實作；P2 進行中，ADR-0015 已實作、PTT 邊緣未接；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-25
 
 ## 這是什麼
 
@@ -22,12 +22,12 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 101 條可驗證需求。
+2. `requirements/requirements.md` — 104 條可驗證需求。
 3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
 6. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-7. `testing/` — 策略、242 個測試案例（278 個測試函式）、追溯矩陣。
+7. `testing/` — 策略、308 個測試案例、追溯矩陣。
 8. `operations/` — 建置、佈署、依賴與授權。
 9. `architecture/decisions/` — 十一個決策與被否決的替代方案。
 10. `research/` — 語音與 MCP 的事實查證（含來源）。
@@ -37,7 +37,7 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 101 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
+| REQ | `requirements/requirements.md` | 104 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
 | — | `requirements/flows.md` | F-01～F-12 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
@@ -70,11 +70,12 @@
 | ADR-0012 | `architecture/decisions/ADR-0012-playback-cut-report.md` | 播放切點由前端回報位置，文字仍由核心定稿 | accepted |
 | ADR-0013 | `architecture/decisions/ADR-0013-door-barge-in.md` | `door` 模式：門檻取自自身回音，判定用原始音框，低於門檻不進辨識 | accepted |
 | ADR-0014 | `architecture/decisions/ADR-0014-pause-then-resume.md` | 插話先暫停（停止寫入）再確認或恢復；播放管線縮到 4 KiB | accepted |
+| ADR-0015 | `architecture/decisions/ADR-0015-hold-report-until-you-stop.md` | 使用者說話時不出聲；背景結果併入下一句的回答 | accepted |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 282 個測試案例（含 12 個需真模型的對話案例） | draft |
+| T | `testing/cases.md` | 308 個測試案例（含 12 個需真模型的對話案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -115,9 +116,10 @@
 
 - 設計文件完成。
 - 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
-- P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、TTS（Kokoro／Edge／GPT-SoVITS）、麥克風／喇叭前端與 AEC；**插話的機制尚未實作**（見下條）。
-- 插話的四項設計已完成、待實作：切點回報（ADR-0012、`speech.report`、`playback` 記錄）、可搶佔播放（20 ms 切片）、待播佇列上限、AEC 參考重採樣。四項的契約在 `architecture/modules/audio-pipeline.md`、`agent-loop.md`、`contracts/schemas.md`；驗證案例 T-AUD-11～26、T-CONV-10～12、T-AGT-28～30。
+- P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、TTS（Kokoro／Edge／GPT-SoVITS）、麥克風／喇叭前端與 AEC；**插話的機制已實作**（見下條）。
+- 插話的四項設計已實作：切點回報（ADR-0012、`speech.report`、`playback` 記錄）、可搶佔播放（20 ms 切片）、待播佇列上限、AEC 參考重採樣。四項的契約在 `architecture/modules/audio-pipeline.md`、`agent-loop.md`、`contracts/schemas.md`；驗證案例 T-AUD-11～26、T-CONV-10～12、T-AGT-28～30。
 - AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間真人語句僅 1.5–1.7 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式（`half-duplex`／`aec`／`door`，ADR-0013）；`door` 已實作，門檻是第 2 步量到的自身回音 × 2，實機 10 分鐘觀察尚未執行。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
+- ADR-0015 已定案、**未實作**：`input.state`（前端→daemon 的擷取狀態）、播放執行緒的擷取閘門、核心在擷取期間不排 `report` 回合、下一則 `input.text` 併入待回報的任務。驗證案例 T-AGT-32～38、T-AUD-55～57、T-DMN-07～08、T-CFG-10；`mind.toml.example` 需同步 `narration.report_hold_max_ms`。
 - 顯示層已實作：`audio/display.py`（MOD-0011「顯示層」，T-AUD-38～43、45 主機通過，T-AUD-44 實機未執行）。partial 只印新增的字，一句話佔一個段落；回答與 partial 不會互相插入；沒有游標控制。`frontends/cli.py` 的流式輸出不在此輪。
 - 未解問題：`requirements.md` 的 OPEN-1～OPEN-3（說話者辨識、中文 TTS、記憶漂移）與 OPEN-5（來源可被捏造，`sources`／`fetched` 已分開存放，尚無自動比對）。
 - P1.3（報告引註與回溯查詢）已實作：footer 解析、`.mind/reports/`、`memory.search`／`memory.show`、報告 renderer 與來源子句；210 個測試通過（`test_tts_edge.py` 需要 ffmpeg，本機未安裝）。`mind.toml` 已加 `[reports]` 與兩個工具權限，**daemon 需重啟**才生效。
@@ -141,6 +143,7 @@
 | 2026-11-25 | 語音中斷的 stderr 噪音：`tts_edge.stream` 接管 ffmpeg 的 stderr，取消造成的 `Broken pipe` 永不印；真正的解碼失敗只在 `--debug` 印一行。`edge_tts` 的非同步產生器改在自己的事件迴圈內 `aclose()` 修掉洩漏，並在一般模式過濾 `Unclosed client session` 與 `Task was destroyed but it is pending` 這兩則（只濾這兩個字串，其他 asyncio 錯誤照常）。
 | 2026-11-25 | ADR-0013：`door` 模式（`barge_in` 第三個值）。門檻 `barge_in_door = speech_level_rms × 2`，判定用原始音框、不用殘餘（本機 ERLE 0.6–1.7 dB，殘餘比值恆真）；低於門檻的音框不進辨識，否則等於把自己的句子錄成使用者的。`transcript` 移除（從來沒有行為）；6–15 dB 這一帶改落 `door`。REQ-VOICE-011 收斂為 `aec` 專屬，新增 REQ-VOICE-014；案例 T-AUD-30～33。 |
 | 2026-11-25 | 校正拆成三個可獨立執行的步驟（`mind-audio calibrate [1-3\|名稱]`），只覆蓋該步量到的欄位；衍生值（`echo_path`、`vad_threshold`、`barge_in`）只在相關量測這次跑過時重算，避免過期 ERLE 把人工判定的 `half-duplex` 改回 `aec`。第 2 步多印 `barge-in door`＝原始回音 + 6 dB，也就是使用者要壓過才能插話的音量；用原始回音而非 AEC 殘餘，避免不穩定的 ERLE 進入門檻。`calibration.toml` 格式不變。 |
+| 2026-11-25 | ADR-0015：使用者說話時不出聲，背景結果併入下一句回答。前端新增 `input.state`（擷取狀態，`input.text` 必先於 `capturing=false`）；播放執行緒在擷取期間不開播；核心在擷取期間不排 `report` 回合，下一則 `input.text` 收養整批任務、同一則回覆先答問題再講結果；等待上限 `report_hold_max_ms`（60 s）到期則降級為獨立報告回合。合併回合不發 `job.report`、不寫 outbox、`kind=user` 帶 `report_ids`；來源子句改以 `job_ids` 而非 `kind` 為條件。需求 101→104，案例總數 308（T-AGT-32～48、T-AUD-55～59、T-DMN-07～10、T-CFG-10～11）；主機測試 372 通過、25 個實模型案例未執行。 |
 | 2026-11-25 | 顯示層：`audio/display.py` 的契約（`line`／`chunk`／`end`／`stream`／`streaming_partial`／`close`）寫進 MOD-0011。partial 只印新增的字，一句話佔一個段落；回答串流中 partial 讓位；不做游標控制。刪除 `CLEAR_LINE`、`PARTIAL_LINE_OPEN` 與寬度感知的 `live()`。案例 274→282（T-AUD-38～45）。起因是終端太窄時提示行殘字、partial 整段重印。 |
 
 ## 已知的設計債
@@ -152,4 +155,5 @@
 5. 檢索排序：問句回聲已降權，但同義改寫仍可能排在答案前（OPEN-6）。
 6. 報告記錄永久成長：每次 spawn 一筆，單筆 <16 KB；尚無保留期限（與 session 同步刪除的介面也還沒做）。
 7. context 裁切未實作（`context_budget_tokens` 沒有消費者）：`memory.show` 與多次工具呼叫的總量目前只靠單次上限約束，一回合 8 次 `show` 可達約 200 KB。ADR-0011 的報告回合依賴這個裁切。
-8. 載荷預算不一致：`memory` 的 `PAYLOAD_BUDGET_BYTES` 由 `result_max_bytes` 推導，`websearch` 仍是寫死的 24576（MOD-0014）。把 `result_max_bytes` 調到 24576 以下時，`websearch` 會退回 gateway 的裁切。
+8. `_frontends()` 是全域連線數，不是「這個 session 有沒有人聽」：前端重啟會換 session，舊 session 尚未回報的批次因此不會進 outbox。ADR-0015 的等待上限把這個窗口放大，但成因在既有判斷。
+9. 載荷預算不一致：`memory` 的 `PAYLOAD_BUDGET_BYTES` 由 `result_max_bytes` 推導，`websearch` 仍是寫死的 24576（MOD-0014）。把 `result_max_bytes` 調到 24576 以下時，`websearch` 會退回 gateway 的裁切。

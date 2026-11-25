@@ -134,11 +134,11 @@ queued ──► running ──► done
   └──────────► cancelled / orphaned
 ```
 
-`delivered` 是 `done` 之後的獨立旗標，在報告回合寫入 session 後設定。`frontend` 記下發起任務的前端（`voice`／`cli`）；報告回合用它決定措辭長度，並決定 `spoken_text` 是否等於報告文字。
+`delivered` 是 `done` 之後的獨立旗標，在報告回合**或併入使用者回合**之後設定（ADR-0015）；目前沒有讀者，判準是 `job.report` 或合併回合的 `assistant.end`，不是這個旗標。`frontend` 記下發起任務的前端（`voice`／`cli`）；報告回合用它決定措辭長度，並決定 `spoken_text` 是否等於報告文字；合併回合取使用者那一側的前端。
 
 ## INVARIANTS
 
-1. 每個 `job_id` **恰好出現在一則報告中**（報告可合併多個任務）。
+1. 每個 `job_id` **恰好被回報一次**：一則合併報告，或併入一則使用者回合（ADR-0015）。
 2. 狀態只能沿上圖前進；`orphaned` 只能由 `recover` 產生。
 3. `waiting_permission` 不計入執行時間，但計入牆鐘時間（供進度播報）。
 4. journal 在**每次狀態變化**後寫入並 `fsync`。
@@ -173,7 +173,7 @@ queued ──► running ──► done
 | --- | --- | --- |
 | 狀態機不得跳躍 | 單元 | T-JOB-01 |
 | `wait` 逾時任務續跑 | 整合 | T-JOB-02 |
-| 一任務恰好出現在一則報告 | 整合（含合併） | T-JOB-03 |
+| 一任務恰好被回報一次（獨立報告或併入使用者回合） | 整合（含合併） | T-JOB-03、T-AGT-33、T-AGT-35 |
 | 取消 2 s 內停止 | 整合 | T-JOB-04 |
 | 取消會收掉等待中的權限詢問 | 整合 | T-JOB-05 |
 | journal 重啟後標 orphaned | 整合 | T-JOB-06 |

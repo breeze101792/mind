@@ -127,6 +127,9 @@ async def handle_connection(
         pass
     finally:
         if connection is not None:
+            # A frontend that dies mid-utterance never sends `capturing=false`;
+            # a held report must not wait for the hold cap because of it.
+            services.agent.note_input_state(session_id=connection.session_id, capturing=False)
             services.bus.unsubscribe(connection.subscription) if connection.subscription else None
             services.gateway.broker.cancel_pending_for_session(connection.session_id)
             services.connections.pop(connection.conn_id, None)
@@ -167,6 +170,15 @@ async def _dispatch(services: Services, connection: Connection, raw: bytes) -> N
             text=message.get("text", ""), source=connection.frontend, session_id=connection.session_id
         )
         _write(connection.writer, {"type": "ack", "id": request_id, "turn_id": turn_id})
+    elif kind == "input.state":
+        capturing = message.get("capturing")
+        if not isinstance(capturing, bool):
+            _write(
+                connection.writer,
+                {"type": "error", "code": "bad_request", "message": "input.state needs a boolean capturing"},
+            )
+            return
+        services.agent.note_input_state(session_id=connection.session_id, capturing=capturing)
     elif kind == "permission.answer":
         ok = services.gateway.broker.resolve(
             message.get("request_id", ""), message.get("decision", "deny"), session_id=connection.session_id
@@ -179,6 +191,7 @@ async def _dispatch(services: Services, connection: Connection, raw: bytes) -> N
     elif kind == "job.cancel":
         await services.jobs.cancel(message.get("job_id", ""), reason="user")
     elif kind == "session.new":
+        services.agent.note_input_state(session_id=connection.session_id, capturing=False)
         previous = connection.subscription
         connection.session_id = new_id()
         connection.subscription = services.bus.subscribe(connection.session_id)

@@ -55,7 +55,7 @@
 | `interrupted` | bool | 回合在思考階段被取消（不是播放被插話，後者見 `playback`） |
 | `spoken_chars` | int | `spoken_text` 的字元數；不是「使用者聽到的字數」 |
 | `tool_calls` | int | 本回合工具呼叫次數 |
-| `report_ids` | string[]? | 僅 `kind=report`：本回合所依據的報告記錄 id；讓「你是在哪裡看到的」可由記錄追到來源 |
+| `report_ids` | string[]? | `kind=report` 的回合，或併入背景結果的 `kind=user` 回合（ADR-0015）：本回合所依據的報告記錄 id；讓「你是在哪裡看到的」可由記錄追到來源 |
 
 **tool**
 

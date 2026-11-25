@@ -2,7 +2,7 @@
 
 **用途**：語音的輸入與輸出。擷取、AEC、VAD、ASR、TTS，並提供三種觸發模式。
 **不得做**：不做對話邏輯；不決定播報內容（只播放 narration 給的句子）；不呼叫工具；不寫 session（由核心寫）。
-**依賴方向**：與核心以 UDS + NDJSON 通訊；只 import `core.config`（讀設定），不 import 其他 core 模組。收 `input.text`、`narration`、`job.report`、`assistant.delta`、`turn.start`、`turn.end`；送 `turn.cancel`、`speech.report`。
+**依賴方向**：與核心以 UDS + NDJSON 通訊；只 import `core.config`（讀設定），不 import 其他 core 模組。收 `input.text`、`narration`、`job.report`、`assistant.delta`、`turn.start`、`turn.end`；送 `turn.cancel`、`speech.report`、`input.state`。
 **擁有的狀態**：音訊裝置、環形緩衝、模型常駐記憶體、播放佇列。生命週期 = 獨立行程。
 **可見性**：行程邊界。
 
@@ -34,6 +34,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 訊息 | 方向 | 觸發 |
 | --- | --- | --- |
 | `input.text` | audio → core | 端點定稿（`source=voice`） |
+| `input.state` | audio → core | 擷取開始（`capturing=true`）與定稿、丟棄或中斷後（`false`）各一次；只送邊緣 |
 | `turn.cancel` | audio → core | 插話成立且該回合仍在執行 |
 | `speech.report` | audio → core | 播放被插話切斷、被佇列上限截斷，或正常播完（`complete` 可省略） |
 | `narration` | core → audio | 一句要播的文字（含 `speakable`） |
@@ -41,7 +42,11 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | `job.report` | core → audio | 任務報告，整段朗讀 |
 | `turn.start` / `turn.end` | core → audio | 回合邊界，前端用來判斷「現在播的是哪個回合」 |
 
-未實作、不得假設存在的訊息：`audio.state`、`asr.partial`、`asr.final`。partials 只在本機 stderr 顯示（`--debug`）。
+未實作、不得假設存在的訊息：`audio.state`、`asr.partial`、`asr.final`。partials 只在本機 stderr 顯示（`--debug`）。`input.state` 是唯一實作的反向語音訊息，它只有一個布林值，不是完整的音訊狀態機。
+
+`input.state` 由擷取執行緒送（唯一寫 socket 的執行緒），位置與 `_emit_reports()` 相鄰，而且必須在**任何會 `continue` 的分支之前**（半雙工丟棄、`door` 的低能量音框都會提早跳過本幀）：每一幀比對「語句是否進行中」與上次送出的值，不同才寫一行。離開迴圈時（`finally`，含 `pipeline.finish()` 之後與 Ctrl-C）再送一次 `false`。這保證 `input.text` 一定在 `capturing=false` 之前——`_send_input()` 在同一幀的更早位置，而語句在定稿當下已經結束（`pipeline.finish()`，`audio/pipeline.py:145`）。
+
+「語句是否進行中」是一個獨立的格子（`utterance_active`），由觸發層填：`continuous` 是 VAD 起點到定稿／丟棄，`ptt` 是按下到放開。**不得化簡成 `pipeline.capturing`**：PTT 模式建構時它就是 `true`，定稿後又回到 `true`（`audio/pipeline.py:44,142`），照抄會讓閘門永遠關著。目前 `_session()` 只實作 `continuous`；接 PTT 時必須補按鍵的兩個邊緣。
 
 ## 模型選型（依 `research/voice-agent-cpu-zh-en.md`）
 
@@ -75,6 +80,8 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 7. 待播句子的佇列有上限；超過時丟棄**新**句子並回報截斷，不得無界堆積延遲。
 8. 切點只以 `speech.report` 回報；前端不改寫 `spoken_text`，也不自行決定記什麼（ADR-0012）。
 9. 音訊行程崩潰時，核心必須在 5 s 內偵測並降級為純文字，不阻塞回合（**未實作**，見實作狀態）。
+10. 語句進行中不得開始播放任何一個新句子；已開始播放的句子不受此限，它屬於插話（ADR-0014、ADR-0015）。等待中的項目遇到 `cancel` 即丟棄，不得延後播出；等待有 120 s 的防呆上限。
+11. `input.state` 只送邊緣值；對應的 `input.text`（若有）必先於 `capturing=false` 送出。順序由「擷取執行緒是唯一寫 socket 者」與「狀態在本幀所有 `continue` 之前比對」保證。
 
 ## 資源與延遲預算（CPU 參考機）
 
@@ -108,6 +115,22 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 **`interrupt` 只有一個清除者：`_handle_interrupt()`。** 沒有「閒置時順手清掉」的第二條路徑——那會把證據丟掉，回報就永遠不會發生。旗標在下一次 50 ms 週期被處理，因此「插話後沒有任何句子待播」也一定能回報。
 
 300 ms 的預算分配：最多 50 ms 偵測 + 20 ms 切片 + `aplay` 終止（實測 < 100 ms）+ 排程抖動。超過就是 bug，不是調校問題。
+
+## 說話中不開播（ADR-0015）
+
+播放執行緒在**開始一個待播句子之前**檢查一個 `threading.Event`（由擷取執行緒在語句開始與結束時設定／清除，值來自觸發層的 `utterance_active`，不是 `pipeline.capturing`）。成立就等，不合成、不寫入。
+
+| 決定 | 內容 |
+| --- | --- |
+| 位置 | `_speak_loop()` 取到項目、`idle.clear()` 之後，TTS 合成之前。放在 `speech.get()` 之前會讓 `idle` 一直為真，開麥提示會在還有句子待播時出現 |
+| 等待方式 | `while speaking.is_set() and not stop.is_set()`：每 `WATCHDOG_TICK_S`（50 ms）檢查一次。若 `cancel` 成立：先 `stop_playback()`（唯一清除者不變），**再丟棄手上這一項**並回到取佇列。已經拿出來的那一項不在 `speech` 佇列裡，`_handle_interrupt()` 清不到它；不丟就會在插話後播出舊報告 |
+| 不等的地方 | 已經在播放的句子不等。句子播到一半使用者開口是插話，走 ADR-0014 的暫停／確認／恢復 |
+| 佇列 | 不動。等待期間照樣收句，超過 `speech_queue_max` 仍丟新句並回報 `truncated`；被扣住的回合 `heard_chars` 為 0，因為一句都沒寫進播放器 |
+| 釋放延遲 | ≤100 ms（兩個 tick）**到開始合成**，不是到出聲；首音另有 TTS 預算（300–700 ms）。REQ-NARR-006 量的是前者 |
+| 上限 | `CAPTURE_HOLD_MAX_S`（120 s，程式常數）：超過即視為擷取狀態卡住，放行、記一次警告；狀態恢復後重新計，下一次卡住會再記一次。前端的耐心比核心的合併上限（60 s）長，因為「沉默」比「打斷」更難察覺；這個上限只是防呆，不是產品旋鈕 |
+| 為何不只靠核心 | `ack`／`progress` 由核心的 narration 佇列直接發出，核心若扣住它們就違反 `close_turn()` 的定稿順序。前端擋播放是唯一不破壞雙軌紀錄的位置 |
+
+這道閘門同時修掉一個實際的資料損失：半雙工下播放中每個擷取音框都被丟棄（`app.py` 的 `far_active` 分支），所以「報告在說話中開播」不只是吵，它會把使用者講到一半的句子咬掉，VAD 於是在句中看到能量斷點。
 
 ## 插話是兩階段：先暫停，再確認或恢復
 
@@ -383,6 +406,11 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 並發寫入不交錯 | 單元（兩執行緒） | T-AUD-43 |
 | 一句話在畫面上只佔一個段落 | 實機 | T-AUD-44 |
 | `close()` 收尾 partial 行，`streaming_partial` 隨之清除 | 單元 | T-AUD-45 |
+| 擷取期間不開播；釋放後 100 ms 內開始合成 | 單元（假 sink＋即時假 TTS） | T-AUD-55 |
+| 說話中到達的報告在半雙工下不開播，輸入不被吃掉 | 整合 | T-AUD-56 |
+| `input.state` 只送邊緣，順序為 `input.text` → `capturing=false`；三條「沒有 `input.text`」的結束路徑（插話被拒、`discard()`、串流結束）都送 `false` | 單元 | T-AUD-57 |
+| 等待中的項目遇到 `cancel` 即丟棄，不排到插話後播出 | 單元 | T-AUD-58 |
+| 擷取狀態卡住超過 `CAPTURE_HOLD_MAX_S` → 放行並記一次警告 | 單元（假時鐘） | T-AUD-59 |
 
 ## 實作狀態（2026-11-20）
 
@@ -400,6 +428,8 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 顯示層 | `audio/display.py` | 唯一的終端輸出入口：寬度感知、單一可刷新行、非 tty 退化、一把鎖 |
 
 本節的四項設計（播放可搶佔、插話判定在 AEC 之後、切點回報、參考重採樣）**已實作**。仍待實機驗證：喇叭實際靜音延遲（T-AUD-02）、修正後的 ERLE（T-AUD-19）、`aec` 模式下 10 分鐘不自觸發（REQ-VOICE-011）。
+
+**ADR-0015 已實作（`continuous`）**：`input.state` 的邊緣上報（含三條無文字結束路徑與 `finally`）、播放執行緒的擷取閘門（含插話丟棄與 120 s 防呆上限）、單元測試 T-AUD-55～59 主機通過。**未接**：PTT 的按鍵邊緣——`_session()` 沒有按鍵處理，所以 `ptt` 模式不送 `input.state`，閘門不會關。接 PTT 時補兩個邊緣即可，不得改用 `pipeline.capturing`。
 
 **與早期設計的差異，以及原因**
 

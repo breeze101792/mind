@@ -58,7 +58,8 @@ def decision_for(self, server: str, tool: str, args: dict) -> Decision
 8. `websearch` 的載荷預算為 `result_max_bytes` 的 3/4；`result_max_bytes < 32768` 時記 warning（MOD-0014）。
 9. `0 < subagent.timeout_ms`，且應小於 `MCPManager` 的呼叫逾時（30 s）；違反只記 warning，不拒絕啟動。預設 25000。
 10. `1024 ≤ reports.max_chars ≤ 65536`；預設 4096。`max_chars` 以字元計，不是位元組。
-11. `reports` 必須在 `TOP_KEYS` 與 `SECTION_KEYS` 內；新工具的權限規則（`memory.search`、`memory.show`）不在 `Config` 內判斷，由 `[permissions.rules]` 決定，`default = "deny"` 下未列出即不可見。
+11. `narration.report_hold_max_ms ≥ 0`；0 表示等待使用者說完時不合併（仍可因 `report_coalesce_ms` 內的下一則 `input.text` 而合併）。預設 60000（ADR-0015）。
+12. `reports` 必須在 `TOP_KEYS` 與 `SECTION_KEYS` 內；新工具的權限規則（`memory.search`、`memory.show`）不在 `Config` 內判斷，由 `[permissions.rules]` 決定，`default = "deny"` 下未列出即不可見。
 
 ## ERRORS
 
@@ -89,3 +90,4 @@ def decision_for(self, server: str, tool: str, args: dict) -> Decision
 | 無規則即 deny | 單元 | T-CFG-03 |
 | 環境變數展開 | 單元 | T-CFG-04 |
 | 門檻順序不變量 | 單元 | T-CFG-05 |
+| `report_hold_max_ms` 為 0 合法、負數或型別錯誤拒絕啟動 | 單元 | T-CFG-10 |

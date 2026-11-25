@@ -22,6 +22,8 @@
 - 事件可帶 `session_id`；帶 `session_id` 者只送給綁定該 session 的連線，其餘廣播。`permission.*` 一律帶 `session_id`，因此重連不影響權限詢問。
 - 斷線即取消該連線上的權限詢問，視為 deny（`gateway` 記錄了發起連線，因此可精確取消）。
 - 任何一則無法解析的訊息回 `error` 並繼續，不中斷連線。
+- **同一連線內的因果順序也是語意的一部分。** 語音前端在同一個執行緒送 `turn.cancel`／`input.text`／`input.state`，因此「使用者講完」這件事一定是 `input.text`（若有）先到、`input.state{capturing:false}` 後到（ADR-0015）。核心可以依賴這個順序，但不得依賴它以外的訊息順序。
+- `input.state` 是控制訊息：不帶 `id`、不回 `ack`、不產生匯流排事件。連線斷開即視為 `capturing=false`。
 
 ## 2. daemon ↔ MCP server
 

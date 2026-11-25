@@ -1,6 +1,6 @@
 # 流程
 
-狀態：draft · 更新：2026-11-19
+狀態：draft · 更新：2026-11-25
 
 每個流程列出：觸發、主路徑、分支與失敗、寫入哪些記錄。需求編號對應 `requirements.md`。標「P2」者屬語音階段。
 
@@ -61,7 +61,7 @@
 | --- | --- |
 | 觸發 | 播放中 VAD 偵測到使用者語音且通過 AEC 判定 |
 | 主路徑 | 300 ms 內停 TTS → 記錄切斷點 → ASR 開始 → 定稿後建新回合 |
-| 分支 | 模型判斷任務繼續 → 任務照跑，結果稍後報告；判斷取消 → `job.cancel`；判斷改題 → 取消並建新任務 |
+| 分支 | 模型判斷任務繼續 → 任務照跑，結果稍後報告（使用者還在說話時併入下一句回覆，見 F-13）；判斷取消 → `job.cancel`；判斷改題 → 取消並建新任務 |
 | 失敗 | AEC 失效導致自己觸發自己 → 回退為按鍵觸發，並記一筆診斷 |
 | 寫入 | 上一回合的 `spoken_chars`、`interrupted`；新回合記錄 |
 
@@ -81,7 +81,7 @@
 | --- | --- |
 | 觸發 | 模型呼叫 `subagent.spawn` 工具（in-process MCP server） |
 | 主路徑 | `spawn` 成為父回合的 ToolRunner job → 子代理（只有簡報、受限工具、預算）→ footer 解析出 `sources`／`unresolved` → 結構化摘要 → 父回合（超時則父回合掛起、稍後報告） |
-| 分支 | 預算耗盡 → 部分摘要，標記 `partial`；footer 壞掉 → `sources=[]`，報告必須說明沒有附來源 |
+| 分支 | 預算耗盡 → 部分摘要，標記 `partial`；footer 壞掉 → `sources=[]`，報告必須說明沒有附來源；在使用者說話期間完成 → 併入下一句回覆（F-13），不另起 `report` 回合 |
 | 失敗 | 子 session 出錯 → 一行回報，父回合繼續 |
 | 寫入 | 子逐字稿、報告記錄（`.mind/reports/`）、索引（`kind=report`）；父 session 的 assistant 記錄帶 `report_ids` |
 
@@ -124,6 +124,17 @@
 | 分支 | 查無結果 → 模型說明查不到，不得用相近片段冒充；`doc_id` 格式錯誤 → `ERR-MEM-007` 的文字回給模型；`show` 超過位元組上限 → 自我截斷並標記 |
 | 失敗 | 索引損毀 → 重建（`ERR-MEM-004`），結果可能短少但不阻擋回合 |
 | 寫入 | 無（純讀）。工具稽核照常記一次呼叫 |
+
+## F-13 說話期間任務完成（P2）
+
+| 項目 | 內容 |
+| --- | --- |
+| 觸發 | 任務（`subagent.spawn`、`web.*`、任何掛起後轉背景的呼叫）在使用者擷取語句期間完成 |
+| 主路徑 | `jobs.on_finished` → `agent.job_finished()` 記入 `pending_reports`；合併計時器到期時仍在擷取 → 等待。使用者講完：前端先送 `input.text`、再送 `input.state{capturing:false}` → `handle_input()` 收養待回報任務 → 組 context（問題＋報告區塊）→ 一次回覆：先答問題，再一句講結果（含來源、未確認項目）→ 寫入一則 `kind=user`、帶 `report_ids` 的 assistant 記錄 |
+| 分支 | 這一句被前端判定為空（咳嗽、誤觸，沒有 `input.text`）→ `capturing=false` 直接放行，另起 `report` 回合；等待超過 `report_hold_max_ms`（60 s）→ 同上（降級，不遺失）；合併回合在產生任何文字前被取消、以 `error` 結束、或自己又掛起 → 任務回到待回報並重排；`quiet_hours` 只抑制播報（既有規則），不改變這條路徑 |
+| 失敗 | 報告記錄寫入失敗 → 摘要仍可用（`ERR-SUB-005`），合併照常；`input.state` 遺失或格式錯誤 → 核心視為沒有在說話，回到原本的獨立報告回合，不阻塞 |
+| 寫入 | 一則 assistant 記錄（`kind=user`、`report_ids`）、`report_ids` 產生的索引 refs；沒有 `job.report` 事件 |
+| 需求 | REQ-NARR-006、REQ-NARR-008、REQ-CONV-010、REQ-SUB-013、REQ-VOICE-015 |
 
 ## 錯誤行為對照
 

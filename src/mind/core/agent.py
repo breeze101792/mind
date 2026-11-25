@@ -96,6 +96,8 @@ class TurnRequest:
     text: str = ""
     source: str = "cli"
     job_ids: list[str] = field(default_factory=list)
+    hold_expired: bool = False
+    settled: bool = False
 
 
 @dataclass
@@ -136,6 +138,8 @@ class Agent:
         self._last_finalised: dict[str, str] = {}
         self._pending_reports: dict[str, list[str]] = {}
         self._report_timers: dict[str, asyncio.Task[None]] = {}
+        self._report_hold_since: dict[str, float] = {}
+        self._input_open: dict[str, asyncio.Event] = {}
         self._closing = asyncio.Event()
 
     async def start(self) -> None:
@@ -156,9 +160,24 @@ class Agent:
         return STATE_IDLE
 
     async def handle_input(self, *, text: str, source: str, session_id: str) -> str:
-        request = TurnRequest("user", new_id(), session_id, text=text, source=source)
-        await self._enqueue(request)
+        """Queue a user turn, adopting any background result the user has not heard yet.
+
+        The returned id is allocated even when the queue rejects the turn
+        (`ERR-AGT-006`); an adopted batch is put back in that case.
+        """
+        job_ids = self._take_pending(session_id)
+        request = TurnRequest("user", new_id(), session_id, text=text, source=source, job_ids=job_ids)
+        if not await self._enqueue(request) and job_ids:
+            self._restore_pending(session_id, job_ids)
         return request.turn_id
+
+    def note_input_state(self, *, session_id: str, capturing: bool) -> None:
+        """Record whether the user is mid-utterance; only report turns consult it."""
+        gate = self._input_gate(session_id)
+        if capturing:
+            gate.clear()
+        else:
+            gate.set()
 
     async def cancel(self, session_id: str, turn_id: str) -> None:
         context = self._active.get(session_id)
@@ -232,7 +251,7 @@ class Agent:
                 return view
         return None
 
-    async def _enqueue(self, request: TurnRequest) -> None:
+    async def _enqueue(self, request: TurnRequest) -> bool:
         queue = self._queues.get(request.session_id)
         if queue is None:
             queue = asyncio.Queue()
@@ -242,9 +261,41 @@ class Agent:
             self._bus.publish(
                 make_event("error", session_id=request.session_id, code="ERR-AGT-006", message="turn queue full")
             )
-            return
+            return False
         self._queued.setdefault(request.session_id, set()).add(request.turn_id)
         await queue.put(request)
+        return True
+
+    def _input_gate(self, session_id: str) -> asyncio.Event:
+        """Set means "the user is not talking": a report turn may start."""
+        gate = self._input_open.get(session_id)
+        if gate is None:
+            gate = asyncio.Event()
+            gate.set()
+            self._input_open[session_id] = gate
+        return gate
+
+    def _arm_flush(self, session_id: str) -> None:
+        timer = self._report_timers.pop(session_id, None)
+        if timer is not None:
+            timer.cancel()
+        self._report_timers[session_id] = asyncio.create_task(self._flush_reports(session_id))
+
+    def _take_pending(self, session_id: str) -> list[str]:
+        """Remove and return the batch; the only taker, so a job is never reported twice."""
+        timer = self._report_timers.pop(session_id, None)
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+        return self._pending_reports.pop(session_id, [])
+
+    def _restore_pending(self, session_id: str, job_ids: list[str]) -> None:
+        """A batch was taken but not reported: put it back, at the front, and retry."""
+        if not job_ids:
+            return
+        pending = self._pending_reports.setdefault(session_id, [])
+        pending[:0] = job_ids
+        self._report_hold_since.setdefault(session_id, time.monotonic())
+        self._arm_flush(session_id)
 
     def _dequeued(self, request: TurnRequest) -> None:
         """The turn left the queue: it can no longer be tombstoned."""
@@ -261,6 +312,16 @@ class Agent:
             self._dequeued(request)
             if request.turn_id in self._cancelled_queued:
                 self._cancelled_queued.discard(request.turn_id)
+                self._restore_pending(request.session_id, request.job_ids)
+                continue
+            if (
+                request.kind == "report"
+                and not request.hold_expired
+                and not self._input_gate(request.session_id).is_set()
+            ):
+                # Queued while the user was quiet, reached the front while he is talking.
+                # A batch that already waited out its hold window is past that rule.
+                self._restore_pending(request.session_id, request.job_ids)
                 continue
             try:
                 if request.kind == "user":
@@ -268,6 +329,8 @@ class Agent:
                 else:
                     await self._run_report(request)
             except Exception as exc:
+                if request.job_ids and not request.settled:
+                    self._restore_pending(request.session_id, request.job_ids)
                 self._bus.publish(
                     make_event(
                         "error",
@@ -309,7 +372,7 @@ class Agent:
         if request.kind == "user":
             language = "English" if _looks_english(request.text) else "Chinese"
             context.append({"role": "system", "content": f"The user's message is in {language}. Reply in {language}."})
-            if request.source == "voice":
+            if request.source == "voice" and not request.job_ids:
                 context.append(
                     {
                         "role": "system",
@@ -318,18 +381,14 @@ class Agent:
                     }
                 )
         context.extend(_history_messages(self._memory.load_recent_turns(request.session_id, RECENT_TURNS)))
-        if request.kind == "user":
-            context.append({"role": "user", "content": request.text})
-        else:
-            summaries = self._report_payload(request.job_ids)
+        if request.job_ids:
             context.append(
                 {
                     "role": "system",
-                    "content": "Background task result. Report it to the user in one short paragraph, "
-                    "leading with the outcome:\n" + summaries,
+                    "content": _report_intro(request) + self._report_payload(request.job_ids),
                 }
             )
-            if request.source == "voice":
+            if request.kind == "report" and request.source == "voice":
                 context.append(
                     {
                         "role": "system",
@@ -337,6 +396,8 @@ class Agent:
                         "Keep the source name and any unconfirmed items.",
                     }
                 )
+        if request.kind == "user":
+            context.append({"role": "user", "content": request.text})
         return context
 
     async def _retrieve(self, request: TurnRequest) -> str:
@@ -466,10 +527,10 @@ class Agent:
             request.session_id,
             {"role": "user", "ts": now_iso(), "text": request.text, "source": request.source},
         )
-        messages = await self._build_messages(request)
-        tools = self._gateway.tool_specs_for_model(request.turn_id)
         reason = "complete"
         try:
+            messages = await self._build_messages(request)
+            tools = self._gateway.tool_specs_for_model(request.turn_id)
             while True:
                 tool_calls_seen = None
                 # A thinking model spends the cap on reasoning and returns an
@@ -517,8 +578,15 @@ class Agent:
                     reason = "interrupted"
                     break
                 reason = "complete"
+        except Exception:
+            # A build, retrieval, or gateway failure never produced an answer:
+            # the batch must not look delivered because `reason` defaulted.
+            reason = "error"
+            raise
         finally:
-            await self._finalize(context, reason)
+            text, accepted = await self._finalize(context, reason)
+            if accepted:
+                self._close_reports(request, text, announce=False)
 
     def _is_inline(self, name: str) -> bool:
         return any(fnmatch.fnmatchcase(name, pattern) for pattern in self._cfg.tools.inline)
@@ -609,8 +677,8 @@ class Agent:
             make_event("turn.start", session_id=request.session_id, turn_id=request.turn_id, kind=request.kind)
         )
         reason = "complete"
-        messages = await self._build_messages(request)
         try:
+            messages = await self._build_messages(request)
             async for event in self._llm.stream(messages, None, cancel=context.cancel):
                 if isinstance(event, TextDelta):
                     context.display.append(event.text)
@@ -618,8 +686,22 @@ class Agent:
                     if event.reason not in ("complete", "cancelled"):
                         reason = "error"
                     break
+        except Exception:
+            reason = "error"
+            raise
         finally:
-            text = await self._finalize(context, reason)
+            text, accepted = await self._finalize(context, reason)
+            if accepted:
+                self._close_reports(request, text, announce=True)
+            self._active.pop(request.session_id, None)
+
+    def _close_reports(self, request: TurnRequest, text: str, *, announce: bool) -> None:
+        """Mark the batch reported. Only a report-only turn announces it or uses the outbox.
+
+        A merged turn's outcome is already part of the user's answer and is in the
+        session record; writing it to the outbox as well would say it twice.
+        """
+        if announce:
             self._bus.publish(
                 make_event(
                     "job.report",
@@ -633,13 +715,25 @@ class Agent:
                 self._narration.deliver_later(
                     job_ids=request.job_ids, text=text, session_id=request.session_id
                 )
-            for job_id in request.job_ids:
-                job = self._jobs.get(job_id)
-                if job is not None:
-                    job.delivered = True
-            self._active.pop(request.session_id, None)
+        for job_id in request.job_ids:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.delivered = True
+        self._report_hold_since.pop(request.session_id, None)
 
-    async def _finalize(self, context: TurnContext, reason: str, *, publish_end: bool = True) -> str:
+    async def _finalize(
+        self, context: TurnContext, reason: str, *, publish_end: bool = True
+    ) -> tuple[str, bool]:
+        request = context.request
+        try:
+            return await self._finalize_locked(context, reason, publish_end=publish_end)
+        finally:
+            self._active.pop(request.session_id, None)
+            self._memory.active_session = None
+
+    async def _finalize_locked(
+        self, context: TurnContext, reason: str, *, publish_end: bool
+    ) -> tuple[str, bool]:
         request = context.request
         if reason in ("error", "budget") and not context.display:
             fallback = self._narration.phrases("error", "budget" if reason == "budget" else "llm")
@@ -653,7 +747,8 @@ class Agent:
                 )
             )
         display_text = "".join(context.display)
-        if request.kind == "report" and reason == "complete" and display_text.strip():
+        accepted = bool(request.job_ids) and not _rolled_back(request, reason, display_text)
+        if accepted and reason == "complete" and display_text.strip():
             source_clause = self._source_clause(request.job_ids, display_text)
             if source_clause:
                 display_text = f"{display_text}{source_clause}"
@@ -672,11 +767,21 @@ class Agent:
             "spoken_chars": len(spoken),
             "tool_calls": context.tool_rounds,
         }
-        if request.kind == "report":
+        if accepted:
             report_ids = self._report_ids(request.job_ids)
             if report_ids:
                 record["report_ids"] = report_ids
-        await self._memory.append_turn(request.session_id, record)
+        else:
+            self._restore_pending(request.session_id, request.job_ids)
+            request.settled = True
+        try:
+            await self._memory.append_turn(request.session_id, record)
+        except Exception:
+            if request.job_ids and not request.settled:
+                self._restore_pending(request.session_id, request.job_ids)
+                request.settled = True
+            raise
+        request.settled = True
         if publish_end:
             self._bus.publish(
                 make_event(
@@ -700,13 +805,12 @@ class Agent:
                     duration_ms=int((time.monotonic() - context.started) * 1000),
                 )
             )
-        self._active.pop(request.session_id, None)
         if reason != "suspended":
             # A suspended turn is still cancellable through `_suspended`, so it
             # must not look finalised to `cancel()`.
             self._last_finalised[request.session_id] = request.turn_id
-        self._memory.active_session = None
-        return display_text if request.kind == "report" else spoken
+        text = display_text if request.kind == "report" or request.job_ids else spoken
+        return text, accepted
 
     async def job_finished(self, job: Job) -> None:
         if self._suspended.get(job.turn_id) == job.job_id:
@@ -714,18 +818,50 @@ class Agent:
         if job.claimed_by_turn is not None:
             return
         pending = self._pending_reports.setdefault(job.session_id, [])
+        if not pending:
+            # The hold cap is measured from the first job of the batch, so a later
+            # job must not push the deadline out.
+            self._report_hold_since[job.session_id] = time.monotonic()
         pending.append(job.job_id)
-        timer = self._report_timers.pop(job.session_id, None)
-        if timer is not None:
-            timer.cancel()
-        self._report_timers[job.session_id] = asyncio.create_task(self._flush_reports(job.session_id))
+        self._arm_flush(job.session_id)
 
     async def _flush_reports(self, session_id: str) -> None:
+        # This task owns its registry entry and drops it before deciding, so a
+        # later `job_finished` cannot cancel a flush that is already committing.
+        self._report_timers.pop(session_id, None)
         try:
             await asyncio.sleep(self._cfg.narration.report_coalesce_ms / 1000)
         except asyncio.CancelledError:
             return
-        job_ids = self._pending_reports.pop(session_id, [])
+        if self._closing.is_set():
+            return
+        gate = self._input_gate(session_id)
+        # The batch this flush is responsible for: adoption by `handle_input` or
+        # a newer batch must not be taken with this flush's expired deadline.
+        watched = (
+            self._report_hold_since.get(session_id),
+            tuple(self._pending_reports.get(session_id, ())),
+        )
+        deadline = (watched[0] or time.monotonic()) + (
+            self._cfg.narration.report_hold_max_ms / 1000
+        )
+        while not gate.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(gate.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+        if self._closing.is_set():
+            return
+        current = (
+            self._report_hold_since.get(session_id),
+            tuple(self._pending_reports.get(session_id, ())),
+        )
+        if current != watched:
+            return
+        job_ids = self._take_pending(session_id)
         if not job_ids:
             return
         source = "cli"
@@ -734,7 +870,51 @@ class Agent:
             if job is not None:
                 source = job.frontend
                 break
-        await self._enqueue(TurnRequest("report", new_id(), session_id, job_ids=job_ids, source=source))
+        request = TurnRequest(
+            "report",
+            new_id(),
+            session_id,
+            job_ids=job_ids,
+            source=source,
+            hold_expired=not gate.is_set(),
+        )
+        if not await self._enqueue(request):
+            self._restore_pending(session_id, job_ids)
+
+
+def _report_intro(request: TurnRequest) -> str:
+    """The line that introduces the rendered payload; a merged turn answers first."""
+    if request.kind == "report":
+        return (
+            "Background task result. Report it to the user in one short paragraph, "
+            "leading with the outcome:\n"
+        )
+    if request.source == "voice":
+        return (
+            "The user just said something, and a background task finished at the same time. "
+            "Answer the user first, then give the outcome in one or two short sentences: the "
+            "conclusion, the source name, and any unconfirmed item. This is spoken; do not "
+            "repeat what the answer already said:\n"
+        )
+    return (
+        "The user just said something, and a background task finished at the same time. "
+        "Answer the user first, then give the outcome in one short paragraph, leading with the "
+        "conclusion. Keep the source name and any unconfirmed items. Do not repeat what the "
+        "answer already said:\n"
+    )
+
+
+def _rolled_back(request: TurnRequest, reason: str, display_text: str) -> bool:
+    """True when a merged turn did not deliver its batch, so the batch must be retried.
+
+    A report-only turn is the last resort: retrying it on error would loop, so it
+    settles even when the model is unreachable.
+    """
+    if request.kind != "user":
+        return False
+    if reason in ("suspended", "error"):
+        return True
+    return reason == "interrupted" and not display_text.strip()
 
 
 def speech_texts(narration: str, display_text: str, source: str) -> tuple[str, str]:

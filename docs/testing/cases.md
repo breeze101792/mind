@@ -14,6 +14,8 @@
 | T-CFG-03 | U | 工具無任何規則 | 回 `deny`，`rule_id=None` |
 | T-CFG-04 | U | `allowed_roots` 含 `${HOME}` 且 HOME 已設 | 展開為絕對路徑 |
 | T-CFG-05 | U | `ack_threshold_ms > progress_threshold_ms` | 拋 `ERR-CFG-004` |
+| T-CFG-10 | U | `narration.report_hold_max_ms = 0` | 合法；等待使用者說完時不等待，仍可在合併窗口內被收養 |
+| T-CFG-11 | U | `narration.report_hold_max_ms` 為負數或字串 | 拋 `ERR-CFG-004`，訊息含完整鍵名 |
 
 ## 事件匯流排（BUS）
 
@@ -109,7 +111,7 @@
 | T-NAR-06 | U | `close_turn` 後延遲觸發計時器 | 不再產生任何句子 |
 | T-NAR-07 | I | 兩個任務在 1 s 內完成 | 一則合併報告 |
 | T-NAR-08 | U | `quiet_hours` 內任務完成 | 只入 outbox；`ack`／`progress` 不入 outbox |
-| T-NAR-09 | H | 使用者說話時任務完成 | 播放延後至使用者停止 |
+| T-NAR-09 | I | 使用者說話時任務完成 | 沒有 `report` 回合、也沒有 `job.report`；任務留在待回報；使用者講完後的下一則回覆含結果（同一則 `assistant.end`） |
 | T-NAR-10 | U | 任務執行中、未達進度門檻 | 除權限請求外無任何播報 |
 | T-NAR-11 | U | 確認語與最終答案 | `spoken_text` 不含重複句 |
 | T-NAR-12 | U | 佇列已滿 256 句 | 丟最低優先序者，其餘照常，記 warn |
@@ -165,6 +167,23 @@
 | T-AGT-29 | U | 上一回合有 `heard_chars=312` 的 `playback` 記錄 | 該則歷史內容為 `display_text[:312]`；含一行切斷標記；標記語言與回覆一致 |
 | T-AGT-30 | U | 同一回合兩筆 `speech.report`（312、80） | context 用 312；80 被忽略 |
 | T-AGT-31 | U | 聲音回合的 `display_text` 結尾為空格、換行、空字串、全空白 | `narration_text` 是完整的確認語；`narration_text + display_text == spoken_text` 逐字元成立 |
+| T-AGT-32 | U | `input.state{capturing:true}` 期間任務完成，`report_coalesce_ms` 到期（假時鐘） | 沒有 `report` 回合、沒有 `turn.start`；任務留在 `pending_reports`；期間再完成的任務進同一份清單 |
+| T-AGT-33 | I | 同上，接著送 `input.text` 再送 `capturing=false` | 只有一個回合且 `kind=user`；context 在歷史與使用者訊息之間有一則 `system` 含報告區塊；只發 `assistant.end`（無 `job.report`）；記錄帶 `report_ids`；來源子句已附加；`delivered=true` |
+| T-AGT-34 | U | 佇列已有 5 個回合時 `input.text` 收養批次 | 使用者回合被拒（`ERR-AGT-006`，`ack` 仍回 `turn_id`）；批次整批回到 `pending_reports` 且順序不變；之後仍會回報 |
+| T-AGT-35 | U | 合併回合在產生任何文字前被 `turn.cancel` | 批次回到清單並重設計時器；沒有 assistant 記錄聲稱已回報 |
+| T-AGT-36 | U | 合併回合以 `reason=error` 結束（fallback 句已產生） | 批次回到清單；批次不因 fallback 被視為已回報；不附加來源子句 |
+| T-AGT-37 | U | 合併回合在回合內呼叫慢工具而 `reason=suspended` | 批次回到清單；該筆 assistant 記錄沒有 `report_ids`、`delivered` 未設、沒有 outbox 檔、沒有 `job.report`；下一次回覆或獨立報告回合會再講一次 |
+| T-AGT-38 | I | 把 `report_coalesce_ms` 與 `report_hold_max_ms` 縮到 100 ms，擷取持續超過上限 | 排一個獨立 `report` 回合，worker 不再因為擷取中而把它放回清單，`job.report` 文字非空；上限從批次第一筆任務完成起算，後續任務不重設 |
+| T-AGT-39 | U | `capturing=false` 到達但沒有 `input.text`（辨識為空） | 立即排獨立 `report` 回合，不等第二次釋放 |
+| T-AGT-40 | U | `report` 回合已排入佇列，worker 取到時 `capturing=true` | 不呼叫模型、不寫記錄、不發事件；`job_ids` 回到清單前端 |
+| T-AGT-41 | U | 合併回合的 `report_ids`、來源子句、`job.delivered` | 三者都只在實際收下批次時寫入（回滾的回合一個都沒有）；`kind` 仍為 `user` |
+| T-AGT-42 | U | 文字（`cli`）合併回合 | `spoken_text` 只有播報、不含答案；報告區塊仍進 context |
+| T-AGT-43 | U | 排隊中的合併回合被 `turn.cancel`（墓碑） | 不寫記錄、不發事件；批次回到清單並重設計時器 |
+| T-AGT-44 | I | 無前端連線時的獨立 `report` 回合 | 仍發 `job.report`；outbox 恰好一個檔，含報告文字與 `job_ids`；`delivered=true` |
+| T-AGT-45 | U | 合併回合以 `reason=budget` 結束、以及 `interrupted` 但已有文字 | 兩者都**不**回滾：`delivered=true`、記錄帶 `report_ids`、不寫 outbox、之後不再出現第二則報告 |
+| T-AGT-46 | U | 合併回合的 `_build_messages()` 拋錯（`load_recent_turns` 拋一次），fallback 句已寫入記錄 | 回合以 `reason=error` 結束、模型未被呼叫；`delivered=false`、當下沒有 `job.report`；批次回到清單，開閘後的 `report` 回合帶同一組 `job_ids` 且只回報一次 |
+| T-AGT-47 | U | `Memory.append_turn` 對已收下的合併回合拋一次 | 沒有 `turn.end`、只發 `ERR-AGT-001`；合併回合沒有任何記錄、`delivered=false`；批次只放回一次（報告的 `job_ids` 不重複）；`append_turn` 恢復後，重試的 `report` 回合是唯一一則 `job.report` |
+| T-AGT-48 | I | 舊的合併計時器仍在等閘門時：`input.text` 收養 A 的批次、任務 B 隨後完成 | 舊計時器不得取走新批次：閘門關閉期間沒有 B 的 `report` 回合、沒有 `job.report`、`delivered=false`；開閘後 B 恰好回報一次、`delivered=true` |
 
 ## 對話（CONV）
 
@@ -272,6 +291,11 @@
 | T-AUD-52 | U | `barge_in = aec`，暫停期間饋入 1.3 s 音訊安靜，讓辨識先完成一個語句 | 該語句在暫停中完成時被丟棄；沒有 `input.text` |
 | T-AUD-53 | U | `barge_in = door`，512 ms 的語音但辨識定稿後沒有文字 | 不確認、不送 `input.text`；等 1.5 s 後恢復（能量長度本身不再能砍答案） |
 | T-AUD-54 | U | `barge_in = door`，224 ms 的語音（咳嗽）被辨識成「為」 | 不確認（`burst_ms` 低於 512 的下限）、不送 `input.text`；恢復 |
+| T-AUD-55 | U | 假 sink，佇列有一句待播時 `capturing` 為真，一段時間後放開 | 期間一個樣本都沒寫入、沒有合成；放開後 100 ms 內開始寫入；句子不重排、不丟棄 |
+| T-AUD-56 | I | 半雙工，使用者開始說話時報告到達 | 不開播；這一輪的語句完整送出（不因 `far_active` 被丟棄）；講完後才播 |
+| T-AUD-57 | U | 連續模式：開始說話 → 定稿 → 再說話 → 結束；另一輪的三條無文字結束路徑（插話被拒、`discard()`、串流結束或 Ctrl-C） | 恰好四次 `input.state`；每次 `input.text` 都在對應的 `capturing=false` 之前送出；重複值不重送；三條無文字路徑各送恰好一次 `false` |
+| T-AUD-58 | U | 等待放行期間 `cancel` 成立（上一句仍在裝置緩衝中播完時被插話） | 該項目被丟棄，不合成、不播出；`interrupt` 被清除；下一項不受影響 |
+| T-AUD-59 | U | 把上限常數縮到 100 ms（或以假時鐘注入），等待超過上限 | 放行一次、記一次警告；之後再等待時重新起算 |
 | T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
 | T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
 | T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |
@@ -307,6 +331,10 @@
 | T-DMN-04 | I | SIGTERM 且有執行中任務 | 依序關閉，8 s 內結束 |
 | T-DMN-05 | I | 慢速讀者（每 2 s 讀一次） | 核心回合不受阻塞，delta 被丟棄 |
 | T-DMN-06 | I | socket 檔殘留但無人監聽 | 移除後正常啟動 |
+| T-DMN-07 | I | `input.state` 送 `{"capturing":true}` | 生效（核心視為擷取中）；不回 `ack`、不發事件 |
+| T-DMN-08 | I | `input.state` 送 `"true"`（字串）、`{"capturing":1}`、缺欄位 | 各回一次 `bad_request`；擷取狀態不變 |
+| T-DMN-09 | I | `capturing=true` 後直接關閉連線 | 該 session 視為 `false`，被扣住的批次立即排出（有前端時排回合；無前端時進 outbox） |
+| T-DMN-10 | I | `capturing=true` 後送 `session.new` | 舊 session 的擷取狀態立即清除（批次可排出）；新 session 為 `false` |
 
 ## toolshell（SH）
 
@@ -428,8 +456,8 @@
 | L-07 | `memory.write_memory` | 編輯器、專案路徑、偏好、工作領域（中英各二） | 每回合含 `memory.write_memory`；永久記憶含 neovim 與 embedded |
 | L-08 | `memory.write_note` | 啟動、語音、測試、log 路徑四則筆記（中英各二） | 每回合含 `memory.write_note`；`notes/` 至少 4 個檔 |
 | L-09 | `subagent.spawn` | 四個不同主題（中英各二） | 每回合含 `subagent.spawn`、`reason=suspended`、有子逐字稿；有報告記錄且 `sources` 非空；回覆提到來源名稱或系統附加了來源子句 |
-| L-10 | 多輪 | 中文查詢掛起後，用英文插話 | 確認語先出；插話回合自己沒有工具呼叫、先答完；`job.report` 在其後且非空 |
+| L-10 | 多輪 | 中文查詢掛起後，用英文插話 | 確認語先出；插話回合自己沒有工具呼叫、先答完；查詢結果非空，且出現在該回合的同一則回覆（合併）或其後的 `job.report`——兩者都接受，但不得兩者皆無 |
 | L-11 | 多輪 | 同 session：英文查詢 → 中文閒聊 → 中文查詢 | 兩個查詢各自掛起並回報；閒聊回合不掛起 |
 | L-12 | 多輪 | 同 session：英文 `fs_list` → 中文 web 查詢 | 兩個工具都成功，session 不混淆 |
 
-L-10～L-12 驗的就是設計主張：**交付子代理之後仍然可以繼續對話，子代理完成才回報**。順序是斷言的一部分，不是觀察。
+L-10～L-12 驗的就是設計主張：**交付子代理之後仍然可以繼續對話，子代理完成才回報**。順序是斷言的一部分，不是觀察；唯一放寬的是「回報的位置」——使用者正在說話時，結果併入下一則回覆（ADR-0015），所以不再固定是一個獨立的 `job.report`。
