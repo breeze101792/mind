@@ -79,7 +79,7 @@
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 337 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
+| T | `testing/cases.md` | 360 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -153,6 +153,7 @@
 | 2026-11-25 | 新增 `architecture/conversation-state-machine.md`：把「你講話 → 端點 → 回合 → 工具／子代理 → 報告或合併 → 播放」整條路徑畫成 Mermaid，含擷取迴圈、仲裁器、播放執行緒、核心回合與回滾、以及一次 384 ms 被丟棄的真實時序；附生效常數與四個已知取捨。硬性規則：改動狀態機或常數必須在同一變更更新此檔。 |
 | 2026-11-25 | `mind daemon` 加上 `--stop`／`--restart`，預設仍是 `--start`。pid 檔就在 socket 旁，`--stop` 先確認 pid 活著、cmdline 名稱是 `mind`，才送 SIGTERM 並等 10 s；`--restart` 由同一個指令行程先停舊的再接手，不留背景行程。起因是一次測試：daemon 從 11/19 跑著，不認識新前端的 `input.state`，把合併邏輯整個跳過，而 `bad_request` 只回到前端、被忽略。需求 104→105、案例 308→312（T-DMN-11～14）。 |
 | 2026-11-25 | ADR-0015：使用者說話時不出聲，背景結果併入下一句回答。前端新增 `input.state`（擷取狀態，`input.text` 必先於 `capturing=false`）；播放執行緒在擷取期間不開播；核心在擷取期間不排 `report` 回合，下一則 `input.text` 收養整批任務、同一則回覆先答問題再講結果；等待上限 `report_hold_max_ms`（60 s）到期則降級為獨立報告回合。合併回合不發 `job.report`、不寫 outbox、`kind=user` 帶 `report_ids`；來源子句改以 `job_ids` 而非 `kind` 為條件。需求 101→104，案例總數 308（T-AGT-32～48、T-AUD-55～59、T-DMN-07～10、T-CFG-10～11）；主機測試 372 通過、25 個實模型案例未執行。 |
+| 2026-11-25 | 邊界案例盤點與兩個缺陷修正：暫停中 AEC 失效降級為 `half-duplex` 時沒有清 `pause`，watchdog 會一直 hold，播放器不續播、麥克風不再開（session 卡死）；`numbers_to_words` 對超過 Python 4300 位上限的數字會在 `int()` 拋錯（違反「never raises」），改成長度超過 15 位就直接逐位讀。新增 23 個案例（T-AUD-74～90、T-AGT-49～52、T-DMN-15～16，共 35 個測試），6 個 mutant 檢查確認有鑑別力。案例 337→360；主機測試 435 通過、1 個 `unverified`（T-AUD-67 不可達分支）。 |
 | 2026-11-25 | 顯示層：`audio/display.py` 的契約（`line`／`chunk`／`end`／`stream`／`streaming_partial`／`close`）寫進 MOD-0011。partial 只印新增的字，一句話佔一個段落；回答串流中 partial 讓位；不做游標控制。刪除 `CLEAR_LINE`、`PARTIAL_LINE_OPEN` 與寬度感知的 `live()`。案例 274→282（T-AUD-38～45）。起因是終端太窄時提示行殘字、partial 整段重印。 |
 | 2026-11-25 | ADR-0016 改寫：`door` 只管起音，`pause` 成立的那一刻起計數與餵入都改用 `vad_threshold`，不再等 0.3 s 的回音尾巴。先前的尾巴版本會切掉短句（0.64 s 的「说中文」只剩 256 ms 計入）；現在整段都算，代價是每次暫停多算約 0.2 s 的緩衝回音（咳嗽 424 ms 仍低於 500，前提是緩衝 <276 ms），而且緩衝的助理聲音會混進辨識（已觀察多次，接受）。移除 `BARGE_IN_ECHO_TAIL_S`；T-AUD-60／61 改寫，狀態機 A/B/C/D 與常數表同步。 |
 

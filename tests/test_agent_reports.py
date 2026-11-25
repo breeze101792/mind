@@ -924,3 +924,106 @@ async def test_a_stale_flush_never_takes_a_newer_batch(cfg, mcp_server):
     assert reports[0].payload["job_ids"] == [second.job_id]
     assert reports[0].payload["text"]
     assert second.delivered is True
+
+
+# T-AGT-49
+async def test_a_restored_batch_is_adopted_by_the_next_input(cfg, mcp_server):
+    """A merged turn that fails puts the batch back; the next user turn takes it."""
+    fast = _fast(cfg, coalesce=10)
+    provider = _FailingProvider(answer=ANSWER)
+    async with agent_stack(fast, mcp_server, provider=provider) as stack:
+        stack.agent.note_input_state(session_id=SESSION, capturing=True)
+        job = await _create_finished(stack, SESSION, _spawn_result())
+
+        subscription = stack.bus.subscribe(SESSION)
+        first = await stack.agent.handle_input(text="weather?", source="cli", session_id=SESSION)
+        events = await _collect(subscription, lambda event: event.type == "turn.end")
+        assert _end_reason(events) == "error"
+        assert job.delivered is False, "the failed merged turn did not deliver the batch"
+
+        # The batch is back in the pending slot; the next input adopts it.
+        subscription = stack.bus.subscribe(SESSION)
+        collecting = asyncio.create_task(_collect(subscription, lambda event: event.type == "turn.end"))
+        second = await stack.agent.handle_input(text="try again", source="cli", session_id=SESSION)
+        events = await collecting
+        late = await _quiet(stack.bus, window=0.2)
+
+    assert _end_reason(events) == "complete"
+    assert not _reported(events) and not _reported(late), "an adopted batch is not reported separately"
+    record = _assistant_for(stack, second)
+    assert record["kind"] == "user"
+    assert record["report_ids"] == [REPORT_ID]
+    assert record["display_text"].endswith("依子代理所述，來源：中央氣象署。")
+    assert job.delivered is True
+    failed = _assistant_for(stack, first)
+    assert "report_ids" not in failed, "the failed turn did not claim the batch"
+
+
+# T-AGT-50
+async def test_two_report_cycles_each_report_their_own_batch(cfg, mcp_server):
+    """A report turn settles the empty batch; the next job starts a new one."""
+    fast = _fast(cfg, coalesce=10)
+    provider = MockProvider([Script([ANSWER]), Script(["Second report."])])
+    async with agent_stack(fast, mcp_server, provider=provider) as stack:
+        stack.agent.note_input_state(session_id=SESSION, capturing=False)
+        subscription = stack.bus.subscribe(SESSION)
+
+        first = await _create_finished(stack, SESSION, _spawn_result())
+        first_events = await _collect(subscription, lambda event: event.type == "job.report")
+        second = await _create_finished(stack, SESSION, _spawn_result())
+        second_events = await _collect(subscription, lambda event: event.type == "job.report")
+        late = await _quiet(stack.bus, window=0.2)
+
+    first_report = _reported(first_events)[0]
+    second_report = _reported(second_events)[0]
+    assert len(_reported(first_events) + _reported(second_events) + _reported(late)) == 2
+    assert first_report.payload["job_ids"] == [first.job_id]
+    assert second_report.payload["job_ids"] == [second.job_id]
+    assert first_report.payload["turn_id"] != second_report.payload["turn_id"]
+    assert first.delivered is True and second.delivered is True
+
+
+# T-AGT-51
+async def test_repeated_input_state_values_are_idempotent(cfg, mcp_server):
+    fast = _fast(cfg, coalesce=10)
+    provider = MockProvider([Script([ANSWER])])
+    async with agent_stack(fast, mcp_server, provider=provider) as stack:
+        for _ in range(3):
+            stack.agent.note_input_state(session_id=SESSION, capturing=True)
+        job = await _create_finished(stack, SESSION, _spawn_result())
+
+        held = await _quiet(stack.bus, window=0.2)
+        assert not _reported(held), "a repeated capturing=true must keep the gate closed"
+
+        subscription = stack.bus.subscribe(SESSION)
+        collecting = _await_report(subscription)
+        for _ in range(3):
+            stack.agent.note_input_state(session_id=SESSION, capturing=False)
+        events = await collecting
+        late = await _quiet(stack.bus, window=0.2)
+
+    reports = _reported(events + late)
+    assert len(reports) == 1, "a repeated capturing=false must not arm a second report"
+    assert reports[0].payload["job_ids"] == [job.job_id]
+    assert job.delivered is True
+
+
+# T-AGT-52
+async def test_a_huge_hold_value_still_releases_the_batch_on_input_state(cfg, mcp_server):
+    """The cap is a deadline, not a busy wait: opening the gate reports at once."""
+    fast = _fast(cfg, coalesce=10, hold=10**9)
+    provider = MockProvider([Script([ANSWER])])
+    async with agent_stack(fast, mcp_server, provider=provider) as stack:
+        stack.agent.note_input_state(session_id=SESSION, capturing=True)
+        job = await _create_finished(stack, SESSION, _spawn_result())
+
+        held = await _quiet(stack.bus, window=0.2)
+        assert not _reported(held), "the hold has not expired, so the batch must wait"
+
+        subscription = stack.bus.subscribe(SESSION)
+        collecting = _await_report(subscription)
+        stack.agent.note_input_state(session_id=SESSION, capturing=False)
+        events = await collecting
+
+    assert _reported(events)[0].payload["job_ids"] == [job.job_id]
+    assert job.delivered is True

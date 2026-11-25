@@ -7,6 +7,7 @@ The speak loop, the playback ledger and the event reader are the real ones.
 from __future__ import annotations
 
 import gc
+import io
 import json
 import queue
 import subprocess
@@ -1351,3 +1352,195 @@ def test_a_sentence_that_breaks_the_sanitizer_does_not_kill_the_thread(cfg, monk
         assert rig.thread.is_alive(), "a bad sentence must not end the speak thread"
     finally:
         rig.close()
+
+
+# --- the cut cell and the reader's other events ---------------------------------
+
+
+# T-AUD-81
+def test_a_job_report_for_the_cut_turn_is_silent(capsys):
+    """The guard is defensive: a correct core emits `job.report` only for report turns."""
+    cut, other = "turn-cut", "turn-other"
+    connection = ScriptedConnection().events(
+        {"type": "job.report", "turn_id": cut, "text": "A report nobody may hear."},
+        {"type": "job.report", "turn_id": other, "text": "Another turn's report."},
+    )
+
+    speech, _, _ = _read_scripted(connection, cut=[cut])
+
+    assert [(item.turn_id, item.text) for item in _queued(speech)] == [
+        (other, "Another turn's report.")
+    ]
+    out = capsys.readouterr().out
+    assert "A report nobody may hear." not in out
+    assert "Another turn's report." in out
+
+
+# T-AUD-82
+def test_only_the_cut_turns_own_turn_end_clears_the_cut_cell(capsys):
+    cut, other = "turn-cut", "turn-other"
+    cell = [cut]
+    snapshots: list[str | None] = []
+
+    connection = (
+        ScriptedConnection()
+        .events(
+            {"type": "turn.start", "turn_id": other},
+            {"type": "assistant.delta", "turn_id": other, "text": "Other."},
+            {"type": "assistant.end", "turn_id": other, "display_text": "Other."},
+            {"type": "turn.end", "turn_id": other, "reason": "complete"},
+        )
+        # Snapshot after the other turn's end: the cut cell must still name the cut turn.
+        .then(lambda: snapshots.append(cell[0]))
+        .events(
+            {"type": "assistant.delta", "turn_id": cut, "text": "Late cut tail."},
+            {"type": "turn.end", "turn_id": cut, "reason": "cancelled"},
+        )
+    )
+
+    speech, _, cut_turn = _read_scripted(connection, cut=cell)
+
+    assert snapshots == [cut], "another turn's turn.end must not reopen the cut turn"
+    assert [(item.turn_id, item.text) for item in _queued(speech)] == [(other, "Other.")]
+    assert "Late cut tail" not in capsys.readouterr().out
+    assert cut_turn == [None], "the cut turn's own turn.end still clears the cell"
+
+
+# T-AUD-83
+def test_a_muted_tail_closes_the_answer_line_the_cut_left_open(cfg, monkeypatch):
+    from mind.audio.display import Display
+
+    buffer = io.StringIO()
+    display = Display(stream=buffer)
+    monkeypatch.setattr(app, "terminal", display)
+
+    turn = "turn-cut"
+    cell = [None]
+    connection = (
+        ScriptedConnection()
+        .events(
+            {"type": "turn.start", "turn_id": turn},
+            {"type": "assistant.delta", "turn_id": turn, "text": "First."},
+        )
+        .then(lambda: cell.__setitem__(0, turn))
+        .events(
+            {"type": "assistant.delta", "turn_id": turn, "text": " tail"},
+            {"type": "assistant.end", "turn_id": turn, "display_text": "First. tail"},
+        )
+    )
+
+    speech, _, _ = _read_scripted(connection, cut=cell)
+
+    # The next answer must start on a new line, not at the end of the muted tail.
+    display.chunk("next")
+    display.end()
+
+    assert buffer.getvalue() == "mind › First.\nnext\n"
+    assert [item.text for item in _queued(speech)] == ["First."], "the muted tail never reaches playback"
+
+
+# T-AUD-84
+def test_a_cut_turn_with_no_deltas_is_trusted_from_the_empty_prefix():
+    """An empty local text is a prefix of every display_text; the cut point is zero."""
+    turn = "turn-cut-empty"
+    ledger = PlaybackLedger()
+    ledger.begin(turn)  # playback reached the player, so the turn is in flight
+    ledger.request(turn, REPORT_BARGE_IN)
+
+    connection = ScriptedConnection().events(
+        {"type": "turn.start", "turn_id": turn},
+        {"type": "assistant.end", "turn_id": turn, "display_text": "The whole answer was never heard."},
+    )
+
+    speech, ledger, _ = _read_scripted(connection, ledger, cut=[turn])
+
+    assert _queued(speech) == []
+    ready = ledger.take_ready(now=time.monotonic(), drained=True)
+    assert [(report.turn_id, report.reason, report.heard_chars) for report in ready] == [
+        (turn, REPORT_BARGE_IN, 0)
+    ]
+
+
+# T-AUD-85
+def test_a_sanitizer_failure_after_playback_began_reports_the_hole_once(cfg, monkeypatch):
+    tts = FakeTTS(seconds=0.05)
+    rig = _speak(cfg, monkeypatch, tts)
+    original = app.sanitize_for_speech
+
+    def flaky(text, **kwargs):
+        if text.startswith("bad"):
+            raise ValueError("bad sentence")
+        return original(text, **kwargs)
+
+    monkeypatch.setattr(app, "sanitize_for_speech", flaky)
+    try:
+        good = "One sentence."  # 13 characters
+        rig.speech.put(SpeechItem("turn-bad", good, 13))
+        rig.speech.put(SpeechItem("turn-bad", "bad one", 20))
+        rig.speech.put(SpeechItem("turn-bad", "bad two", 27))
+        rig.speech.put(SpeechItem("turn-bad", "bad narration", None))
+
+        assert _wait_until(lambda: rig.speech.empty() and rig.idle.is_set())
+        assert rig.thread.is_alive(), "one bad sentence must not end the thread, let alone four"
+        assert good in tts.synthesized
+        assert not any(text.startswith("bad") for text in tts.synthesized)
+        assert len([r for r in rig.ledger.requests if r == ("turn-bad", "truncated")]) == 3, (
+            "every dropped item marks its hole, including the narration with no cum_chars"
+        )
+
+        assert _wait_until(lambda: rig.ledger.drained("turn-bad", now=time.monotonic()))
+        rig.ledger.resolve("turn-bad", trusted=True)
+        reports = rig.ledger.take_ready(now=time.monotonic(), drained=True)
+        assert [(r.turn_id, r.reason, r.heard_chars) for r in reports] == [
+            ("turn-bad", REPORT_TRUNCATED, len(good))
+        ], "the hole starts where the first dropped sentence would have"
+    finally:
+        rig.close()
+
+
+# T-AUD-86
+def test_a_sanitizer_failure_for_every_item_still_drains_and_keeps_the_thread(cfg, monkeypatch):
+    tts = FakeTTS(seconds=0.05)
+    rig = _speak(cfg, monkeypatch, tts)
+
+    def always_fails(text, **kwargs):
+        raise ValueError("bad sentence")
+
+    monkeypatch.setattr(app, "sanitize_for_speech", always_fails)
+    try:
+        rig.speech.put(SpeechItem("turn-all-bad", "bad one", 7))
+        rig.speech.put(SpeechItem("turn-all-bad", "bad two", 14))
+
+        assert _wait_until(lambda: rig.speech.empty() and rig.idle.is_set()), "the queue must drain"
+        assert rig.thread.is_alive(), "the whole voice must survive every sentence failing"
+        assert tts.synthesized == ["ok"], "nothing past the warm-up may be synthesized"
+    finally:
+        rig.close()
+
+
+# T-AUD-87
+def test_the_gate_timeline_can_be_frozen_and_resumed_with_an_injected_clock():
+    clock = [100.0]
+    far_active = threading.Event()
+    gate = PlaybackGate(far_active, margin_s=0.2, now=lambda: clock[0])
+
+    assert gate.mark(1.0) == 101.0
+    clock[0] = 101.1
+    assert gate.tick() is False, "the margin has not elapsed"
+    clock[0] = 101.2
+    assert gate.tick() is True, "the deadline plus the margin opens the microphone"
+
+    # A paused player does not advance its own timeline.
+    assert gate.mark(2.0) == 103.2
+    clock[0] = 102.0
+    gate.hold()
+    clock[0] = 110.0
+    assert gate.pending_s == pytest.approx(1.2), "the queue stops draining at the hold"
+    assert gate.tick() is False
+
+    gate.resume()
+    assert gate.pending_s == pytest.approx(1.2), "resume shifts the deadline by the held time"
+    clock[0] = 111.2
+    assert gate.tick() is False
+    clock[0] = 111.4
+    assert gate.tick() is True

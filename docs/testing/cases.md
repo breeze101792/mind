@@ -184,6 +184,10 @@
 | T-AGT-46 | U | 合併回合的 `_build_messages()` 拋錯（`load_recent_turns` 拋一次），fallback 句已寫入記錄 | 回合以 `reason=error` 結束、模型未被呼叫；`delivered=false`、當下沒有 `job.report`；批次回到清單，開閘後的 `report` 回合帶同一組 `job_ids` 且只回報一次 |
 | T-AGT-47 | U | `Memory.append_turn` 對已收下的合併回合拋一次 | 沒有 `turn.end`、只發 `ERR-AGT-001`；合併回合沒有任何記錄、`delivered=false`；批次只放回一次（報告的 `job_ids` 不重複）；`append_turn` 恢復後，重試的 `report` 回合是唯一一則 `job.report` |
 | T-AGT-48 | I | 舊的合併計時器仍在等閘門時：`input.text` 收養 A 的批次、任務 B 隨後完成 | 舊計時器不得取走新批次：閘門關閉期間沒有 B 的 `report` 回合、沒有 `job.report`、`delivered=false`；開閘後 B 恰好回報一次、`delivered=true` |
+| T-AGT-49 | U | 合併回合以 `error` 回滾後，下一個 `input.text` 立即收養同一批次 | 第二次回合為 `kind=user`、帶 `report_ids` 與來源子句；沒有 `job.report`；`delivered=true`；失敗回合同樣沒有 `report_ids` |
+| T-AGT-50 | I | 兩次相隔的任務完成（各一輪報告） | 兩則 `job.report`，各只帶自己的 `job_ids`；兩個 `turn_id` 不同；兩者 `delivered=true` |
+| T-AGT-51 | U | `input.state` 連續送三次 `true`，之後連送三次 `false` | 期間不出報告；釋放後恰好一則 `job.report`；重複值不產生第二次 |
+| T-AGT-52 | I | `report_hold_max_ms` 設為 10^9，擷取中任務完成後再送 `false` | 等待期間不出報告（不會溢位或忙等）；釋放後立即回報一次 |
 
 ## 對話（CONV）
 
@@ -310,6 +314,23 @@
 | T-AUD-71 | U | 插話成立後，已切回合的 `narration`（`turn_id` 相同）遲到 | 不顯示、不入佇列；`turn_id` 不同的進度句不受影響 |
 | T-AUD-72 | U | `sanitize_for_speech` 收到 `arXiv 2606.09900`、`0007`、16 位數字 | 不拋錯；小數的整數部分正確分組、前導零與超長數字逐位讀出 |
 | T-AUD-73 | U | 單句的 `sanitize_for_speech` 拋錯（其餘正常） | speak thread 存活；該句不合成、以 `truncated` 回報；下一句照常播放 |
+| T-AUD-74 | U | `BargeInArbiter` 以 100 ms 音框餵入，並以 32 ms 音框各少一框 | 200 ms 整（2×100）回 `pause`；100 ms 不回。500 ms 整回 `ready`；400 ms 不回。32 ms 音框下 192 ms 不暫停、480 ms 不 `ready` |
+| T-AUD-75 | U | 同一答案先 224 ms 暫停、靜音超過 1500 ms 恢復、再一次 224 ms | 第二次照樣 `pause`；`burst_ms` 為 224（第二次的爆發），不是兩次相加 |
+| T-AUD-76 | U | `_commit_barge_in`：有 `turn_id`，以及 `turn_id=None`（報告回合的 `turn.end` 之後） | 有 id：cut 格先設、`interrupt` 後設、`pause` 清除、恰好一則 `turn.cancel`；`None`：仍設 `interrupt`、清 `pause`，不送 `turn.cancel`、不動 cut 格 |
+| T-AUD-77 | U | 暫停那一幀辨識同時定稿（burst 224 ms） | 丟棄；沒有 `turn.cancel`、沒有 `input.text`、播放器未被 abort |
+| T-AUD-78 | U | 512 ms 語音、辨識定稿為全空白 | 空白不是文字：不成立、不送 `turn.cancel`／`input.text` |
+| T-AUD-79 | U | `job.report` 回合的 `turn.end` 早於音訊；播放中插話 512 ms | 切斷音訊（abort）；沒有 `turn.cancel`（已無活動回合）；仍有 `input.text` 與 `speech.report{barge_in, heard_chars=0}` |
+| T-AUD-80 | U | 暫停中 AEC 拋錯而降級為 `half-duplex` | 降級時清除 `pause` 並重設仲裁器；watchdog 不會持續 hold，播放器可續播、麥克風照常開（修正後通過） |
+| T-AUD-81 | U | 已切回合的 `job.report` | 不顯示、不入佇列；其他回合的 `job.report` 照常 |
+| T-AUD-82 | U | 已切回合之外的另一回合 `turn.end`，之後已切回合的遲到 `assistant.delta` | 另一回合的 `turn.end` 不清 cut 格；已切回合的 delta 仍靜音；該回合自己的 `turn.end` 才清空 |
+| T-AUD-83 | U | 切點前已開答案行，之後已切回合的 `assistant.end` 尾句 | 尾句不印；答案行被關閉，下一個答案從新行開始 |
+| T-AUD-84 | U | 已切回合在沒有任何 `assistant.delta` 時收到 `assistant.end`（`display_text` 非空） | 空字串是任何字串的前綴 → `trusted=True`；回報 `speech.report{barge_in, heard_chars=0}` |
+| T-AUD-85 | U | 播放開始後才遇到 sanitizer 失敗（含 `cum_chars=None` 的旁白） | 每次都 `mark_truncated`；該回合恰一則 `truncated`，切點夾在第一個洞的起點（等於已播完的字數）；旁白失敗不推進切點；執行緒存活 |
+| T-AUD-86 | U | sanitizer 對每一個項目都失敗 | 執行緒存活；佇列排空、`idle` 設定；除了暖機外沒有合成任何句子 |
+| T-AUD-87 | U | `PlaybackGate` 注入假時鐘：margin、`hold()`、`resume()` | 截止時間＋margin 才開麥；hold 期間 `tick()` 不開、`pending_s` 凍結；resume 依暫停長度平移截止時間，之後才開麥 |
+| T-AUD-88 | U | `numbers_to_words` 邊界：0、0.0、`.5`、`5.`、`1,2,3`、`1,234.567`、`007.5`、999、1000、10^12、10^12−1、10^15、100 位數、百分比小數、全形數字 | 逐項念對且不拋錯；前導零與超過命名尺度的值逐位讀；百分比附 `percent` |
+| T-AUD-89 | U | 數字在行內程式碼與 URL 內 | code/URL 先被替換；兩者的數字不被逐字念出；句子中的一般數字照常念 |
+| T-AUD-90 | U | 5000 位數字（超過 Python 4300 位轉整數上限） | 不呼叫 `int()`，直接逐位讀；`numbers_to_words` 對任何長度都不拋錯（修正後通過） |
 | T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
 | T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
 | T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |
@@ -353,6 +374,8 @@
 | T-DMN-12 | U | pid 檔指向已死的 pid、指向非 `mind` 的行程、以及沒有 pid 檔但 socket 仍有人服務 | 三者都不送任何訊號；已死者回報 `daemon is not running`；另兩者拒絕並以結束碼 1 結束 |
 | T-DMN-13 | U | `mind daemon`、`--start`、`--stop`、`--restart` 的參數，以及 `--stop --restart` 並用 | 無參數等於 `--start`；其餘對應正確；並用兩個動作選項為用法錯誤（結束碼 2）；`--help` 列出三者 |
 | T-DMN-14 | U | `mind status`，有 pid 檔與沒有時 | 分別印出 `pid <n>` 與 `pid (not running)` |
+| T-DMN-15 | I | `input.state` 送 `null`、`0` | 各回一次 `bad_request`；閘門維持關閉；之後 `false` 才放出批次 |
+| T-DMN-16 | I | `speech.report` 缺 `turn_id`、`heard_chars` 為 bool／字串／超上限、`turn_id` 非字串；以及前端送 `job.report` | 全部回 `bad_request`；不寫 `playback` 記錄（`job.report` 不是入站型別） |
 
 ## toolshell（SH）
 

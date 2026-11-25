@@ -86,6 +86,8 @@ _SCALES = (
 )
 # Beyond this a named scale stops being something a person says; read digits.
 _LARGEST_NAMED = _SCALES[0][0] * 1000
+# int() refuses very long strings, and no scale above this one has a name.
+_MAX_GROUPED_DIGITS = len(str(_SCALES[0][0])) + 2
 
 
 def _below_thousand(value: int) -> list[str]:
@@ -125,6 +127,15 @@ def _integer_words(value: int) -> list[str]:
     return parts or [_ONES[0]]
 
 
+def _words_for_digits(digits: str) -> list[str]:
+    """Group a value that fits a named scale; read longer runs digit by digit."""
+    value = digits.lstrip("0") or "0"
+    if len(value) > _MAX_GROUPED_DIGITS:
+        # int() has a digit limit (~4300) and no named scale covers this.
+        return _digits(value)
+    return _integer_words(int(value))
+
+
 def numbers_to_words(token: str) -> str:
     """Render a number the way a person would say it; never raises."""
     percent = token.endswith("%")
@@ -135,10 +146,10 @@ def numbers_to_words(token: str) -> str:
             # A leading zero means an id, not a count: 007 is "zero zero seven".
             left = _digits(whole)
         else:
-            left = _integer_words(int(whole or 0))
+            left = _words_for_digits(whole or "0")
         spoken = " ".join(left) + " point " + " ".join(_digits(fraction))
     elif len(token) > 1 and token.startswith("0"):
         spoken = " ".join(_digits(token))
     else:
-        spoken = " ".join(_integer_words(int(token or 0)))
+        spoken = " ".join(_words_for_digits(token or "0"))
     return spoken + (" percent" if percent else "")

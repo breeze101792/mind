@@ -264,3 +264,63 @@ async def test_session_new_reopens_the_old_gate_and_starts_the_new_one_open(cfg,
 
     assert _reports(events)[0].payload["job_ids"] == [old_job.job_id]
     assert _reports(fresh_events)[0].payload["job_ids"] == [new_job.job_id]
+
+
+# T-DMN-15
+async def test_input_state_rejects_null_and_zero_and_leaves_the_gate_closed(cfg, mcp_server):
+    fast = _fast(cfg)
+    async with agent_stack(fast, mcp_server, [Script(["ok"])]) as stack:
+        services = _services(fast, stack)
+        connection = _connection()
+        await _dispatch(services, connection, b'{"type":"input.state","capturing":true}\n')
+
+        for raw in (
+            b'{"type":"input.state","capturing":null}\n',
+            b'{"type":"input.state","capturing":0}\n',
+        ):
+            await _dispatch(services, connection, raw)
+
+        replies = _replies(connection.writer)
+        assert [reply["code"] for reply in replies] == ["bad_request"] * 2, replies
+
+        job = await _finish(services)
+        held = await _quiet(stack.bus, window=0.2)
+        assert not _reports(held), "neither null nor 0 may open the gate"
+
+        subscription = stack.bus.subscribe("s1")
+        collecting = _await_report(subscription)
+        await _dispatch(services, connection, b'{"type":"input.state","capturing":false}\n')
+        events = await collecting
+
+    assert _reports(events)[0].payload["job_ids"] == [job.job_id]
+
+
+# T-DMN-16
+async def test_speech_report_rejects_malformed_fields_and_job_report_is_not_inbound(cfg, mcp_server):
+    from mind.core.agent import MAX_HEARD_CHARS
+
+    fast = _fast(cfg)
+    async with agent_stack(fast, mcp_server, [Script(["ok"])]) as stack:
+        services = _services(fast, stack)
+        connection = _connection()
+        malformed = [
+            b'{"type":"speech.report","heard_chars":1,"reason":"barge_in"}\n',
+            b'{"type":"speech.report","turn_id":"t","heard_chars":true}\n',
+            b'{"type":"speech.report","turn_id":"t","heard_chars":"1"}\n',
+            b'{"type":"speech.report","turn_id":5,"heard_chars":1}\n',
+            json.dumps(
+                {"type": "speech.report", "turn_id": "t", "heard_chars": MAX_HEARD_CHARS + 1}
+            ).encode()
+            + b"\n",
+            b'{"type":"job.report","turn_id":"t","text":"x"}\n',
+        ]
+
+        for raw in malformed:
+            await _dispatch(services, connection, raw)
+
+        replies = _replies(connection.writer)
+        assert [reply["code"] for reply in replies] == ["bad_request"] * len(malformed), replies
+        session = stack.memory.session_path("s1")
+        assert not session.exists() or "playback" not in session.read_text(encoding="utf-8"), (
+            "a malformed report must not write a playback record"
+        )

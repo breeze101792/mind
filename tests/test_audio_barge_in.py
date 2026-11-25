@@ -110,6 +110,21 @@ class _StubCanceller:
         return [sample * self.residual_gain for sample in chunk]
 
 
+class _RaisingCanceller(_StubCanceller):
+    """Double talk until the given call, then the native canceller fails."""
+
+    def __init__(self, *, fail_after: int) -> None:
+        super().__init__(residual_gain=1.0)
+        self.fail_after = fail_after
+        self.calls = 0
+
+    def process_chunk(self, chunk, reference):
+        self.calls += 1
+        if self.calls >= self.fail_after:
+            raise RuntimeError("aec failed")
+        return super().process_chunk(chunk, reference)
+
+
 class _SessionPlayer:
     def __init__(self, rate: int, device: str = "", *, state) -> None:
         self.rate = rate
@@ -856,3 +871,252 @@ def test_a_pause_in_the_last_samples_of_the_answer_still_commits(cfg, monkeypatc
 )
 def test_the_timeline_expiring_while_paused_leaves_the_fragment_as_a_turn():
     """The row is in docs/architecture/conversation-state-machine.md §3.5, last line."""
+
+
+# --- thresholds, commits, and the reader's cut cell ------------------------------
+
+
+# T-AUD-74
+def test_the_pause_and_commit_thresholds_are_inclusive_at_the_frame():
+    """200 ms and 500 ms are `>=`; one 32 ms frame under each must do nothing."""
+    # A 100 ms frame can land exactly on the boundary.
+    exact = app.BargeInArbiter(frame_ms=100)
+    assert exact.feed(True, 0.1) is None, "100 ms is one frame under the pause gate"
+    assert exact.feed(True, 0.2) == "pause", "200 ms is exactly the pause gate"
+    assert exact.feed(True, 0.3) is None
+    assert exact.feed(True, 0.4) is None, "400 ms is one frame under the commit gate"
+    assert exact.feed(True, 0.5) == "ready", "500 ms is exactly the commit gate"
+
+    # The real 32 ms frame: 192 ms is not a pause, 224 ms is.
+    under = app.BargeInArbiter(frame_ms=32)
+    first = [under.feed(True, index * 0.032) for index in range(1, 7)]
+    assert first == [None] * 6, "6 frames are 192 ms, under the 200 ms gate"
+    assert under.feed(True, 7 * 0.032) == "pause"
+
+    # 480 ms of speech is one 32 ms frame under the 500 ms floor.
+    short = app.BargeInArbiter(frame_ms=32)
+    decisions = [short.feed(True, index * 0.032) for index in range(1, 16)]
+    assert "ready" not in decisions, "15 frames are 480 ms, under the 500 ms floor"
+    assert short.feed(True, 16 * 0.032) == "ready"
+
+
+# T-AUD-75
+def test_a_second_pause_in_the_same_answer_starts_a_fresh_burst():
+    arbiter = app.BargeInArbiter(frame_ms=32)
+    now = 0.0
+    decisions: list[str | None] = []
+    for _ in range(PAUSE_FRAMES):
+        now += 0.032
+        decisions.append(arbiter.feed(True, now))
+    assert decisions.count("pause") == 1
+    assert arbiter.burst_ms == 224
+
+    now += app.BARGE_IN_GRACE_MS / 1000 + 0.1
+    assert arbiter.feed(False, now) == "resume"
+    assert not arbiter.paused
+
+    for _ in range(PAUSE_FRAMES):
+        now += 0.032
+        decisions.append(arbiter.feed(True, now))
+
+    assert decisions.count("pause") == 2, "a resumed alarm may pause again in the same answer"
+    assert arbiter.burst_ms == 224, "the second burst is its own, not the sum of both"
+
+
+class _OrderedEvent(threading.Event):
+    """An Event whose `set()` can assert the state the caller must have reached first."""
+
+    def __init__(self, check) -> None:
+        super().__init__()
+        self._check = check
+
+    def set(self) -> None:
+        self._check()
+        super().set()
+
+
+# T-AUD-76
+def test_a_commit_cuts_first_and_a_commit_without_a_turn_cancels_nothing():
+    connection = _SessionSocket()
+    cut_turn = [None]
+
+    def cut_cell_is_already_set() -> None:
+        assert cut_turn[0] == "turn-live", "the reader must be muted before the interrupt is set"
+
+    interrupt = _OrderedEvent(cut_cell_is_already_set)
+    pause = threading.Event()
+    pause.set()
+
+    app._commit_barge_in(connection, "turn-live", interrupt, pause, cut_turn)
+
+    assert cut_turn == ["turn-live"]
+    assert interrupt.is_set()
+    assert not pause.is_set(), "a committed pause would hold the next answer"
+    assert connection.sent == [{"type": "turn.cancel", "id": "audio", "turn_id": "turn-live"}]
+
+    # A `job.report` turn's audio plays after its `turn.end`, so there is no
+    # active turn to cancel; cutting it must still stop playback.
+    connection = _SessionSocket()
+    cut_turn = [None]
+    interrupt = threading.Event()
+    pause = threading.Event()
+    pause.set()
+
+    app._commit_barge_in(connection, None, interrupt, pause, cut_turn)
+
+    assert connection.sent == [], "there is no turn to cancel"
+    assert cut_turn == [None], "there is no turn to mute"
+    assert interrupt.is_set(), "the player still has to stop"
+    assert not pause.is_set()
+
+
+class _UtterOnPausePipeline:
+    """Stands in for `VoicePipeline` so the finalising frame is exact."""
+
+    def __init__(self, *, finalise_on: int, text: str, **kwargs) -> None:
+        self._finalise_on = finalise_on
+        self._text = text
+        self._fed = 0
+        self.capturing = False
+        self.discarded = 0
+
+    def feed(self, chunk):
+        self._fed += 1
+        if self._fed == self._finalise_on:
+            return app.Utterance(self._text, [])
+        return None
+
+    def finish(self):
+        return app.Utterance("", [])
+
+    def discard(self) -> None:
+        self.discarded += 1
+
+
+# T-AUD-77
+def test_an_utterance_finalising_on_the_pause_frame_is_dropped(cfg, monkeypatch):
+    """The pause sets on the same frame the recogniser ends; the burst is still short."""
+    monkeypatch.setattr(
+        app,
+        "VoicePipeline",
+        lambda **kwargs: _UtterOnPausePipeline(finalise_on=PAUSE_FRAMES, text=SIX_CHARS),
+    )
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from _loud_frames(PAUSE_FRAMES + 2)
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    kinds = [message.get("type") for message in connection.sent]
+    assert "turn.cancel" not in kinds, "224 ms is below the 500 ms floor"
+    assert "input.text" not in kinds
+    assert rig.aborts == 0
+
+
+# T-AUD-78
+def test_a_whitespace_only_transcript_is_not_words(cfg, monkeypatch):
+    """The pipeline strips a transcript, so spaces are the same as nothing."""
+    asr = _ScriptedASR(["   "])
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from _loud_frames(COMMIT_FRAMES)
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=asr
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert asr.finalised == ["   "], "the fragment was recognised and then stripped"
+    kinds = [message.get("type") for message in connection.sent]
+    assert "turn.cancel" not in kinds, "spaces are not words to commit an interruption"
+    assert "input.text" not in kinds
+    assert rig.aborts == 0
+
+
+REPORT_TURN = "turn-report-live"
+REPORT_TEXT = "The lookup finished and the answer is forty two."
+REPORT_DONE_EVENTS = [
+    {"type": "turn.start", "turn_id": REPORT_TURN, "kind": "report"},
+    {"type": "job.report", "turn_id": REPORT_TURN, "text": REPORT_TEXT},
+    {"type": "assistant.end", "turn_id": REPORT_TURN, "display_text": REPORT_TEXT},
+    {"type": "turn.end", "turn_id": REPORT_TURN, "reason": "complete"},
+]
+
+
+# T-AUD-79
+def test_cutting_a_reports_audio_after_its_turn_end_cancels_nothing(cfg, monkeypatch):
+    """The report's `turn.end` precedes its audio, so there is no active turn."""
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from _loud_frames(COMMIT_FRAMES)
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        _wait_until(
+            lambda: rig.ledger is not None and (REPORT_TURN, "barge_in") in rig.ledger.requests,
+            timeout=1.0,
+        )
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch,
+        cfg,
+        frames=frames,
+        events=REPORT_DONE_EVENTS,
+        barge_in="door",
+        door=DOOR,
+        asr=_WordASR(),
+        tts=_SessionTTS(seconds=3.0),
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.aborts == 1, "the report's audio is still cut"
+    assert not [m for m in connection.sent if m.get("type") == "turn.cancel"], (
+        "a turn that already ended has nothing to cancel"
+    )
+    assert [m for m in connection.sent if m.get("type") == "input.text"], (
+        "the words are still the user's next turn"
+    )
+    reports = [m for m in connection.sent if m.get("type") == "speech.report"]
+    assert [(m["turn_id"], m["reason"], m["heard_chars"]) for m in reports] == [
+        (REPORT_TURN, "barge_in", 0)
+    ], "the report still says where its playback was cut"
+
+
+# T-AUD-80
+def test_degrading_to_half_duplex_while_paused_releases_the_pause(cfg, monkeypatch):
+    seen: dict[str, threading.Event | None] = {}
+    original = app._write
+
+    def spy(player, samples, cancel, pause=None):
+        seen["pause"] = pause
+        return original(player, samples, cancel, pause)
+
+    monkeypatch.setattr(app, "_write", spy)
+    canceller = _RaisingCanceller(fail_after=PAUSE_FRAMES + 1)
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from _loud_frames(PAUSE_FRAMES)
+        yield from _loud_frames(2)  # the canceller raises here
+        yield from _loud_frames(2)  # half-duplex now: the session just skips these
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, canceller=canceller, events=PLAYING_EVENTS
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert seen.get("pause") is not None
+    assert not seen["pause"].is_set(), "a pause left over after the mode changed freezes the session"

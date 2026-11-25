@@ -551,6 +551,10 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 _warn(f"{ERR_AUD_007} the reference signal is unusable; half-duplex for this session")
                 aec = None
                 barge_in_mode[0] = HALF_DUPLEX_MODE
+                # A tentative pause would otherwise keep the watchdog holding the
+                # gate, and half-duplex skips every frame that could clear it.
+                pause.clear()
+                arbiter.reset()
             far = far_active.is_set()
             if far and barge_in_mode[0] == HALF_DUPLEX_MODE:
                 # While we are speaking, captured audio is our own voice: AEC
@@ -578,6 +582,9 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     barge_in_mode[0] = HALF_DUPLEX_MODE
                     if reference is not None:
                         reference.clear()
+                    # Half-duplex drops every later frame, so nothing else can
+                    # release a pause set before the canceller failed.
+                    pause.clear()
                     arbiter.reset()
                     continue
                 aec_ran = True

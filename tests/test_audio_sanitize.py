@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from mind.audio.sanitize import numbers_to_words, sanitize_for_speech
 
 
@@ -102,3 +104,56 @@ def test_the_sentence_that_crashed_the_voice_is_speakable():
     )
     assert "2606.09900" not in spoken
     assert "point" in spoken
+
+
+# T-AUD-88
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        ("0", "zero"),
+        ("0.0", "zero point zero"),
+        (".5", "zero point five"),
+        ("5.", "five point"),
+        ("1,2,3", "one hundred twenty three"),
+        ("1,234.567", "one thousand two hundred thirty four point five six seven"),
+        ("007.5", "zero zero seven point five"),
+        ("999", "nine hundred ninety nine"),
+        ("1000", "one thousand"),
+        ("1000000000000", "one trillion"),
+        ("999999999999", "nine hundred ninety nine billion nine hundred ninety nine million nine hundred ninety nine thousand nine hundred ninety nine"),
+        ("12.5%", "twelve point five percent"),
+        ("１２３", "one hundred twenty three"),
+    ],
+)
+def test_number_edges_are_spoken_and_never_raise(token, expected):
+    assert numbers_to_words(token).strip() == expected
+
+
+# T-AUD-88
+def test_a_hundred_digit_run_is_read_digit_by_digit_without_raising():
+    spoken = numbers_to_words("9" * 100)
+    assert len(spoken.split()) == 100
+    assert set(spoken.split()) == {"nine"}
+
+
+# T-AUD-88
+def test_scales_past_the_named_trillions_are_read_digit_by_digit():
+    # 10^15 is the first value past the named scales; 10^12 - 1 is the largest
+    # value that still has a name for every group.
+    assert numbers_to_words("1000000000000000").split()[:2] == ["one", "zero"]
+    assert numbers_to_words("999999999999").startswith("nine hundred ninety nine billion")
+
+
+# T-AUD-89
+def test_digits_inside_code_and_urls_are_substituted_before_they_are_spoken():
+    spoken = sanitize_for_speech("Run `12345` then see https://example.com/67890 and 42.")
+    assert "12345" not in spoken
+    assert "67890" not in spoken
+    assert "one two three four five" not in spoken, "code is dropped, not spelled out"
+    assert "six seven eight nine zero" not in spoken, "a URL is a link, not a number"
+    assert "forty two" in spoken, "the prose number is still spoken"
+
+
+# T-AUD-90
+def test_a_number_past_the_interpreter_digit_limit_is_read_as_digits():
+    assert numbers_to_words("9" * 5000).startswith("nine nine nine")

@@ -149,10 +149,16 @@
 | T-AGT-16～21 | MOD-0003「報告回合的 payload」、措辭規則、來源子句；REQ-JOB-009、REQ-SUB-013 |
 | T-AGT-22～27 | MOD-0003 renderer 的單行化、`已讀取` 只給次數、快速路徑、非 spawn 的界線、失敗回合不加子句 |
 | T-AGT-32～45 | MOD-0003「報告合併」的閘門、收養、五條回滾、outbox 與非回滾情形；ADR-0015；`schemas.md` §1 `input.state`、§4 不變量 5 |
+| T-AGT-49～52 | MOD-0003「報告合併」的回滾後收養、批次邊界、`input.state` 冪等與超大上限；ADR-0015 |
 | T-AUD-55～71 | MOD-0011「說話中不開播」、「插話判定」、已切回合的輸出抑制；不變量 10～13；ADR-0015～0017 |
 | T-AUD-72、T-AUD-73 | `audio/sanitize.py` 的數字轉寫與播放執行緒的容錯；REQ-VOICE-006、019 |
+| T-AUD-74～80 | MOD-0011「插話判定」、`BargeInArbiter` 的邊界、`_commit_barge_in` 與已切回合的輸出抑制；ADR-0015～0017；ERR-AUD-007 |
+| T-AUD-81～84 | ADR-0017 的 `job.report`、`turn.end` 清理、終端行與空前綴信任；MOD-0011 不變量 10～13 |
+| T-AUD-85～87 | `_speak_loop` 的 sanitizer 容錯與 `truncated` 回報；`PlaybackGate` 的 hold／resume 時間軸；ERR-AUD-005 |
+| T-AUD-88～90 | `audio/sanitize.py` 的數字邊界與「不拋錯」契約（最後一項為已知缺陷）；REQ-VOICE-006、019 |
 | T-MODEL-01～03 | 真實模型的串流、工具呼叫與端到端案例（`-m model`）；`tests/test_conversation.py` |
 | T-DMN-07～10 | `protocols.md` §1 控制訊息與連線生命週期；ADR-0015 |
+| T-DMN-15、T-DMN-16 | `protocols.md` §1 `input.state` 與 `speech.report` 的驗證；MOD-0001 錯誤碼 |
 | T-DMN-11～14 | `contracts/cli.md` §1、§5；MOD-0001 `stop`／`running_pid`／`pid_file` |
 | T-JOB-13、T-JOB-14 | MOD-0005 `JobResult` 契約 |
 | T-AUD-01、T-AUD-06、T-AUD-07 | MOD-0011 錯誤碼與降級 |
@@ -188,12 +194,12 @@
 | NARR | 8 | 15 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 19 | 80 | T-VOICE、T-AUD |
-| SYS | 13 | 50 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
-| 回合機制（不對應單一需求） | — | 48 | T-AGT |
+| VOICE | 19 | 97 | T-VOICE、T-AUD |
+| SYS | 13 | 52 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
+| 回合機制（不對應單一需求） | — | 52 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 15 | T-MODEL、L |
-| **合計** | **109** | **337** | |
+| **合計** | **109** | **360** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 與 `CAL-*` 都在 `cases.md` 的表格裡，全部計入。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。完整性由 `docs/testing/trace.md` 的檢查腳本核對：每個案例 ID 至少被本表引用一次，且本表不引用不存在的 ID。
 

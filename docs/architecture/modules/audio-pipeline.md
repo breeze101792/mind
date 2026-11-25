@@ -370,7 +370,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | `ERR-AUD-004` | 行程崩潰 | 核心 5 s 內偵測，降級（**未實作**） |
 | `ERR-AUD-005` | 待播佇列達 `speech_queue_max` | 丟棄新句、警告一次，排空時回報 `truncated`；不中斷播放 |
 | `ERR-AUD-006` | `speech.report` 的 `turn_id` 不存在或非 assistant 回合 | 忽略並記 warning；不得因此產生記錄或事件 |
-| `ERR-AUD-007` | 參考緩衝的來源率未知或為 0，或 AEC 在播放中失效 | 停止推入參考，記 warning，本 session 降級為 `half-duplex`（丟棄播放中的收音），並在下次啟動提示重新校正；不得用「沒有 AEC 的殘餘」繼續判定 |
+| `ERR-AUD-007` | 參考緩衝的來源率未知或為 0，或 AEC 在播放中失效 | 停止推入參考，記 warning，本 session 降級為 `half-duplex`（丟棄播放中的收音），並**清除任何暫停中的插話並重設仲裁器**（否則 watchdog 會一直 hold，播放器不續播、麥克風不開）；下次啟動提示重新校正；不得用「沒有 AEC 的殘餘」繼續判定 |
 
 ## VERIFICATION
 
