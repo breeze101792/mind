@@ -266,7 +266,7 @@
 | T-AUD-19 | H | 重採樣修正後重跑 loopback 與房間合成音 | loopback ≥41.1 dB、合成音 ≥18.1 dB；低於即改多相濾波 |
 | T-AUD-20 | U | 512 樣本音框、AEC 開啟 | 每個完整 10 ms 幀恰好讀 160 個參考樣本（512＝3 幀＋32 樣本 carry）；跑滿整段後 N 個擷取樣本恰好讀 N 個參考樣本；輸出長度等於輸入長度 |
 | T-AUD-21 | U | 佇列已空、最後一句仍在緩衝中播放時插話 | 50 ms 內處理；喇叭被 kill（恰好一次）；送出 `speech.report{reason:"barge_in", heard_chars:0}`（該句一句都沒播完） |
-| T-AUD-22 | U | 報告回合（`job.report` 單一項目）播到一半被插話 | `heard_chars > 0`；不等於 0；等於該報告已播完的字元數。最後一句播完後、裝置緩衝仍在響時的切點必須保留到該回合的回報送出，或被下一回合的播放取代為止（同一時間只保留一個） |
+| T-AUD-22 | U | 報告回合（`job.report` 單一項目）播到一半被插話 | `heard_chars > 0`；不等於 0；等於該報告已播完的字元數。最後一句播完後、裝置緩衝仍在響時的切點必須保留到該回合的回報送出，或被下一回合的播放取代為止（同一時間只保留一個）。該報告不得在插話後重播 |
 | T-AUD-23 | U | 前端漏掉一個 `assistant.delta`，`assistant.end` 的 `display_text` 不是本地字串的前綴 | 該回合不送 `speech.report`；記 warning |
 | T-AUD-24 | U | 串流合成 3 個 chunk | 每寫一個 chunk 就推入對應樣本；合成期間參考不是全零 |
 | T-AUD-25 | U | 參考來源率為 0 或未知 | 停止推入；記 warning；本 session 標記為 `half-duplex`；插話判定不再使用殘餘訊號 |
@@ -296,6 +296,20 @@
 | T-AUD-57 | U | 連續模式：開始說話 → 定稿 → 再說話 → 結束；另一輪的三條無文字結束路徑（插話被拒、`discard()`、串流結束或 Ctrl-C） | 恰好四次 `input.state`；每次 `input.text` 都在對應的 `capturing=false` 之前送出；重複值不重送；三條無文字路徑各送恰好一次 `false` |
 | T-AUD-58 | U | 等待放行期間 `cancel` 成立（上一句仍在裝置緩衝中播完時被插話） | 該項目被丟棄，不合成、不播出；`interrupt` 被清除；下一項不受影響 |
 | T-AUD-59 | U | 把上限常數縮到 100 ms（或以假時鐘注入），等待超過上限 | 放行一次、記一次警告；之後再等待時重新起算 |
+| T-AUD-60 | U | `door`，224 ms 超門檻（暫停），**立刻**改餵正常音量（高於 vad、低於 door）的 512 ms 與一句文字 | 插話成立：`turn.cancel`、`input.text`、一次 `speech.report{barge_in}`；整段（含緩衝）都進辨識 |
+| T-AUD-61 | U | 224 ms 咳嗽 ＋ 192 ms 緩衝回音（pause 後同為 vad 以上） | 合計 416 ms < 500：不成立、不取消、不送 `input.text`；咳嗽的辨識結果被丟棄 |
+| T-AUD-62 | U | `door`，暫停後定稿 6 個字、`burst_ms` 384 ms（<500） | 不成立、不送 `input.text`、不送 `turn.cancel`；文字丟棄（維持的規則，不是 bug）。「從停住處續播」的音訊面由 T-AUD-49 釘住，rig 的 fake player 不模擬續播 |
+| T-AUD-63 | U | 插話成立後，已切回合再送 `assistant.delta`（fake socket 需可中途推送） | 不顯示、不入佇列；之後沒有該回合的任何音訊 |
+| T-AUD-64 | U | 插話成立後，已切回合的 `assistant.end`（尾句非空；fake socket 可推送） | 尾句不播、不顯示；`ledger.resolve(trusted=True)` 照做；`speech.report{barge_in}` 仍然送出、`heard_chars` 等於切點 |
+| T-AUD-65 | U | 已切回合的 `turn.end`，接著新回合 `turn.start` 與答案（fake socket 可推送） | 新答案照播；舊回合一句都不播；已切集合清空 |
+| T-AUD-66 | U | 連續兩次插話：A 被切、B 播放、B 再被切（需要可推送的事件與第二段語音） | 各一組 `turn.cancel`＋`input.text`＋切點回報；A 的尾巴不出現在 B 之後 |
+| T-AUD-67 | U | 暫停成立後時間軸在 `hold()` 之前到期（答案已播完） | `unverified`：watchdog 在同一次迭代先 `hold()` 再 `tick()`，這個分支實務上不可達；保留為防禦性程式，不寫替代測試 |
+| T-AUD-68 | U | `half-duplex`，播放中說話 | 不進 pause、不取消、不送 `turn.cancel`；整段答案播完；重疊的語音不進辨識 |
+| T-AUD-69 | U | 插話成立後使用者繼續說第二句 | 第二句以新答案重新判定（200／500）；仍無舊回合音訊 |
+| T-AUD-70 | U | 暫停落在答案最後 0.2–0.3 s：緩衝播完但 `far_active` 仍真（`PlaybackGate` 注入時鐘） | 沒有可續的音；片段達 500 ms 時仍成立（`turn.cancel` 對已結束回合是 no-op），否則依 T-AUD-62 丟棄 |
+| T-AUD-71 | U | 插話成立後，已切回合的 `narration`（`turn_id` 相同）遲到 | 不顯示、不入佇列；`turn_id` 不同的進度句不受影響 |
+| T-AUD-72 | U | `sanitize_for_speech` 收到 `arXiv 2606.09900`、`0007`、16 位數字 | 不拋錯；小數的整數部分正確分組、前導零與超長數字逐位讀出 |
+| T-AUD-73 | U | 單句的 `sanitize_for_speech` 拋錯（其餘正常） | speak thread 存活；該句不合成、以 `truncated` 回報；下一句照常播放 |
 | T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
 | T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
 | T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |

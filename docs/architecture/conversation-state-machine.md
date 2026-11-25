@@ -1,6 +1,6 @@
 # 對話狀態機（權威圖）
 
-狀態：current（描述已實作的行為）· 更新：2026-11-25 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
+狀態：current（ADR-0017 已實作；第 5 列的 50 ms 競態分支為防禦性、不可達）· 更新：2026-11-25 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
 
 **維護規則（硬性）**：任何改動這一組狀態機、判定條件，或第 8 節的常數，必須在**同一個變更**裡更新這份文件；只改程式不改這張圖，視為未完成。`docs/README.md` 的索引列要在同一次變更裡一起改。
 
@@ -44,6 +44,7 @@ flowchart LR
 | `idle` | 沒有待播句子 | 播放側 |
 | `ledger` | 每回合已播到哪裡（`speech.report` 的來源） | 播放側寫、擷取側送 |
 | `arbiter` | 插話仲裁 | 擷取執行緒 |
+| `cut_turn`（ADR-0017，未實作） | 插話成立後要靜音的回合；`active_turn` 的值 | 擷取執行緒寫、reader 讀 |
 
 ## 2. 擷取迴圈（每 32 ms）
 
@@ -55,16 +56,22 @@ flowchart TD
   FAR -->|否| FEED
   FAR -->|是| MODE{"barge_in 模式"}
   MODE -->|half-duplex| DROP["丟掉這一幀"] --> F
-  MODE -->|aec / door / headphones| US["user_speech =<br/>殘餘或原始能量 > 門檻"]
-  US --> ARB["arbiter.feed()"]
+  MODE -->|aec / headphones| US1["user_speech =<br/>殘餘 > 門檻"]
+  MODE -->|door| TAIL{"已暫停？"}
+  TAIL -->|是| US2["user_speech =<br/>near > vad_threshold"]
+  TAIL -->|否| US3["user_speech =<br/>near > barge_in_door"]
+  US1 --> ARB["arbiter.feed()"]
+  US2 --> ARB
+  US3 --> ARB
   ARB --> DEC{"決策"}
   DEC -->|pause| P1["pause.set()<br/>播放器停止寫入"]
   DEC -->|resume| P2["pause.clear()<br/>pipeline.discard()"]
   DEC -->|ready / none| GATE
   P1 --> GATE
   P2 --> GATE
-  GATE{"door 模式且低於門檻？"}
-  GATE -->|是| DROP2["丟掉回音尾巴"] --> F
+  GATE{"door 且 user_speech = false？"}
+  GATE -->|是，且暫停中且 near < vad| SIL["餵安靜<br/>讓句子能結束"] --> FEED
+  GATE -->|是| DROP2["丟掉回音"] --> F
   GATE -->|否| FEED["pipeline.feed()"]
   FEED --> UT{"語句定稿？"}
   UT -->|否| F
@@ -78,7 +85,8 @@ flowchart TD
 重點：
 
 - `half-duplex` 在播放中把整幀丟掉，包含你正在講的話；這是本機校正結果（`echo_erle_db` 約 1 dB，見 `calibration.md`）。
-- `door` 模式只把超過 `barge_in_door` 的音框送進辨識，所以**能辨識出字就代表是近端**；`burst_ms` 只是「有多少音框超過門檻」。
+- `door` 模式只把超過 `barge_in_door` 的音框送進辨識，所以**能辨識出字就代表是近端**；`burst_ms` 只是「有多少音框超過目前生效的門檻」。
+- **門檻在 pause 的那一刻就換（ADR-0016）。** 播放器停止寫入後，判定（計數與餵入）從 `barge_in_door` 切回 `vad_threshold`；緩衝裡剩下約 0.2 s 的助理聲音會一起被餵進辨識、也會計數。使用者的聲音比回音大，這個混合是刻意接受的。
 - 一般端點是「安靜 1200 ms 且文字 300 ms 沒變」；插話路徑的定稿也走同一條，只是之後由 `pause` 與 `burst_ms` 決定要不要成立。
 
 ## 3. 插話仲裁器
@@ -108,6 +116,64 @@ stateDiagram-v2
 ```
 
 成立時 `_commit_barge_in()` 依序做：`interrupt.set()` → `pause.clear()` → `turn.cancel`；接著 `_send_input()` 把定稿文字以 `input.text` 送出。不成立時不送任何訊息，等 `resume` 把管線清掉。
+
+## 3.5 插話呼叫：狀態機與案例
+
+「打斷」對使用者的意思是：**那一段答案不會再出現**——不是剩下的句子、不是已合成的那一句、也不是之後才到的文字。唯一可能還聽得到的是裝置裡已經排隊的 ≤300 ms。
+
+| 狀態 | 意思 |
+| --- | --- |
+| `speaking` | 助理在講；麥克風照模式的門檻判定 |
+| `paused` | 試探成立，播放器停止寫入，時間軸凍結；正在等文字與計時 |
+| `interrupted` | 插話成立；該回合永久靜音，直到它的 `turn.end` |
+| `answer-over` | 答案播完（自然排空或已切）；之後照一般收音 |
+
+| 從 → 到 | 事件 | 條件 | 使用者看到／聽到 | 送給核心 |
+| --- | --- | --- | --- | --- |
+| `speaking` → `paused` | 連續 ≥200 ms 超門檻 | `far_active`，且該模式的判定成立 | 在下一個 20 ms 切片停住；佇列留著；裝置裡 ≤300 ms 可能播完 | 無 |
+| `paused` → `paused` | pause 成立後的第一幀 | `door` 模式 | 無聲變化；判定從 door 切到 vad，音框開始計數並餵進辨識（ADR-0016） | 無 |
+| `paused` → `speaking` | 最後一個超門檻音框後安靜 1500 ms | 沒有成立 | 從停住的那個樣本續播；不重播、不跳過；辨識狀態丟棄 | 無 |
+| `paused` → `paused` | 語句定稿 | 沒有文字，或 `burst_ms` < 500 | 無聲；已辨識的文字丟棄；暫停持續到寬限到期 | 無 |
+| `paused` → `interrupted` | 語句定稿 | 有文字 **且** `burst_ms` ≥ 500 | 答案立刻永久靜音 | `turn.cancel` → `input.text`；下一幀送 `speech.report{barge_in}` |
+| `interrupted` → `interrupted` | 該回合的 `assistant.delta` / `assistant.end` 尾句 / `narration` 遲到 | 事件屬於已切回合（`active_turn`） | 必須無聲（ADR-0017；今天還會播） | 無（記帳與狀態重設照做，見下） |
+| `interrupted` → 新回合 | 新回合的 `turn.start` 與第一句 | 使用者已放開 | 只聽到新答案；舊答案不續播、不重試、不摘要 | 新回合照常 |
+| `paused` → `answer-over` | `far_active` 在成立前自己清掉 | 防禦性；實務上不可達（見下） | 播放已結束，麥克風照一般收音 | 片段定稿後 `input.text` |
+
+暫停時，緩衝裡的音會照樣播完（停止寫入不會讓管線裡那 0.17 s 消失），`far_active` 卻不會因此清掉——`hold()` 凍結時間軸，`tick()` 不開麥。ADR-0016 的處理是把這段緩衝當成「你已經在講」的一部分：計數與辨識都從 pause 起照 vad 走，所以「你聽到答案結束」可以發生在任何靠末尾的暫停（第 5 列）。相對地，「`far_active` 自己清掉」實務上**不可達**：watchdog 在同一次 50 ms 迭代裡先 `hold()` 再 `tick()`，而 `hold()` 之後 `tick()` 不會成立；剩下的窗口只有那兩個呼叫之間的微秒。它是防禦性分支，T-AUD-67 標為 `unverified`（跳過），不是漏測。
+
+### 案例矩陣
+
+每一列都是一個測試；「今天」是目前的實作狀態。
+
+| # | 情境 | 使用者聽到 | 系統送出 | 今天 |
+| --- | --- | --- | --- | --- |
+| 1 | 沒在播 | 正常對話 | 端點後一個 `input.text` | 通過（一般回合） |
+| 2 | 播放中低於門檻的音框 | 答案不中斷 | 無 | 通過（T-AUD-30／31） |
+| 3 | ≥200 ms 超門檻 | 停在切片邊界；≤300 ms 可能播完 | 無 | 通過（T-AUD-48；切片行為是 T-AUD-49） |
+| 4 | 暫停後安靜（無文字） | ≤1500 ms 後從同一樣本續播 | 無 | 通過（T-AUD-46／53） |
+| 5 | 暫停落在答案最後 0.2–0.3 s：緩衝播完，`far_active` 仍為真 | 答案自然結束；你的話若達 500 ms 仍成立（對已結束回合的 `turn.cancel` 是 no-op），否則依第 8 列丟棄 | 成立時 `turn.cancel`＋`input.text` | 通過（T-AUD-70；`PlaybackGate` 注入時鐘） |
+| 6 | 定稿但沒有文字 | 同 4 | 無 | 通過（T-AUD-53） |
+| 7 | 定稿、1 個字、burst <500 | 同 4；音節不到核心 | 無 | 通過（T-AUD-54） |
+| 8 | 定稿、有字、burst <500（**維持的規則**） | 從停住處續播，不回應；糾正遺失，必須重講 | 無 | 通過（T-AUD-62） |
+| 9 | 定稿、有字、burst ≥500 | ≤300 ms 後永久靜音；你的話成為新回合 | `turn.cancel` → `input.text` → `speech.report` | 通過（T-AUD-34） |
+| 10 | 成立後遲到的 `assistant.delta` | 必須無聲 | 不入佇列 | 通過（T-AUD-63） |
+| 11 | 成立後 `assistant.end` 的尾句 | 必須無聲；切點仍回報 | 不入佇列；`resolve` 照做 | 通過（T-AUD-64） |
+| 12 | 已切回合的 `turn.end` | 無 | 該回合唯一一筆切點回報 | 通過（T-AUD-65） |
+| 13 | 新回合開始 | 只有新答案 | 新回合事件；舊回合至多一筆回報 | 通過（T-AUD-65） |
+| 14 | 連續兩次插話 | 各自切斷；第一段永不在第二段之後出現 | 每次一組 `turn.cancel`＋`input.text`＋回報 | 通過（T-AUD-66） |
+| 15 | 切在 `job.report` 播到一半 | 報告停止、不重播 | `heard_chars=0`、`reason=barge_in` | 切點通過（T-AUD-22）；「不重播」仍**缺斷言** |
+| 16 | `half-duplex`，播放中說話 | 整段答案照播；重疊的話遺失 | 播放中無 | 通過（T-AUD-68） |
+| 17 | `door`，pause 後的正常音量（含約 0.2 s 緩衝回音） | 立刻計入並餵入辨識；助理尾巴可能混進你的句子 | ≥500 ms 成立 | 通過（T-AUD-60） |
+| 18 | 224 ms 咳嗽 ＋ 約 200 ms 緩衝回音 | 仍然不成立（384–424 ms） | 無 | 通過（T-AUD-61）；前提是緩衝 <276 ms |
+| 19 | `aec`／`--headphones` | 同樣 200／500／1500 | 同 9 | `aec` 通過（T-AUD-14）；`--headphones` 未單獨測；本機校正選 door |
+| 20 | 成立後繼續說 | 第二句以新答案重新判定（200／500） | 再一個 `input.text` | 通過（T-AUD-69） |
+| 21 | 已切回合的 `narration`（帶 `turn_id` 的 `ack`）遲到 | 必須無聲 | 不入佇列 | 通過（T-AUD-71）；`progress` 的 `turn_id` 是 null，不受影響 |
+
+三條決策：
+
+- **維持 500 ms 下限：文字不單獨成立。** 低於下限的已辨識文字直接丟棄，不送核心（第 8 列）。ADR-0016 讓 pause 之後的整段（含緩衝回音）都計入，但下限本身沒動。
+- **切斷後只抑制輸出，不抑制記帳**（第 10～12、21 列）：`shown`、`pending`、`consumed`、`first_delta` 照常更新與重設，`assistant.end` 的 prefix 檢查與 `ledger.resolve()` 照做，否則 `take_ready()` 會因 `trusted is False` 丟掉切點回報（REQ-VOICE-002）。成員是 `active_turn`（被取消的回合），不是正在播的 `playing_turn`；`turn_id` 為 `None` 時（沒有生成中的回合）沒有遲到事件可擋。
+- **測試台已補齊**：`ScriptedConnection` 可在中途推送事件（第 10～14、21 列），`PlaybackGate` 可注入時間（第 5 列）。五個 reader 級測試在移除修正後會失敗，確認不是空斷言。
 
 ## 4. 播放執行緒
 
@@ -171,6 +237,7 @@ sequenceDiagram
   participant D as daemon
   U->>A: 播放中說「我指的是加州」
   A->>A: pause（200 ms，播放器停寫）
+  A->>A: 0.3 s 內仍是 door 判定：正常音量不計，計數歸零
   A->>A: 定稿；burst 384 ms < 500
   A->>A: 文字不留；1500 ms 後 resume → discard()
   A->>U: 播反問的第二句
@@ -180,7 +247,7 @@ sequenceDiagram
   D->>D: 新回合 → 我查一下 → suspended
 ```
 
-同一天稍早的另一次插話：burst 992 ms ≥ 500，成立，`turn.cancel` 與 `input.text` 都送出，新回合在 30 ms 內開始。差別只有 384 與 992 這兩個數字。
+這是 **ADR-0016 之前的實測**。現在同一段會是：pause 那一刻門檻就切回 vad，你 1 秒、6 個字的整段都計入，連續 500 ms 成立，`turn.cancel` 與 `input.text` 都送出；不會再丟掉。同一天稍早成功的那次（burst 992 ms）在修正後行為不變。
 
 ## 7. 決策點與原始碼位置
 
@@ -189,6 +256,7 @@ sequenceDiagram
 | 這一幀算不算使用者在講話 | `audio/app.py` `_session()`（EchoGate／DoorGate／vad_threshold 三選一） |
 | 暫停／成立／恢復 | `audio/app.py` `BargeInArbiter.feed()` |
 | 插話成立後做什麼 | `audio/app.py` `_commit_barge_in()`、`_send_input()` |
+| 暫停後何時改用 vad | `audio/app.py` `_session()`（`pause.is_set()`） |
 | 丟棄辨識結果 | `audio/app.py` `_session()`（`decision == "resume"` → `pipeline.discard()`） |
 | 開始播一句之前等不等 | `audio/app.py` `_speak_loop()`（取句後、合成前） |
 | 切斷點與回報 | `audio/app.py` `PlaybackLedger`、`_handle_interrupt()`、`_emit_reports()` |
@@ -219,9 +287,10 @@ door 與 vad 由 `mind-audio calibrate` 寫入，機器寫的，換機器會變�
 
 ## 9. 已知的取捨
 
-1. **成立條件是 AND**：文字與 500 ms 都是代理指標。安靜但清楚的短句會被丟掉（第 6 節的 384 ms），而大聲的兩字雜音會切掉答案。
+1. **成立條件是 AND**：文字與 500 ms 連續語音都要成立。有了 ADR-0016 之後，500 ms 量的是 vad 以上的連續語音，不再是 door 以上；大聲的兩字雜音仍可能切掉答案。
 2. **丟棄不可逆**：`resume` 的 `pipeline.discard()` 把已辨識的文字清掉，核心從未收到那句話。
-3. **door 是你平均音量的兩倍**：`burst_ms` 因此天生低估句子的實際長度；要插話得比平常大聲，這是 `OPEN-8`（AEC 對真人語句只有 1.5 dB）的後果。
+3. **起音仍要壓過 door**：門檻是你平均音量的兩倍（`OPEN-8`，AEC 對真人語句只有約 1 dB）；小聲說話永遠無法打斷。ADR-0016 只修「開始之後」那一段。
 4. **`half-duplex` 下播放中不收音**：這段時間你說的話完全不留；`--headphones` 或校正到 `door`／`aec` 才會聽。
+5. **緩衝回音會計入**：pause 之後約 0.2 s 的助理尾巴會被算成你的語音（咳嗽的 424 ms 有 200 ms 是它）；換播放器或緩衝變大時，咳嗽的餘裕會跟著變小。
 
 改動前先確認動到的是哪一條；四條都可能讓「你講的話」與「助理聽到的話」不再一致。

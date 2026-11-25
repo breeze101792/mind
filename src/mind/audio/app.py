@@ -15,7 +15,7 @@ import threading
 import time
 import warnings
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -434,6 +434,8 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     utterance_active = [False]
     aec_fault = threading.Event()
     active_turn: list[str | None] = [None]
+    # ADR-0017: the turn whose output has been cut; the reader mutes it.
+    cut_turn: list[str | None] = [None]
     reference = ReferenceBuffer(cfg.audio.sample_rate) if cfg.audio.aec else None
     # Opened before the speak thread starts: the thread owns resetting the
     # canceller when playback drains.
@@ -443,7 +445,9 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     idle = threading.Event()
     idle.set()
     reader = threading.Thread(
-        target=_read_events, args=(connection, speech, stop, finished, ledger, active_turn), daemon=True
+        target=_read_events,
+        args=(connection, speech, stop, finished, ledger, active_turn, cut_turn),
+        daemon=True,
     )
     reader.start()
     threading.Thread(
@@ -584,10 +588,17 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     near_rms=near_rms, residual_rms=rms(residual), far_active=True
                 )
             elif far and door_gate is not None:
-                # The door was measured on the raw capture, so it is judged there.
-                user_speech = door_gate.is_user_speech(
-                    near_rms=near_rms, residual_rms=rms(residual), far_active=True
-                )
+                # The door is measured on the raw capture, so it is judged there.
+                # It exists to keep our own echo from starting an interruption.
+                # Once the writer is paused the user is already louder than the
+                # buffered tail, so the normal threshold applies to both the
+                # counter and the recogniser from that instant (ADR-0016).
+                if pause.is_set():
+                    user_speech = near_rms > cfg.audio.vad_threshold
+                else:
+                    user_speech = door_gate.is_user_speech(
+                        near_rms=near_rms, residual_rms=rms(residual), far_active=True
+                    )
             else:
                 user_speech = near_rms > cfg.audio.vad_threshold
             if far and barge_in_mode[0] != HALF_DUPLEX_MODE:
@@ -614,22 +625,18 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 _dbg("barge-in: false alarm, playback resumes")
             # "ready" needs no action: it only says the burst was long enough
             # for words to count. The recogniser decides.
-            if far and door_gate is not None and not user_speech:
-                if pause.is_set() and near_rms < cfg.audio.vad_threshold:
-                    # Real silence while paused. It goes to the recogniser so
-                    # the utterance we are about to judge can end at all; the
-                    # band between the vad threshold and the door is our own
-                    # echo tail and is dropped.
-                    pass
-                else:
-                    if reference is not None:
-                        reference.read(len(chunk))
-                    continue
+            if far and door_gate is not None and not pause.is_set() and not user_speech:
+                # Before the pause only above-door frames may enter: the rest is
+                # our own echo. Once paused the user is talking over us, and the
+                # whole segment belongs to the utterance.
+                if reference is not None:
+                    reference.read(len(chunk))
+                continue
             utter = pipeline.feed(residual)
             if utter is not None and pause.is_set():
                 if utter.text and arbiter.burst_ms >= BARGE_IN_COMMIT_MS:
                     _dbg(f"barge-in: confirmed by {len(utter.text)} chars after {arbiter.burst_ms} ms")
-                    _commit_barge_in(connection, active_turn[0], interrupt, pause)
+                    _commit_barge_in(connection, active_turn[0], interrupt, pause, cut_turn)
                     _send_input(connection, utter)
                 else:
                     # Either no words at all, or a syllable the recogniser
@@ -753,6 +760,7 @@ def _commit_barge_in(
     turn_id: str | None,
     interrupt: threading.Event,
     pause: threading.Event,
+    cut_turn: list[str | None] | None = None,
 ) -> None:
     """Give up on the answer: the user's words are on record, so this is final.
 
@@ -760,6 +768,10 @@ def _commit_barge_in(
     the pause is cleared; a writer that woke up first would put one more slice
     into a turn that is about to be thrown away.
     """
+    # The reader must be muted before the queue is cleared and before any
+    # further event for this turn arrives; `_handle_interrupt()` can be late.
+    if cut_turn is not None and turn_id:
+        cut_turn[0] = turn_id
     interrupt.set()
     pause.clear()
     if not turn_id:
@@ -927,7 +939,13 @@ class PlaybackGate:
     had just been queued.
     """
 
-    def __init__(self, active: threading.Event, *, margin_s: float = PLAYBACK_MARGIN_S) -> None:
+    def __init__(
+        self,
+        active: threading.Event,
+        *,
+        margin_s: float = PLAYBACK_MARGIN_S,
+        now: Callable[[], float] | None = None,
+    ) -> None:
         # `active` is published for the capture thread, which only reads the
         # event; `_closed` is the gate's own copy, so no reader calls out of the
         # lock into an event that might call back in.
@@ -936,6 +954,7 @@ class PlaybackGate:
         self._until = 0.0
         self._closed = False
         self._margin_s = margin_s
+        self._now = now or time.monotonic
         # Set while playback is paused for a tentative barge-in: the queue is
         # not draining, so the deadline must not move either.
         self._held_at: float | None = None
@@ -950,14 +969,14 @@ class PlaybackGate:
         """Audio written but not yet played, in seconds."""
         with self._lock:
             until = self._until
-            now = self._held_at if self._held_at is not None else time.monotonic()
+            now = self._held_at if self._held_at is not None else self._now()
         return max(0.0, until - now)
 
     def hold(self) -> None:
         """Pause the timeline: a paused player is not playing the queue."""
         with self._lock:
             if self._held_at is None:
-                self._held_at = time.monotonic()
+                self._held_at = self._now()
 
     def resume(self) -> None:
         """Push the deadline by however long the timeline was held."""
@@ -965,7 +984,7 @@ class PlaybackGate:
             if self._held_at is None:
                 return
             if self._closed:
-                self._until += time.monotonic() - self._held_at
+                self._until += self._now() - self._held_at
             self._held_at = None
 
     def mark(self, duration_s: float) -> float:
@@ -983,7 +1002,7 @@ class PlaybackGate:
         moment has passed, never that the samples were handed to the player.
         """
         with self._lock:
-            start = max(self._until, time.monotonic())
+            start = max(self._until, self._now())
             self._until = start + duration_s
             self._closed = True
             self._active.set()
@@ -1002,7 +1021,7 @@ class PlaybackGate:
         with self._lock:
             if self._held_at is not None:
                 return False
-            if not self._closed or time.monotonic() < self._until + self._margin_s:
+            if not self._closed or self._now() < self._until + self._margin_s:
                 return False
             self._closed = False
             self._active.clear()
@@ -1292,6 +1311,7 @@ def _read_events(
     finished: threading.Event,
     ledger: PlaybackLedger,
     active_turn: list[str | None] | None = None,
+    cut_turn: list[str | None] | None = None,
 ) -> None:
     buffer = b""
     turn_id: str | None = None
@@ -1301,8 +1321,14 @@ def _read_events(
     first_delta = False
     warned_truncation = False
 
+    def muted(turn: str | None) -> bool:
+        return bool(cut_turn and cut_turn[0] and turn == cut_turn[0])
+
     def enqueue(item: SpeechItem) -> None:
         nonlocal warned_truncation
+        if muted(item.turn_id):
+            # ADR-0017: a committed barge-in mutes the rest of that turn.
+            return
         try:
             speech.put_nowait(item)
         except queue.Full:
@@ -1341,6 +1367,8 @@ def _read_events(
                 if active_turn is not None:
                     active_turn[0] = turn_id
             elif kind == "turn.end":
+                if cut_turn is not None and event.get("turn_id") == cut_turn[0]:
+                    cut_turn[0] = None
                 if active_turn is not None:
                     active_turn[0] = None
                 if event.get("reason") != "suspended":
@@ -1348,7 +1376,7 @@ def _read_events(
                     finished.set()
             elif kind == "narration":
                 text = event.get("text") or ""
-                if text.strip():
+                if text.strip() and not muted(event.get("turn_id")):
                     terminal.line(f"mind › {text}")
                     if event.get("speakable", False):
                         # Narration is not part of any display_text: it never
@@ -1359,28 +1387,35 @@ def _read_events(
                 # waiting for the full answer is what made a reply feel slow.
                 text = event.get("text") or ""
                 delta_turn = event.get("turn_id") or turn_id
-                if not first_delta:
+                if not muted(delta_turn) and not first_delta:
                     _dbg("first delta")
                     terminal.chunk("mind › ")
                     first_delta = True
-                terminal.chunk(text)
+                if not muted(delta_turn):
+                    terminal.chunk(text)
                 shown += text
                 pending += text
                 while (boundary := _sentence_end(pending)) is not None:
                     sentence, pending = pending[: boundary + 1], pending[boundary + 1 :]
                     consumed += len(sentence)
-                    if sentence.strip():
+                    if sentence.strip() and not muted(delta_turn):
                         enqueue(SpeechItem(delta_turn, sentence, consumed))
             elif kind == "assistant.end":
                 # The report turn prints its text through job.report instead, so
                 # the answer is not shown twice.
+                had_line = first_delta
                 rest, pending, first_delta = pending, "", False
                 consumed += len(rest)
                 ended_turn = event.get("turn_id") or turn_id
-                if rest.strip():
-                    terminal.end(rest)
-                    enqueue(SpeechItem(ended_turn, rest, consumed))
-                elif not rest:
+                if not muted(ended_turn):
+                    if rest.strip():
+                        terminal.end(rest)
+                        enqueue(SpeechItem(ended_turn, rest, consumed))
+                    elif not rest:
+                        terminal.end()
+                elif had_line:
+                    # The answer line is open; close it without printing the tail
+                    # that the user never heard.
                     terminal.end()
                 display_text = event.get("display_text") or ""
                 if not ended_turn:
@@ -1395,7 +1430,7 @@ def _read_events(
                     _warn(f"assistant.delta for {ended_turn} is not a prefix of display_text: no speech.report for it")
             elif kind == "job.report":
                 text = event.get("text") or ""
-                if text.strip():
+                if text.strip() and not muted(event.get("turn_id") or turn_id):
                     terminal.line(f"mind › {text}")
                     # A report turn's text arrives only here, in one piece, and
                     # it is that turn's whole display_text.
@@ -1704,7 +1739,16 @@ def _speak_loop(
             stop_playback()
             continue
         _dbg(f"speak queued: {item.text[:48]!r}")
-        speakable = sanitize_for_speech(item.text)
+        try:
+            speakable = sanitize_for_speech(item.text)
+        except Exception as exc:  # noqa: BLE001 - one bad sentence must not end the voice
+            # A sanitizer bug used to kill this thread and with it all audio.
+            # Drop the sentence, report the hole, and keep the session alive.
+            _warn(f"could not sanitize a sentence; dropped: {type(exc).__name__}: {exc}")
+            ledger.mark_truncated(item)
+            if speech.empty():
+                idle.set()
+            continue
         if not speakable:
             idle.set()
             continue

@@ -1139,3 +1139,215 @@ def test_a_held_gate_keeps_the_microphone_closed_until_it_resumes():
     gate.resume()
     assert gate.tick() is True
     assert not far_active.is_set()
+
+
+# --- ADR-0017: the rest of a cut turn is silent ---------------------------------
+
+
+class ScriptedConnection:
+    """A fake daemon connection whose steps the test chooses: bytes, then EOF.
+
+    A callable step runs when the reader asks for the next chunk, so a test can
+    put a cut, or an event that only exists after the cut, in the middle of the
+    stream: everything returned before it has already been handled.
+    `FakeConnection` cannot do that — it replays one blob and then EOF, which is
+    exactly the ordering a late `assistant.delta` does not have.
+    """
+
+    def __init__(self) -> None:
+        self.steps: list = []
+        self.sent: list[dict] = []
+
+    def events(self, *events: dict) -> "ScriptedConnection":
+        self.steps.append(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+        return self
+
+    def then(self, action) -> "ScriptedConnection":
+        """Run `action` once the reader has drained everything queued so far."""
+        self.steps.append(action)
+        return self
+
+    def recv(self, size: int) -> bytes:
+        while self.steps:
+            step = self.steps.pop(0)
+            if callable(step):
+                step()
+                continue
+            if len(step) > size:
+                self.steps.insert(0, step[size:])
+                return step[:size]
+            return step
+        return b""
+
+    def sendall(self, data: bytes) -> None:
+        for line in data.decode().splitlines():
+            if line.strip():
+                self.sent.append(json.loads(line))
+
+
+def _read_scripted(connection: ScriptedConnection, ledger=None, *, cut=None):
+    """Run the real reader over `connection`; returns the queue and cut cell."""
+    speech: queue.Queue[SpeechItem] = queue.Queue()
+    ledger = ledger if ledger is not None else PlaybackLedger()
+    cut_turn = cut if cut is not None else [None]
+    _read_events(connection, speech, threading.Event(), threading.Event(), ledger, [None], cut_turn)
+    return speech, ledger, cut_turn
+
+
+def _queued(speech: "queue.Queue[SpeechItem]") -> list[SpeechItem]:
+    items: list[SpeechItem] = []
+    while not speech.empty():
+        items.append(speech.get_nowait())
+    return items
+
+
+# T-AUD-63
+def test_a_delta_of_the_cut_turn_is_neither_shown_nor_queued(capsys):
+    turn = "turn-cut"
+    late = "The answer is still being written."
+    connection = ScriptedConnection().events(
+        {"type": "turn.start", "turn_id": turn},
+        {"type": "assistant.delta", "turn_id": turn, "text": late},
+    )
+
+    speech, _, cut_turn = _read_scripted(connection, cut=[turn])
+
+    assert _queued(speech) == [], "a sentence after the cut must not be spoken"
+    assert capsys.readouterr().out == "", "the terminal must stop at the cut"
+    assert cut_turn == [turn], "only turn.end clears the cell"
+
+
+# T-AUD-64
+def test_the_tail_of_the_cut_turn_is_silent_but_its_report_still_goes(capsys):
+    turn = "turn-cut"
+    heard_before_cut = len("First sentence. ")
+    ledger = PlaybackLedger()
+    # One sentence had already played when the user cut in: that is the cut point.
+    ledger.record(turn, cum_chars=heard_before_cut, end_monotonic=time.monotonic() - 1.0)
+    # `_handle_interrupt()` requests it at the commit, before any late event.
+    ledger.request(turn, REPORT_BARGE_IN)
+    connection = ScriptedConnection().events(
+        {"type": "assistant.delta", "turn_id": turn, "text": "The tail is"},
+        {"type": "assistant.end", "turn_id": turn, "display_text": "The tail is still arriving."},
+    )
+
+    speech, ledger, _ = _read_scripted(connection, ledger, cut=[turn])
+
+    assert _queued(speech) == [], "the rest of the sentence must not be spoken"
+    assert capsys.readouterr().out == "", "the rest of the sentence must not be shown"
+    # `assistant.end` still resolved the prefix check, so the cut point may be sent.
+    ready = ledger.take_ready(now=time.monotonic(), drained=True)
+    assert [(report.turn_id, report.reason, report.heard_chars) for report in ready] == [
+        (turn, REPORT_BARGE_IN, heard_before_cut)
+    ]
+
+
+# T-AUD-65
+def test_the_cut_turns_turn_end_clears_the_cell_before_the_next_answer(capsys):
+    old, new = "turn-cut", "turn-next"
+    connection = (
+        ScriptedConnection()
+        .events(
+            {"type": "turn.start", "turn_id": old},
+            {"type": "assistant.delta", "turn_id": old, "text": "The old answer's tail."},
+            {"type": "assistant.end", "turn_id": old, "display_text": "The old answer's tail."},
+            {"type": "turn.end", "turn_id": old, "reason": "cancelled"},
+        )
+        .events(
+            {"type": "turn.start", "turn_id": new},
+            {"type": "assistant.delta", "turn_id": new, "text": "The new answer."},
+            {"type": "assistant.end", "turn_id": new, "display_text": "The new answer."},
+        )
+    )
+
+    speech, _, cut_turn = _read_scripted(connection, cut=[old])
+
+    assert [(item.turn_id, item.text) for item in _queued(speech)] == [(new, "The new answer.")]
+    assert cut_turn == [None], "the cell must not outlive the turn it names"
+    assert "The old answer" not in capsys.readouterr().out
+
+
+# T-AUD-66
+def test_two_cuts_in_sequence_never_bring_the_first_turn_back(capsys):
+    first, second = "turn-one", "turn-two"
+    cut_turn = [None]
+
+    def cut(turn: str):
+        return lambda: cut_turn.__setitem__(0, turn)
+
+    connection = (
+        ScriptedConnection()
+        # The first sentence played before the user cut in.
+        .events(
+            {"type": "turn.start", "turn_id": first},
+            {"type": "assistant.delta", "turn_id": first, "text": "One before."},
+        )
+        .then(cut(first))
+        # The rest of the first turn arrives after the commit, and is silent.
+        .events(
+            {"type": "assistant.delta", "turn_id": first, "text": " one late tail"},
+            {"type": "assistant.end", "turn_id": first, "display_text": "One before. one late tail."},
+            {"type": "turn.end", "turn_id": first, "reason": "cancelled"},
+        )
+        .events(
+            {"type": "turn.start", "turn_id": second},
+            {"type": "assistant.delta", "turn_id": second, "text": "Two before."},
+        )
+        .then(cut(second))
+        .events(
+            {"type": "assistant.delta", "turn_id": second, "text": " two late tail"},
+            {"type": "assistant.end", "turn_id": second, "display_text": "Two before. two late tail."},
+            {"type": "turn.end", "turn_id": second, "reason": "cancelled"},
+        )
+    )
+
+    speech, _, cut_turn = _read_scripted(connection, cut=cut_turn)
+
+    queued = _queued(speech)
+    assert [(item.turn_id, item.text) for item in queued] == [
+        (first, "One before."),
+        (second, "Two before."),
+    ], "each turn keeps only the sentences that played before its cut"
+    out = capsys.readouterr().out
+    assert "late tail" not in out, "the first turn must not come back after the second"
+    assert cut_turn == [None]
+
+
+# T-AUD-71
+def test_a_narration_for_the_cut_turn_is_dropped_and_progress_still_speaks(capsys):
+    turn = "turn-cut"
+    ack, progress = "Reading that file.", "Still looking."
+    connection = ScriptedConnection().events(
+        {"type": "narration", "turn_id": turn, "text": ack, "speakable": True},
+        {"type": "narration", "turn_id": None, "text": progress, "speakable": True},
+    )
+
+    speech, _, _ = _read_scripted(connection, cut=[turn])
+
+    assert [(item.turn_id, item.text) for item in _queued(speech)] == [(None, progress)]
+    out = capsys.readouterr().out
+    assert ack not in out, "an ack for the cut turn must not be shown"
+    assert progress in out, "progress belongs to no turn and is unaffected"
+
+
+def test_a_sentence_that_breaks_the_sanitizer_does_not_kill_the_thread(cfg, monkeypatch):
+    tts = FakeTTS(seconds=0.05)
+    rig = _speak(cfg, monkeypatch, tts)
+    original = app.sanitize_for_speech
+    calls = {"n": 0}
+
+    def flaky(text, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise IndexError("list index out of range")
+        return original(text, **kwargs)
+
+    monkeypatch.setattr(app, "sanitize_for_speech", flaky)
+    try:
+        rig.speech.put(SpeechItem("t1", "first sentence", 14))
+        rig.speech.put(SpeechItem("t1", "second sentence", 29))
+        assert _wait_until(lambda: "second sentence" in tts.synthesized), tts.synthesized
+        assert "first sentence" not in tts.synthesized
+        assert rig.thread.is_alive(), "a bad sentence must not end the speak thread"
+    finally:
+        rig.close()

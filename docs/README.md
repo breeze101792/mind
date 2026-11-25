@@ -22,7 +22,7 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 105 條可驗證需求。
+2. `requirements/requirements.md` — 109 條可驗證需求。
 3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/conversation-state-machine.md` — 對話狀態機的權威圖；改動執行緒、閘門、插話或報告路徑前先看它。
@@ -30,7 +30,7 @@
 7. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
 8. `testing/` — 策略、312 個測試案例、追溯矩陣。
 9. `operations/` — 建置、佈署、依賴與授權。
-10. `architecture/decisions/` — 十五個決策與被否決的替代方案。
+10. `architecture/decisions/` — 十七個決策與被否決的替代方案。
 11. `research/` — 語音與 MCP 的事實查證（含來源）。
 
 ## 文件索引
@@ -38,7 +38,7 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 105 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
+| REQ | `requirements/requirements.md` | 109 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
 | — | `requirements/flows.md` | F-01～F-12 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
@@ -73,11 +73,13 @@
 | ADR-0013 | `architecture/decisions/ADR-0013-door-barge-in.md` | `door` 模式：門檻取自自身回音，判定用原始音框，低於門檻不進辨識 | accepted |
 | ADR-0014 | `architecture/decisions/ADR-0014-pause-then-resume.md` | 插話先暫停（停止寫入）再確認或恢復；播放管線縮到 4 KiB | accepted |
 | ADR-0015 | `architecture/decisions/ADR-0015-hold-report-until-you-stop.md` | 使用者說話時不出聲；背景結果併入下一句的回答 | accepted |
+| ADR-0016 | `architecture/decisions/ADR-0016-door-only-for-the-onset.md` | `door` 只管起音；`pause` 成立就改用一般 VAD（計數與餵入） | accepted |
+| ADR-0017 | `architecture/decisions/ADR-0017-mute-the-rest-of-a-cut-turn.md` | 插話成立後，已切回合的其餘輸出全部靜音；記帳保留 | accepted（未實作） |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 312 個測試案例（含 12 個需真模型的對話案例） | draft |
+| T | `testing/cases.md` | 337 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -145,10 +147,14 @@
 | 2026-11-25 | 語音中斷的 stderr 噪音：`tts_edge.stream` 接管 ffmpeg 的 stderr，取消造成的 `Broken pipe` 永不印；真正的解碼失敗只在 `--debug` 印一行。`edge_tts` 的非同步產生器改在自己的事件迴圈內 `aclose()` 修掉洩漏，並在一般模式過濾 `Unclosed client session` 與 `Task was destroyed but it is pending` 這兩則（只濾這兩個字串，其他 asyncio 錯誤照常）。
 | 2026-11-25 | ADR-0013：`door` 模式（`barge_in` 第三個值）。門檻 `barge_in_door = speech_level_rms × 2`，判定用原始音框、不用殘餘（本機 ERLE 0.6–1.7 dB，殘餘比值恆真）；低於門檻的音框不進辨識，否則等於把自己的句子錄成使用者的。`transcript` 移除（從來沒有行為）；6–15 dB 這一帶改落 `door`。REQ-VOICE-011 收斂為 `aec` 專屬，新增 REQ-VOICE-014；案例 T-AUD-30～33。 |
 | 2026-11-25 | 校正拆成三個可獨立執行的步驟（`mind-audio calibrate [1-3\|名稱]`），只覆蓋該步量到的欄位；衍生值（`echo_path`、`vad_threshold`、`barge_in`）只在相關量測這次跑過時重算，避免過期 ERLE 把人工判定的 `half-duplex` 改回 `aec`。第 2 步多印 `barge-in door`＝原始回音 + 6 dB，也就是使用者要壓過才能插話的音量；用原始回音而非 AEC 殘餘，避免不穩定的 ERLE 進入門檻。`calibration.toml` 格式不變。 |
+| 2026-11-25 | 修正語音中斷的崩潰：報告文字含 `arXiv 2606.09900`，`numbers_to_words()` 對小數的整數部分（2606 ≥ 1000）直接索引 `_ONES`，`IndexError` 殺掉 speak thread，整個 session 沒聲音。改成整數部分先分組（兆／十億／百萬／千），超過最大尺度改逐位讀；前導零的識別碼逐位；`_speak_loop` 另加容錯：單句 sanitize 失敗只丟棄該句並回報 `truncated`。需求 108→109（REQ-VOICE-019）、案例 324→326（T-AUD-72／73）；測試 393→398 通過。 |
+| 2026-11-25 | ADR-0017：插話成立後，已切回合的其餘輸出全部靜音。`_handle_interrupt()` 只清一次佇列，但 `turn.cancel` 之後 daemon 最多還要 1 秒才關掉串流，期間的 delta 與 `assistant.end` 尾句會再被排入；播放閘門把它們扣到使用者講完，於是舊答案在糾正之後又播。改成記下已切的回合（單一格，`active_turn`）：不顯示、不排佇列，但 `shown` 與 `resolve()` 照做（切點回報不能斷）。同時把插話呼叫的狀態機與 20 個案例寫進 `conversation-state-machine.md`；維持「文字＋500 ms」的成立規則（REQ-VOICE-018）。需求 106→108、案例 314→324（T-AUD-62～71）；ADR-0017 已實作，主機測試 393 通過、1 個 `unverified`（T-AUD-67 防禦分支）。 |
+| 2026-11-25 | ADR-0016：`door` 只管起音。插話暫停後，播放器停止寫入，`far_active` 卻仍為真，門檻繼續用「自身回音 × 2」；尾巴過去後正常音量（0.018）低於門檻（0.036），每一幀都把 `burst_ms` 歸零，1 秒 6 個字只累積到 384 ms，低於 500 ms 被丟棄。改成暫停後 `BARGE_IN_ECHO_TAIL_S`（0.3 s，管線＋`aplay` 緩衝）過去就切回 `vad_threshold` 並把音框餵進辨識；尾巴之內仍用 door 擋自己的回音。需求 105→106（REQ-VOICE-016）、案例 312→314（T-AUD-60／61）；`conversation-state-machine.md` 同步。 |
 | 2026-11-25 | 新增 `architecture/conversation-state-machine.md`：把「你講話 → 端點 → 回合 → 工具／子代理 → 報告或合併 → 播放」整條路徑畫成 Mermaid，含擷取迴圈、仲裁器、播放執行緒、核心回合與回滾、以及一次 384 ms 被丟棄的真實時序；附生效常數與四個已知取捨。硬性規則：改動狀態機或常數必須在同一變更更新此檔。 |
 | 2026-11-25 | `mind daemon` 加上 `--stop`／`--restart`，預設仍是 `--start`。pid 檔就在 socket 旁，`--stop` 先確認 pid 活著、cmdline 名稱是 `mind`，才送 SIGTERM 並等 10 s；`--restart` 由同一個指令行程先停舊的再接手，不留背景行程。起因是一次測試：daemon 從 11/19 跑著，不認識新前端的 `input.state`，把合併邏輯整個跳過，而 `bad_request` 只回到前端、被忽略。需求 104→105、案例 308→312（T-DMN-11～14）。 |
 | 2026-11-25 | ADR-0015：使用者說話時不出聲，背景結果併入下一句回答。前端新增 `input.state`（擷取狀態，`input.text` 必先於 `capturing=false`）；播放執行緒在擷取期間不開播；核心在擷取期間不排 `report` 回合，下一則 `input.text` 收養整批任務、同一則回覆先答問題再講結果；等待上限 `report_hold_max_ms`（60 s）到期則降級為獨立報告回合。合併回合不發 `job.report`、不寫 outbox、`kind=user` 帶 `report_ids`；來源子句改以 `job_ids` 而非 `kind` 為條件。需求 101→104，案例總數 308（T-AGT-32～48、T-AUD-55～59、T-DMN-07～10、T-CFG-10～11）；主機測試 372 通過、25 個實模型案例未執行。 |
 | 2026-11-25 | 顯示層：`audio/display.py` 的契約（`line`／`chunk`／`end`／`stream`／`streaming_partial`／`close`）寫進 MOD-0011。partial 只印新增的字，一句話佔一個段落；回答串流中 partial 讓位；不做游標控制。刪除 `CLEAR_LINE`、`PARTIAL_LINE_OPEN` 與寬度感知的 `live()`。案例 274→282（T-AUD-38～45）。起因是終端太窄時提示行殘字、partial 整段重印。 |
+| 2026-11-25 | ADR-0016 改寫：`door` 只管起音，`pause` 成立的那一刻起計數與餵入都改用 `vad_threshold`，不再等 0.3 s 的回音尾巴。先前的尾巴版本會切掉短句（0.64 s 的「说中文」只剩 256 ms 計入）；現在整段都算，代價是每次暫停多算約 0.2 s 的緩衝回音（咳嗽 424 ms 仍低於 500，前提是緩衝 <276 ms），而且緩衝的助理聲音會混進辨識（已觀察多次，接受）。移除 `BARGE_IN_ECHO_TAIL_S`；T-AUD-60／61 改寫，狀態機 A/B/C/D 與常數表同步。 |
 
 ## 已知的設計債
 

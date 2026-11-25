@@ -14,6 +14,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from mind.audio import app
 from mind.audio.aec import ReferenceBuffer
 from mind.audio.asr import Transcript
@@ -145,6 +147,7 @@ class Rig:
         self.aborts = 0
         self.abort_at: float | None = None
         self.ledger: _RecordingLedger | None = None
+        self.player: _SessionPlayer | None = None
         self.phases: list[tuple[str, int, tuple[tuple[str, str], ...]]] = []
 
 
@@ -171,6 +174,7 @@ def _run_session(
     barge_in="aec",
     door=0.0,
     asr=None,
+    tts=None,
 ):
     """Run one `_session` against fakes; returns the rig once it exits."""
     rig = Rig()
@@ -180,6 +184,10 @@ def _run_session(
         rig.ledger = _RecordingLedger()
         return rig.ledger
 
+    def make_player(rate: int, device: str = "") -> _SessionPlayer:
+        rig.player = _SessionPlayer(rate, device, state=rig)
+        return rig.player
+
     monkeypatch.setattr(app, "PlaybackLedger", make_ledger)
     monkeypatch.setattr(app, "_supervise", lambda loaded: _StubSupervisor())
     monkeypatch.setattr(
@@ -188,9 +196,9 @@ def _run_session(
         SimpleNamespace(AF_UNIX=None, SOCK_STREAM=None, socket=lambda *args: connection),
     )
     monkeypatch.setattr(app, "_asr", lambda loaded: asr if asr is not None else _SilentASR())
-    monkeypatch.setattr(app, "_tts", lambda loaded: _SessionTTS())
+    monkeypatch.setattr(app, "_tts", lambda loaded: tts if tts is not None else _SessionTTS())
     monkeypatch.setattr(app, "wav_frames", lambda *args, **kwargs: frames())
-    monkeypatch.setattr(app, "Speaker", lambda rate, device="": _SessionPlayer(rate, device, state=rig))
+    monkeypatch.setattr(app, "Speaker", make_player)
     if canceller is not None:
         monkeypatch.setattr(app, "_open_aec", lambda loaded: canceller)
     if reference_factory is not None:
@@ -377,22 +385,27 @@ def test_door_mode_cuts_the_turn_once_the_user_keeps_talking(cfg, monkeypatch):
 
 # T-AUD-46
 def test_a_false_alarm_pauses_and_then_resumes_without_cutting_the_turn(cfg, monkeypatch):
+    asr = _WordASR()
+
     def frames():
         rig.playing.wait(timeout=WAIT_S)
         # One cough clears the gate; nothing follows it.
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
         time.sleep(app.BARGE_IN_GRACE_MS / 1000 + 0.2)
-        yield from [[QUIET] * FRAME_SAMPLES for _ in range(2)]
+        # After the pause a below-door level is ordinary speech, so the stream
+        # has to be silent here — that is what a resumed alarm looks like.
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(2)]
         yield [0.0] * FRAME_SAMPLES
 
     rig, connection, thread, finished = _run_session(
-        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=asr
     )
     assert finished.wait(timeout=WAIT_S), "the session must finish"
     thread.join(timeout=WAIT_S)
 
     assert rig.playing.is_set(), "the answer was still playing"
     assert rig.aborts == 0, "a cough must not kill the answer"
+    assert asr.reset_calls >= 1, "the resume must clear the recogniser"
     assert not [m for m in connection.sent if m.get("type") == "turn.cancel"]
     assert rig.ledger is not None and rig.ledger.requests == []
 
@@ -580,7 +593,7 @@ def test_a_false_alarm_never_becomes_a_turn(cfg, monkeypatch):
         # One stray syllable clears the gate, then nothing follows it.
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
         time.sleep(app.BARGE_IN_GRACE_MS / 1000 + 0.2)
-        yield from [[QUIET] * FRAME_SAMPLES for _ in range(4)]
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(4)]
         yield from [[0.0] * FRAME_SAMPLES for _ in range(8)]
 
     rig, connection, thread, finished = _run_session(
@@ -620,3 +633,226 @@ def test_an_utterance_that_completes_while_paused_is_dropped(cfg, monkeypatch):
     thread.join(timeout=WAIT_S)
 
     assert [m for m in connection.sent if m.get("type") == "input.text"] == []
+
+
+# T-AUD-60
+def test_door_mode_counts_the_whole_segment_after_the_pause(cfg, monkeypatch):
+    """The door protects the onset; the moment the writer pauses, the vad decides."""
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
+        # Above the vad threshold, below the door. From the pause on this is the
+        # user's own segment: it counts and it reaches the recogniser.
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES + 4)]
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        _wait_until(lambda: rig.aborts >= 1, timeout=1.0)
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=_WordASR()
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.aborts == 1, "a normal-volume sentence is an interruption"
+    assert len([m for m in connection.sent if m.get("type") == "turn.cancel"]) == 1
+    assert [m for m in connection.sent if m.get("type") == "input.text"]
+    assert any(abs(level - QUIET) < 1e-9 for level in _SpyPipeline.fed), (
+        "the continuation must reach the recogniser"
+    )
+
+
+# T-AUD-61
+def test_a_cough_plus_the_buffered_echo_stays_under_the_floor(cfg, monkeypatch):
+    """224 ms of voice plus ~200 ms of our own tail is still short of 500."""
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+    asr = _ScriptedASR(["為"])
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
+        # The device is still playing us: six frames of below-door level.
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(6)]
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=asr
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    kinds = [message.get("type") for message in connection.sent]
+    assert rig.aborts == 0, "224 ms plus the tail must not cut the answer"
+    assert "turn.cancel" not in kinds and "input.text" not in kinds
+    assert asr.finalised == ["為"], "the cough was recognised and then dropped"
+    assert any(abs(level - QUIET) < 1e-9 for level in _SpyPipeline.fed), (
+        "the paused segment now reaches the recogniser"
+    )
+
+
+# --- ADR-0017: the rest of a cut turn is silent ---------------------------------
+
+
+class _ScriptedASR(_WordASR):
+    """Returns the next text from a script on each finalise, and records it."""
+
+    def __init__(self, texts: list[str]) -> None:
+        super().__init__()
+        self.texts = list(texts)
+        self.finalised: list[str] = []
+
+    def finish(self):
+        text = self.texts[len(self.finalised)] if len(self.finalised) < len(self.texts) else ""
+        self.finalised.append(text)
+        return Transcript(text, True)
+
+
+# 12 × 32 ms = 384 ms: past the 224 ms pause gate, short of the 500 ms floor.
+UNDER_FLOOR_FRAMES = 12
+SIX_CHARS = "六個字的句子"
+FIRST_WORDS = "第一句"
+SECOND_WORDS = "第二句"
+# Short enough that a pause can land while its last samples are still buffered.
+TAIL_ANSWER_S = 0.3
+
+
+# T-AUD-62
+def test_door_mode_drops_a_recognised_fragment_under_the_commit_floor(cfg, monkeypatch):
+    """Words do not override the 500 ms floor: 384 ms pauses, then loses them."""
+    asr = _ScriptedASR([SIX_CHARS])
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(UNDER_FLOOR_FRAMES)]
+        # Silence until the recogniser finalises the fragment.
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=asr
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    kinds = [message.get("type") for message in connection.sent]
+    assert rig.playing.is_set(), "the answer must have been playing"
+    assert "turn.cancel" not in kinds, "384 ms is not enough to end the answer"
+    assert "input.text" not in kinds, "the words do not override the 500 ms floor"
+    assert rig.aborts == 0
+    assert asr.finalised == [SIX_CHARS], "the fragment was recognised and then dropped"
+
+
+# T-AUD-68
+def test_half_duplex_plays_the_whole_answer_and_ignores_the_voice_over(cfg, monkeypatch):
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+    answer_s = 1.0
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from _loud_frames(COMMIT_FRAMES + PAUSE_FRAMES)
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch,
+        cfg,
+        frames=frames,
+        events=PLAYING_EVENTS,
+        barge_in="half-duplex",
+        asr=_WordASR(),
+        tts=_SessionTTS(seconds=answer_s),
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.playing.is_set(), "the answer must have been playing"
+    assert rig.aborts == 0, "half-duplex never cuts the answer"
+    assert [m for m in connection.sent if m.get("type") in ("turn.cancel", "input.text")] == []
+    assert [m for m in connection.sent if m.get("type") == "input.state" and m.get("capturing")] == [], (
+        "the microphone never opens while the answer plays"
+    )
+    assert all(abs(level) < 1e-9 for level in _SpyPipeline.fed), (
+        "the overlapping voice never reaches the recogniser"
+    )
+    assert rig.player is not None
+    assert sum(rig.player.writes) == int(answer_s * CAPTURE_RATE), "the whole answer reached the player"
+
+
+# T-AUD-69
+def test_a_second_utterance_after_a_commit_becomes_a_second_turn(cfg, monkeypatch):
+    asr = _ScriptedASR([FIRST_WORDS, SECOND_WORDS])
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from _loud_frames(COMMIT_FRAMES)
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        # The interrupt path has run, so the gate is open and the turn is cut.
+        _wait_until(lambda: rig.ledger is not None and (TURN, "barge_in") in rig.ledger.requests, timeout=1.0)
+        yield from _loud_frames(COMMIT_FRAMES)
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=asr
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert [m["text"] for m in connection.sent if m.get("type") == "input.text"] == [FIRST_WORDS, SECOND_WORDS]
+    assert len([m for m in connection.sent if m.get("type") == "turn.cancel"]) == 1
+    assert len(asr.finalised) == 2, "the second sentence is judged as a turn of its own"
+
+
+# T-AUD-70
+def test_a_pause_in_the_last_samples_of_the_answer_still_commits(cfg, monkeypatch):
+    """The buffered tail plays out while paused; the words still cut the turn."""
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        # The pause lands while the answer's last samples are still buffered.
+        yield from _loud_frames(PAUSE_FRAMES)
+        time.sleep(TAIL_ANSWER_S + 0.2)
+        yield from _loud_frames(COMMIT_FRAMES)
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        _wait_until(lambda: rig.aborts >= 1, timeout=1.0)
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch,
+        cfg,
+        frames=frames,
+        events=PLAYING_EVENTS,
+        barge_in="door",
+        door=DOOR,
+        asr=_WordASR(),
+        tts=_SessionTTS(seconds=TAIL_ANSWER_S),
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert len([m for m in connection.sent if m.get("type") == "turn.cancel"]) == 1
+    assert [m for m in connection.sent if m.get("type") == "input.text"], "the fragment becomes a turn"
+    reports = [m for m in connection.sent if m.get("type") == "speech.report"]
+    # The cut point is the end of the answer: there was no audio left to resume.
+    assert [(m["turn_id"], m["reason"], m["heard_chars"]) for m in reports] == [(TURN, "barge_in", len(ANSWER))]
+
+
+# T-AUD-67
+@pytest.mark.skip(
+    reason=(
+        "unverified: not reachable deterministically. _speak_loop's watchdog calls gate.hold() "
+        "before gate.tick() in the same 50 ms iteration, and hold() makes tick() refuse even when "
+        "the deadline has already passed (test_a_held_gate_keeps_the_microphone_closed_until_it_resumes), "
+        "so far_active cannot clear while paused. The paused->answer-over branch needs the gate to "
+        "expire in the sub-iteration window between the hold check and the tick, which a test cannot "
+        "open without faking hold() itself. The observable half (a pause near the end of the answer) "
+        "is covered by T-AUD-70."
+    )
+)
+def test_the_timeline_expiring_while_paused_leaves_the_fragment_as_a_turn():
+    """The row is in docs/architecture/conversation-state-machine.md §3.5, last line."""

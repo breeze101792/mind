@@ -40,7 +40,7 @@
 | REQ-WEB-007 | T-WS-14、T-WS-15 | 未執行 |
 | REQ-JOB-001 | T-JOB-01 | 未執行 |
 | REQ-JOB-002 | T-JOB-08 | 未執行 |
-| REQ-JOB-003 | T-JOB-03、T-AGT-33、T-AGT-35 | 部分通過（T-AGT-33、T-AGT-35 · 2）；T-JOB-03 未執行 |
+| REQ-JOB-003 | T-JOB-03、T-AGT-12、T-AGT-33、T-AGT-35、T-NAR-07 | 部分通過（T-AGT-33、T-AGT-35 · 2）；其餘未執行 |
 | REQ-JOB-004 | T-JOB-04 | 未執行 |
 | REQ-JOB-005 | T-JOB-06 | 未執行 |
 | REQ-JOB-006 | T-JOB-10 | 未執行 |
@@ -92,10 +92,14 @@
 | REQ-VOICE-007 | T-VOICE-06 | 未執行 |
 | REQ-VOICE-008 | T-AUD-05、T-AUD-14 | 部分通過（T-AUD-14 · 1）；T-AUD-05 為實機案例，未執行 |
 | REQ-VOICE-009 | T-VOICE-04 | 未執行 |
-| REQ-VOICE-010 | T-VOICE-05 | 未執行 |
+| REQ-VOICE-010 | T-VOICE-05、T-NAR-15 | 未執行 |
 | REQ-VOICE-011 | T-AUD-14、T-AUD-05 | 部分通過（T-AUD-14 · 1）；T-AUD-05 為實機案例，未執行 |
 | REQ-VOICE-014 | T-AUD-30、T-AUD-31、T-AUD-32、T-AUD-33 | 主機案例通過（4）；`door` 的實機 10 分鐘觀察未執行，見 §5 |
 | REQ-VOICE-015 | T-AUD-57、T-DMN-07～T-DMN-10 | 通過（5） |
+| REQ-VOICE-016 | T-AUD-60、T-AUD-61 | 通過（2） |
+| REQ-VOICE-017 | T-AUD-63、T-AUD-64、T-AUD-65、T-AUD-66、T-AUD-71 | 通過（5） |
+| REQ-VOICE-018 | T-AUD-62 | 通過（1） |
+| REQ-VOICE-019 | T-AUD-72、T-AUD-73 | 通過（2） |
 | REQ-VOICE-012 | T-AUD-16、T-AUD-22、T-AUD-27 | 通過（3） |
 | REQ-VOICE-013 | T-AUD-17、T-AUD-18、T-AUD-19、T-AUD-20、T-AUD-24、T-AUD-28 | 部分通過（T-AUD-17、18、20、24、28 · 5）；T-AUD-19 為實機案例，未執行 |
 | REQ-SYS-001 | T-SYS-01 | 未執行 |
@@ -106,13 +110,13 @@
 | REQ-SYS-006 | T-AGT-07 | 未執行 |
 | REQ-SYS-007 | T-SYS-06 | 未執行 |
 | REQ-SYS-008 | T-CFG-01 | 未執行 |
-| REQ-SYS-009 | T-SYS-07 | 未執行 |
+| REQ-SYS-009 | T-SYS-07、T-CONV-07 | 未執行 |
 | REQ-SYS-010 | T-SYS-08 | 未執行 |
-| REQ-SYS-011 | T-SYS-09、T-SYS-11、T-SYS-12 | 未執行 |
+| REQ-SYS-011 | T-SYS-09、T-SYS-11、T-SYS-12、T-SYS-13 | 未執行 |
 | REQ-SYS-012 | T-SYS-10 | 未執行 |
 | REQ-SYS-013 | T-DMN-11、T-DMN-12、T-DMN-13、T-DMN-14 | 通過（4） |
 
-未對應需求：**0**（105 條全部至少一個測試）。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09（實機端到端）、以及各 L-* 對話案例。
+未對應需求：**0**（109 條全部至少一個測試）。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014／016 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09、各 L-* 對話案例；另外 T-AUD-67 是防禦性分支，實務上不可達（`unverified`）。
 
 ## 2. 每個測試是否追溯到需求或契約
 
@@ -124,36 +128,39 @@
 | T-BUS-01～05 | MOD-0002 不變量 1～4、ERR-BUS-001 |
 | T-LLM-01～07 | MOD-0008 不變量 1、3、4；ERR-LLM-* |
 | T-MCP-01～07 | MOD-0007 不變量 1、3；ERR-MCP-* |
-| T-GW-06、07、11、12、13 | MOD-0006 不變量 6、9；ERR-GW-* |
-| T-NAR-04～06、12～14 | MOD-0004 不變量 3、4、6；ERR-NAR-* |
-| T-JOB-02、05、09、11、12 | MOD-0005 不變量 2、7；ERR-JOB-* |
-| T-AGT-01、02、04、06、09、10、11、13 | MOD-0003 不變量 1、3、5、11；ERR-AGT-* |
+| T-GW-06、T-GW-07、T-GW-11～13 | MOD-0006 不變量 6、9；ERR-GW-* |
+| T-NAR-04～06、T-NAR-12～14 | MOD-0004 不變量 3、4、6；ERR-NAR-* |
+| T-JOB-02、T-JOB-05、T-JOB-09、T-JOB-11、T-JOB-12 | MOD-0005 不變量 2、7；ERR-JOB-* |
+| T-AGT-01、T-AGT-02、T-AGT-04、T-AGT-06、T-AGT-08～13 | MOD-0003 不變量 1、3、5、11；ERR-AGT-* |
 | T-DMN-01～06 | MOD-0001 不變量與錯誤碼 |
 | T-SH-03～06 | MOD-0012 錯誤表與截斷 |
-| T-WS-01～12、16、17 | MOD-0014 不變量與錯誤表；ERR-WS-* |
+| T-WS-01～12、T-WS-16、T-WS-17 | MOD-0014 不變量與錯誤表；ERR-WS-* |
 | T-AUD-11～26 | MOD-0011 不變量 1、3～8；ADR-0012；ERR-AUD-005～007 |
 | T-CONV-10～12、T-AGT-28～30 | MOD-0003 不變量 17～19；ADR-0012；`schemas.md` §1 `speech.report`、§4 不變量 9～10 |
 | T-WS-13～15 | MOD-0014「與回合的關係」；MOD-0003 不變量 11 |
-| T-MEM-13、14 | ERR-MEM-003、004 |
+| T-MEM-13、T-MEM-14 | ERR-MEM-003、004 |
 | T-MEM-15～21 | MOD-0009 `search`／`search_for_turn`／`show`／`write_report` 契約；REQ-MEM-011～014；ERR-MEM-007、008 |
 | T-MEM-22 | MOD-0009 不變量 8（自動檢索只經 `search_for_turn`） |
 | T-MEM-23～25 | MOD-0009 `write_note` slug 規則、`report_id` 驗證、損壞報告檔的跳過（ERR-MEM-007、008） |
 | T-MEM-26 | MOD-0009 `show` 對 `report` 類回 `fetched`；縮減順序 |
+| T-MEM-10 | MOD-0009 引用可追溯：session 記錄 → 被引用的 `doc_id` |
 | T-SUB-11～17 | MOD-0013 footer 解析、報告記錄、`fetched`、呼叫脈絡；ERR-SUB-004、005 |
 | T-SUB-18～21 | MOD-0013 不變量 10、11（`ERR-SUB-001` 仍寫記錄、寫入失敗清空 `report_id`）；footer 全角冒號 |
 | T-AGT-16～21 | MOD-0003「報告回合的 payload」、措辭規則、來源子句；REQ-JOB-009、REQ-SUB-013 |
 | T-AGT-22～27 | MOD-0003 renderer 的單行化、`已讀取` 只給次數、快速路徑、非 spawn 的界線、失敗回合不加子句 |
 | T-AGT-32～45 | MOD-0003「報告合併」的閘門、收養、五條回滾、outbox 與非回滾情形；ADR-0015；`schemas.md` §1 `input.state`、§4 不變量 5 |
-| T-AUD-55～59 | MOD-0011「說話中不開播」、不變量 10～11；ADR-0015 |
+| T-AUD-55～71 | MOD-0011「說話中不開播」、「插話判定」、已切回合的輸出抑制；不變量 10～13；ADR-0015～0017 |
+| T-AUD-72、T-AUD-73 | `audio/sanitize.py` 的數字轉寫與播放執行緒的容錯；REQ-VOICE-006、019 |
+| T-MODEL-01～03 | 真實模型的串流、工具呼叫與端到端案例（`-m model`）；`tests/test_conversation.py` |
 | T-DMN-07～10 | `protocols.md` §1 控制訊息與連線生命週期；ADR-0015 |
 | T-DMN-11～14 | `contracts/cli.md` §1、§5；MOD-0001 `stop`／`running_pid`／`pid_file` |
-| T-JOB-13、14 | MOD-0005 `JobResult` 契約 |
-| T-AUD-01、06、07 | MOD-0011 錯誤碼與降級 |
+| T-JOB-13、T-JOB-14 | MOD-0005 `JobResult` 契約 |
+| T-AUD-01、T-AUD-06、T-AUD-07 | MOD-0011 錯誤碼與降級 |
 | T-AUD-08 | MOD-0011「使用者的狀態提示」 |
 | T-AUD-09 | MOD-0011「開麥時間怎麼算」 |
 | T-AUD-38～45 | MOD-0011「顯示層」 |
 | T-AUD-10 | MOD-0011「開麥時間怎麼算」的實測前提 |
-| T-SYS-09、10 | ADR-0010、`contracts/cli.md` §5 |
+| T-SYS-09、T-SYS-10 | ADR-0010、`contracts/cli.md` §5 |
 
 ## 3. 未驗證清單（設計階段即接受）
 
@@ -174,21 +181,21 @@
 
 | 區域 | 需求數 | 案例數 | 前綴 |
 | --- | --- | --- | --- |
-| CONV | 9 | 12 | T-CONV |
-| TOOL | 15 | 1＋14＋7＋6 | T-TOOL、T-GW、T-MCP、T-SH |
+| CONV | 10 | 12 | T-CONV |
+| TOOL | 15 | 28 | T-TOOL、T-GW、T-MCP、T-SH |
+| WEB | 7 | 17 | T-WS |
 | JOB | 9 | 14 | T-JOB |
-| NARR | 7 | 15 | T-NAR |
+| NARR | 8 | 15 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 14 | 7＋54 | T-VOICE、T-AUD |
-| SYS | 12 | 13＋9＋5＋7＋6 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
-| WEB | 7 | 17 | T-WS |
-| 回合機制（不對應單一需求） | — | 31 | T-AGT |
+| VOICE | 19 | 80 | T-VOICE、T-AUD |
+| SYS | 13 | 50 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
+| 回合機制（不對應單一需求） | — | 48 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
-| 真實對話（不對應單一需求） | — | 3＋12 | T-MODEL、L |
-| **合計** | **101** | **291** | |
+| 真實對話（不對應單一需求） | — | 15 | T-MODEL、L |
+| **合計** | **109** | **337** | |
 
-統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 的 12 個真實模型案例計入但不在 `cases.md` 的表格中。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。
+統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 與 `CAL-*` 都在 `cases.md` 的表格裡，全部計入。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。完整性由 `docs/testing/trace.md` 的檢查腳本核對：每個案例 ID 至少被本表引用一次，且本表不引用不存在的 ID。
 
 ## 5. 錯誤碼覆蓋
 

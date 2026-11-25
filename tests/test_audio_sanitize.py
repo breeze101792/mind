@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from mind.audio.sanitize import sanitize_for_speech
+from mind.audio.sanitize import numbers_to_words, sanitize_for_speech
 
 
 def test_code_blocks_are_not_read():
@@ -78,3 +78,27 @@ def test_contractions_are_expanded_before_synthesis():
     assert "I will check it" in spoken
     assert "do not" in spoken
     assert "it is" in spoken
+
+
+def test_a_decimal_beyond_a_thousand_does_not_raise():
+    # The field crash: a paper id was read as a decimal with a four-digit whole.
+    assert numbers_to_words("2606.09900") == (
+        "two thousand six hundred six point zero nine nine zero zero"
+    )
+
+
+def test_ids_with_a_leading_zero_are_read_digit_by_digit():
+    assert numbers_to_words("0007") == "zero zero zero seven"
+
+
+def test_numbers_past_the_named_scales_are_read_digit_by_digit():
+    assert numbers_to_words("1234567890123456").split()[:3] == ["one", "two", "three"]
+
+
+def test_the_sentence_that_crashed_the_voice_is_speakable():
+    spoken = sanitize_for_speech(
+        "真正給每條記憶帶 confidence 和出處的是雙時序記憶引擎那篇 arXiv 2606.09900，"
+        "還有 Zep/Graphiti。"
+    )
+    assert "2606.09900" not in spoken
+    assert "point" in spoken

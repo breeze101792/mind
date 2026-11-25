@@ -78,7 +78,14 @@ _ONES = (
     "fourteen fifteen sixteen seventeen eighteen nineteen"
 ).split()
 _TENS = "zero ten twenty thirty forty fifty sixty seventy eighty ninety".split()
-_SCALES = ((1_000_000_000, "billion"), (1_000_000, "million"), (1_000, "thousand"))
+_SCALES = (
+    (1_000_000_000_000, "trillion"),
+    (1_000_000_000, "billion"),
+    (1_000_000, "million"),
+    (1_000, "thousand"),
+)
+# Beyond this a named scale stops being something a person says; read digits.
+_LARGEST_NAMED = _SCALES[0][0] * 1000
 
 
 def _below_thousand(value: int) -> list[str]:
@@ -94,22 +101,44 @@ def _below_thousand(value: int) -> list[str]:
     return words
 
 
+def _digits(digits: str) -> list[str]:
+    return [_ONES[int(digit)] for digit in digits]
+
+
+def _integer_words(value: int) -> list[str]:
+    """Grouped words for any size; ids and huge values are read digit by digit."""
+    if value < 1000:
+        return _below_thousand(value) or [_ONES[0]]
+    if value >= _LARGEST_NAMED:
+        return _digits(str(value))
+    parts: list[str] = []
+    remainder = value
+    for scale_value, scale_name in _SCALES:
+        if remainder < scale_value:
+            continue
+        count, remainder = divmod(remainder, scale_value)
+        if count >= 1000:
+            return _digits(str(value))
+        parts += _below_thousand(count) + [scale_name]
+    if remainder:
+        parts += _below_thousand(remainder)
+    return parts or [_ONES[0]]
+
+
 def numbers_to_words(token: str) -> str:
-    """Render a number the way a person would say it."""
+    """Render a number the way a person would say it; never raises."""
     percent = token.endswith("%")
     token = token.rstrip("%").replace(",", "")
     if "." in token:
         whole, _, fraction = token.partition(".")
-        spoken = " ".join(_below_thousand(int(whole or 0))) + " point " + " ".join(
-            _ONES[int(digit)] for digit in fraction
-        )
+        if len(whole) > 1 and whole.startswith("0"):
+            # A leading zero means an id, not a count: 007 is "zero zero seven".
+            left = _digits(whole)
+        else:
+            left = _integer_words(int(whole or 0))
+        spoken = " ".join(left) + " point " + " ".join(_digits(fraction))
+    elif len(token) > 1 and token.startswith("0"):
+        spoken = " ".join(_digits(token))
     else:
-        value = int(token)
-        parts: list[str] = []
-        for scale_value, scale_name in _SCALES:
-            if value >= scale_value:
-                parts += _below_thousand(value // scale_value) + [scale_name]
-                value %= scale_value
-        parts += _below_thousand(value)
-        spoken = " ".join(parts) or "zero"
+        spoken = " ".join(_integer_words(int(token or 0)))
     return spoken + (" percent" if percent else "")

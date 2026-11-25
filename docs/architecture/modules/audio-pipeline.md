@@ -75,13 +75,15 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 2. `asr.partial` 永不觸發回合、永不朗讀；目前也不上報核心。
 3. 插話成立到**喇叭實際靜音** ≤ 300 ms（在揚聲器端量測，不是寫入呼叫返回）。
 4. 插話判定只看 AEC 之後的殘餘訊號；播放中不得用未經 AEC 的原始音框判定（否則助手會停在自己的聲音上）。
-5. 朗讀只念核心給的文字；程式碼、表格、URL 以替代句（「我貼在畫面上」）處理。
+5. 朗讀只念核心給的文字；程式碼、表格、URL 以替代句（「我貼在畫面上」）處理。`sanitize_for_speech` 對任何輸入不得拋錯；單句失敗只丟棄該句並回報 `truncated`，不得終止 speak thread（REQ-VOICE-019）。
 6. `quiet_hours` 或 `speakable=false` 時不出聲，音訊行程不得自行決定發聲。
 7. 待播句子的佇列有上限；超過時丟棄**新**句子並回報截斷，不得無界堆積延遲。
 8. 切點只以 `speech.report` 回報；前端不改寫 `spoken_text`，也不自行決定記什麼（ADR-0012）。
 9. 音訊行程崩潰時，核心必須在 5 s 內偵測並降級為純文字，不阻塞回合（**未實作**，見實作狀態）。
 10. 語句進行中不得開始播放任何一個新句子；已開始播放的句子不受此限，它屬於插話（ADR-0014、ADR-0015）。等待中的項目遇到 `cancel` 即丟棄，不得延後播出；等待有 120 s 的防呆上限。
 11. `input.state` 只送邊緣值；對應的 `input.text`（若有）必先於 `capturing=false` 送出。順序由「擷取執行緒是唯一寫 socket 者」與「狀態在本幀所有 `continue` 之前比對」保證。
+12. `door` 的門檻只管起音：`pause` 成立之後，計數與餵入都改用 `vad_threshold`，不再等任何尾巴；緩衝裡約 0.2 s 的助理聲音會一起被計入與辨識（ADR-0016）。
+13. 插話成立後，已切回合的任何輸出不得再進待播佇列；記帳（`shown`、`ledger.resolve()`）不得因此停止，切點回報必須照送（ADR-0017、REQ-VOICE-002）。
 
 ## 資源與延遲預算（CPU 參考機）
 
@@ -114,6 +116,8 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **`interrupt` 只有一個清除者：`_handle_interrupt()`。** 沒有「閒置時順手清掉」的第二條路徑——那會把證據丟掉，回報就永遠不會發生。旗標在下一次 50 ms 週期被處理，因此「插話後沒有任何句子待播」也一定能回報。
 
+**成立之後，該回合的其餘輸出全部靜音（ADR-0017）。** `_handle_interrupt()` 只清一次待播佇列；`turn.cancel` 之後 daemon 還要最多 1 秒才關掉舊串流，期間的 `assistant.delta`、`assistant.end` 的尾句與同回合的 `narration`（帶 `turn_id` 的 `ack`）會再被排入，然後在播放閘門放開時播出來。因此 `_commit_barge_in()` 要在 `interrupt.set()` 之前記下 `active_turn`（`turn.cancel` 送的 id）；`_read_events()` 對它只做記帳：不顯示、不進佇列，但 `shown`／`pending`／`consumed`／`first_delta` 照常更新與重設，`assistant.end` 的 prefix 檢查與 `ledger.resolve()` 照做，否則 `take_ready()` 會因為 `trusted is False` 把切點回報丟掉。該回合的 `turn.end` 到達時清除；若 `turn.end` 已經先到（切的是最後一句的音訊），這格留著無害，id 唯一，下一次插話會覆蓋。
+
 300 ms 的預算分配：最多 50 ms 偵測 + 20 ms 切片 + `aplay` 終止（實測 < 100 ms）+ 排程抖動。超過就是 bug，不是調校問題。
 
 ## 說話中不開播（ADR-0015）
@@ -143,7 +147,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 確認 | 辨識定稿**有文字**，且這段話（`burst_ms`）≥ 500 ms | 走原本的中斷：`abort()`、`turn.cancel`、`speech.report{reason:"barge_in"}`，並把那句話當新回合送出 |
 | 恢復 | 最後一個超門檻音框之後安靜 1500 ms，或定稿沒有文字 | 清掉暫停與辨識狀態，從剛才停住的那個樣本繼續播 |
 
-**確認的證據是文字，不是長度。** 500 ms 只是下限：它擋掉「一聲 224 ms 的雜音被辨識成『為』」這種情況，但不決定任何事。真正的判準是辨識有沒有吐出字——這也是為什麼 `door` 模式在暫停期間要**餵安靜**（`near_rms < vad_threshold`）：不餵，管線看不到句子結束，永遠不會定稿，確認也就永遠不會發生。介於 `vad_threshold` 與門檻之間的那一段是我自己的回音尾巴，仍然丟掉。
+**確認的證據是文字，不是長度。** 500 ms 只是下限：它擋掉「一聲 224 ms 的雜音被辨識成『為』」這種情況，但不決定任何事。真正的判準是辨識有沒有吐出字——這也是為什麼 `door` 模式在暫停期間要**餵安靜**（`near_rms < vad_threshold`）：不餵，管線看不到句子結束，永遠不會定稿，確認也就永遠不會發生。介於 `vad_threshold` 與門檻之間的那一段，在 `pause` 成立之後就是你正常音量的語音，要餵進去（ADR-0016）；它同時也包含緩衝裡約 0.2 s 的助理回音，這是刻意接受的混合。
 
 三個數字是程式常數（`BARGE_IN_SPEECH_MS`、`BARGE_IN_COMMIT_MS`、`BARGE_IN_GRACE_MS`），不是設定鍵：它們描述的是人的行為，不是機器的差異。
 
@@ -184,7 +188,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 - **`aec` 的判定只能用殘餘。** AEC 對 soundbar 寬頻回音只有 1.5–1.7 dB（實測），原始音框會讓助手在第 2 個音框就自打斷（見 `operations/calibration.md` §9）。`aec = false` 時不得走 `EchoGate`：殘餘等於近端，比值幾乎恆真，門檻會退化成 `near_rms > floor=0.01`，比 `vad_threshold` 嚴格約 1.6 倍，靈敏度悄悄變成另一個值。`--headphones` 正是這條路徑，直接用 `near_rms > vad_threshold`。
 - **`door` 的門檻只能用原始音框。** 它由校正的 `speech_level_rms × 2` 得來，同一條訊號才有可比性；若改用殘餘，門檻就會跟著不穩定的 ERLE 漂移。代價是 AEC 有效時使用者比實際需要的更費力，這是保守方向。門檻綁在校正當時的播放音量上，音量改變就必須重跑第 2 步。
 
-**`door` 的核心是「不餵」：低於門檻的音框不得進入 `pipeline.feed()`。** 只擋取消是不夠的——回音在這個房間只比使用者小 2 dB，餵進辨識等於叫助理把自己的句子寫成使用者的訊息。`aec` 模式沒有這個問題，因為 15 dB 以上的殘餘已經是乾淨的近端。
+**`door` 的核心是「不餵」——但只在暫停之前。** 播放中、尚未暫停時，低於門檻的音框不得進入 `pipeline.feed()`：回音在這個房間只比使用者小 2 dB，餵進辨識等於叫助理把自己的句子寫成使用者的訊息。暫停成立（播放器在 20 ms 切片邊界停止寫入）之後，判定**立刻**切回 `vad_threshold`，計數與餵入都用它；緩衝裡剩下約 0.2 s 的助理聲音會一起進辨識（ADR-0016）。不切換的話，每一幀低於 door 的正常語音都會讓 `burst_ms` 歸零，短句永遠湊不滿 500 ms（實測：0.64 s 的「说中文」只累積到 256 ms）。`aec` 模式沒有這個問題，因為 15 dB 以上的殘餘已經是乾淨的近端。
 
 `door` 模式下 AEC 不啟用（`aec = false`，與 `--headphones` 同路徑）：判定不看殘餘，殘餘也沒有別的消費者，跑它只是浪費 CPU。因此 `ReferenceBuffer` 在這個模式下不存在（`_open_aec` 直接回 `None`），沒有需要讀掉的參考。
 
@@ -196,11 +200,11 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 2 | AEC | `far_active && aec 可用` 時對每個 10 ms 幀做 `apply_to_chunk()` |
 | 3 | 門檻 | `aec` 且 AEC 有實際作用 → `EchoGate`；`door` → `near_rms > barge_in_door`；其餘（含 `--headphones`）→ `near_rms > vad_threshold` |
 | 4 | 持續時間 | 連續 `user_speech` 累積 ≥ `BARGE_IN_SPEECH_MS`（200 ms）才成立 |
-| 5 | 餵入 | `door` 且 `user_speech` 為假 → 丟棄該音框、`speech_ms = 0`；其餘模式照舊餵 |
+| 5 | 餵入 | `door` 且 `user_speech` 為假 → 丟棄該音框、`speech_ms = 0`；暫停中且尾巴已過 → `user_speech` 改由 `vad_threshold` 決定，音框照常餵 |
 
 降級：`barge_in = door` 但 `calibration.toml` 沒有正的 `barge_in_door`，或值不合法 → `half-duplex` 並記 warning（設定不該讓助理起不來）。AEC 在播放中失效（`ERR-AUD-007`）→ `half-duplex`。
 
-`door` 的代價寫清楚：使用者在播放中開口，第一段（200 ms 的判定窗 + 取消延遲）不會進辨識，所以句子開頭會被切掉；切點由 `speech.report` 回報，不假裝完整。
+`door` 的代價寫清楚：使用者在播放中開口，第一段（200 ms 的判定窗 + 取消延遲）不會進辨識，所以句子開頭會被切掉；尾巴過後的部分會完整餵入（ADR-0016）。切點由 `speech.report` 回報，不假裝完整。
 
 
 ## 切點回報：已播完，不是已寫入
@@ -405,10 +409,24 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 回答開始前先收尾開著的 partial 行 | 單元 | T-AUD-42 |
 | 並發寫入不交錯 | 單元（兩執行緒） | T-AUD-43 |
 | 一句話在畫面上只佔一個段落 | 實機 | T-AUD-44 |
+| 四位數小數、前導零、超長數字都能念且不拋錯 | 單元 | T-AUD-72 |
+| 單句 sanitize 失敗不終止 speak thread | 單元 | T-AUD-73 |
 | `close()` 收尾 partial 行，`streaming_partial` 隨之清除 | 單元 | T-AUD-45 |
 | 擷取期間不開播；釋放後 100 ms 內開始合成 | 單元（假 sink＋即時假 TTS） | T-AUD-55 |
 | 說話中到達的報告在半雙工下不開播，輸入不被吃掉 | 整合 | T-AUD-56 |
 | `input.state` 只送邊緣，順序為 `input.text` → `capturing=false`；三條「沒有 `input.text`」的結束路徑（插話被拒、`discard()`、串流結束）都送 `false` | 單元 | T-AUD-57 |
+| pause 之後正常音量立刻計入並餵進辨識 | 單元（假 sink＋替身 ASR） | T-AUD-60 |
+| 224 ms 咳嗽 ＋ 約 200 ms 緩衝回音仍低於 500 ms | 單元 | T-AUD-61 |
+| 有字但 burst 384 ms：不成立、文字丟棄（維持的規則） | 單元 | T-AUD-62 |
+| 成立後遲到的 delta 不顯示、不排 | 單元 | T-AUD-63 |
+| 成立後 `assistant.end` 尾句不播，切點仍回報 | 單元 | T-AUD-64 |
+| 已切回合 `turn.end` 後新回合照播，舊的一句都不播 | 單元 | T-AUD-65 |
+| 連續兩次插話互不污染 | 單元 | T-AUD-66 |
+| 暫停時答案已播完（≤50 ms 競態）：不丟棄片段 | 單元 | T-AUD-67 |
+| `half-duplex` 播放中說話：不暫停、不取消、不進辨識 | 單元 | T-AUD-68 |
+| 成立後第二句以新答案重新判定 | 單元 | T-AUD-69 |
+| 暫停落在答案最後 0.3 s（`PlaybackGate` 注入時鐘） | 單元 | T-AUD-70 |
+| 已切回合的 `narration` 不播；其他回合的進度句不受影響 | 單元 | T-AUD-71 |
 | 等待中的項目遇到 `cancel` 即丟棄，不排到插話後播出 | 單元 | T-AUD-58 |
 | 擷取狀態卡住超過 `CAPTURE_HOLD_MAX_S` → 放行並記一次警告 | 單元（假時鐘） | T-AUD-59 |
 
@@ -429,7 +447,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 本節的四項設計（播放可搶佔、插話判定在 AEC 之後、切點回報、參考重採樣）**已實作**。仍待實機驗證：喇叭實際靜音延遲（T-AUD-02）、修正後的 ERLE（T-AUD-19）、`aec` 模式下 10 分鐘不自觸發（REQ-VOICE-011）。
 
-**ADR-0015 已實作（`continuous`）**：`input.state` 的邊緣上報（含三條無文字結束路徑與 `finally`）、播放執行緒的擷取閘門（含插話丟棄與 120 s 防呆上限）、單元測試 T-AUD-55～59 主機通過。**未接**：PTT 的按鍵邊緣——`_session()` 沒有按鍵處理，所以 `ptt` 模式不送 `input.state`，閘門不會關。接 PTT 時補兩個邊緣即可，不得改用 `pipeline.capturing`。
+**ADR-0017 已實作**：已切回合的輸出抑制（T-AUD-63～66、71）。T-AUD-67（`far_active` 在暫停中自己清掉）是防禦性分支，實務上不可達，標為 `unverified`。**ADR-0016 已實作**：`pause` 成立即切回 `vad_threshold`，計數與餵入同步（T-AUD-60／61）。**ADR-0015 已實作（`continuous`）**：`input.state` 的邊緣上報（含三條無文字結束路徑與 `finally`）、播放執行緒的擷取閘門（含插話丟棄與 120 s 防呆上限）、單元測試 T-AUD-55～59 主機通過。**未接**：PTT 的按鍵邊緣——`_session()` 沒有按鍵處理，所以 `ptt` 模式不送 `input.state`，閘門不會關。接 PTT 時補兩個邊緣即可，不得改用 `pipeline.capturing`。
 
 **與早期設計的差異，以及原因**
 
