@@ -249,9 +249,11 @@ def test_loud_playback_is_judged_on_the_residual_not_the_near_signal(cfg, monkey
         canceller.residual_gain = 0.3
         yield from _loud_frames(PAUSE_FRAMES * 2)
         snapshot("under-the-ratio")
-        # Double talk: the user's voice survives cancellation untouched.
+        # Double talk: the user's voice survives cancellation untouched. It
+        # pauses, and the words it produces are what ends the turn.
         canceller.residual_gain = 1.0
         yield from _loud_frames(COMMIT_FRAMES)
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
         _wait_until(
             lambda: rig.ledger is not None and (TURN, "barge_in") in rig.ledger.requests, timeout=1.0
         )
@@ -260,7 +262,7 @@ def test_loud_playback_is_judged_on_the_residual_not_the_near_signal(cfg, monkey
         yield [0.0] * FRAME_SAMPLES
 
     rig, connection, thread, finished = _run_session(
-        monkeypatch, cfg, frames=frames, canceller=canceller, events=PLAYING_EVENTS
+        monkeypatch, cfg, frames=frames, canceller=canceller, events=PLAYING_EVENTS, asr=_WordASR()
     )
     assert finished.wait(timeout=WAIT_S), "the session must finish"
     thread.join(timeout=WAIT_S)
@@ -349,13 +351,15 @@ def test_door_mode_cuts_the_turn_once_the_user_keeps_talking(cfg, monkeypatch):
     def frames():
         rig.playing.wait(timeout=WAIT_S)
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES)]
+        # The words land when the recogniser finishes, after the silence.
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
         _wait_until(
             lambda: rig.ledger is not None and (TURN, "barge_in") in rig.ledger.requests, timeout=1.0
         )
         yield [0.0] * FRAME_SAMPLES
 
     rig, connection, thread, finished = _run_session(
-        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=_WordASR()
     )
     assert finished.wait(timeout=WAIT_S), "the session must finish"
     thread.join(timeout=WAIT_S)
@@ -401,11 +405,12 @@ def test_speech_that_resumes_after_a_pause_still_commits(cfg, monkeypatch):
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
         yield from [[QUIET] * FRAME_SAMPLES for _ in range(4)]
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES)]
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
         _wait_until(lambda: rig.aborts >= 1, timeout=1.0)
         yield [0.0] * FRAME_SAMPLES
 
     rig, connection, thread, finished = _run_session(
-        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=_WordASR()
     )
     assert finished.wait(timeout=WAIT_S), "the session must finish"
     thread.join(timeout=WAIT_S)
@@ -476,15 +481,17 @@ def test_an_unusable_source_rate_is_refused(caplog):
 
 
 # T-AUD-48
-def test_the_arbiter_pauses_on_the_first_burst_and_commits_if_it_continues():
+def test_the_arbiter_pauses_then_says_the_burst_is_long_enough():
     arbiter = app.BargeInArbiter(frame_ms=32)
     decisions = [arbiter.feed(True, index * 0.032) for index in range(1, 17)]
 
     assert decisions.index("pause") == 6, "224 ms is the first frame over the gate"
-    assert decisions.index("commit") == 15, "512 ms of speech is a real interruption"
+    assert decisions.index("ready") == 15, "512 ms is enough for words to count"
     assert decisions.count("pause") == 1
-    assert decisions.count("commit") == 1
-    assert not arbiter.paused
+    assert decisions.count("ready") == 1
+    # Still paused: only the recogniser can turn "long enough" into a decision.
+    assert arbiter.paused
+    assert arbiter.burst_ms == 512
 
 
 def test_the_arbiter_resumes_after_the_grace_window():
@@ -515,12 +522,13 @@ def test_speech_after_a_pause_continues_the_same_count():
     for _ in range(PAUSE_FRAMES):
         now += 0.032
         decisions.append(arbiter.feed(True, now))
-    assert "commit" not in decisions
-    # ...and one more burst on top of the paused one does commit.
+    assert "ready" not in decisions
+    # ...and one more burst on top of the paused one is long enough.
     for _ in range(COMMIT_FRAMES):
         now += 0.032
         decisions.append(arbiter.feed(True, now))
-    assert "commit" in decisions
+    assert "ready" in decisions
+    assert arbiter.burst_ms >= COMMIT_FRAMES * 32
 
 
 def test_reset_drops_a_pause_that_can_no_longer_apply():

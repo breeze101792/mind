@@ -172,13 +172,13 @@
 | NARR | 7 | 15 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 14 | 7＋52 | T-VOICE、T-AUD |
+| VOICE | 14 | 7＋54 | T-VOICE、T-AUD |
 | SYS | 12 | 13＋9＋5＋7＋6 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | WEB | 7 | 17 | T-WS |
 | 回合機制（不對應單一需求） | — | 31 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 3＋12 | T-MODEL、L |
-| **合計** | **101** | **289** | |
+| **合計** | **101** | **291** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 的 12 個真實模型案例計入但不在 `cases.md` 的表格中。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。
 
@@ -230,6 +230,8 @@
 | T-AUD-32 | `test_calibration.py::test_door_without_a_usable_threshold_falls_back_to_half_duplex` | 通過 |
 | T-AUD-33 | `test_calibration.py::test_a_removed_mode_falls_back_to_half_duplex` | 通過 |
 | T-AUD-34 | `test_audio_barge_in.py::test_door_mode_cuts_the_turn_once_the_user_keeps_talking` | 通過 |
+| T-AUD-53 | `test_audio_barge_in.py::test_loud_playback_is_judged_on_the_residual_not_the_near_signal`（能量足夠但沒有文字的部分由 T-AUD-14 的同一個測試涵蓋） | 通過 |
+| T-AUD-54 | `test_audio_barge_in.py::test_a_false_alarm_never_becomes_a_turn`、`::test_an_utterance_that_completes_while_paused_is_dropped` | 通過（2） |
 | T-AUD-46 | `test_audio_barge_in.py::test_a_false_alarm_pauses_and_then_resumes_without_cutting_the_turn` | 通過 |
 | T-AUD-47 | `test_audio_barge_in.py::test_speech_that_resumes_after_a_pause_still_commits` | 通過 |
 | T-AUD-48 | `test_audio_barge_in.py::test_the_arbiter_pauses_on_the_first_burst_and_commits_if_it_continues`、`::test_the_arbiter_resumes_after_the_grace_window`、`::test_speech_after_a_pause_continues_the_same_count`、`::test_reset_drops_a_pause_that_can_no_longer_apply` | 通過（4） |

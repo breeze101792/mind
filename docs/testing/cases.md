@@ -259,17 +259,19 @@
 | T-AUD-31 | U | `barge_in = door`，播放中連續 6 個擷取音框（192 ms）超過門檻後停止 | 不暫停、不取消、不送任何訊息（判定單位是 32 ms 擷取音框，200 ms 需要 7 個才成立） |
 | T-AUD-32 | U | `calibration.toml` 寫 `barge_in = door` 但沒有 `barge_in_door`，或值為 0／負數／`inf`／字串／bool | 載入不失敗；模式回退 `half-duplex`；記 warning；`cfg.barge_in_door` 為 0 |
 | T-AUD-33 | U | `calibration.toml` 仍寫著已移除的 `barge_in = transcript` | 載入不失敗；模式回退 `half-duplex`；記 warning |
-| T-AUD-34 | U | `barge_in = door`，播放中超過門檻的語音持續 512 ms | 恰好一次 `turn.cancel`（`turn_id` 為當前回合）與一次 `speech.report{reason:"barge_in"}`；超過門檻的音框有進辨識 |
+| T-AUD-34 | U | `barge_in = door`，超過門檻的語音持續 512 ms，辨識在靜音後定稿並產生文字 | 恰好一次 `turn.cancel`（`turn_id` 為當前回合）、一次 `speech.report{reason:"barge_in"}`，並把那句話以 `input.text` 送出 |
 | T-AUD-35 | U | 中斷 TTS 串流（第一個 chunk 之前與之後各一次） | stderr 沒有任何 `Broken pipe` 或 ffmpeg 訊息；正常播完不受影響 |
 | T-AUD-36 | U | ffmpeg 解碼失敗（整段讀完但非零退出） | 一般模式不印；`MIND_AUDIO_DEBUG=1` 印一行 `tts: ffmpeg failed (...)` |
 | T-AUD-37 | U | asyncio 記錄 `Task was destroyed but it is pending`，以及另一則真正的 loop 錯誤；一般模式 | 第一則被丟棄；第二則照常顯示（過濾器只認那一則字串） |
 | T-AUD-46 | U | `barge_in = door`，224 ms 的爆發（咳嗽）之後安靜 1.7 s | 播放暫停後恢復；播放器沒有被 abort；沒有 `turn.cancel`、沒有 `speech.report` |
 | T-AUD-47 | U | 224 ms 爆發、安靜 128 ms、再連續 512 ms 超過門檻 | 暫停後確認為插話：恰好一次 `turn.cancel` |
-| T-AUD-48 | U | `BargeInArbiter` 以固定時鐘餵入音框（純決策） | 第 7 框（224 ms）回 `pause`；第 16 框（512 ms）回 `commit`；安靜 1.5 s 回 `resume`；`reset()` 清掉暫停；短於 1.5 s 的安靜不會 `resume` |
+| T-AUD-48 | U | `BargeInArbiter` 以固定時鐘餵入音框（純決策） | 第 7 框（224 ms）回 `pause`；第 16 框（512 ms）回 `ready` 且仍保持暫停（`burst_ms` 記住 512）；安靜 1.5 s 回 `resume`；`reset()` 清掉暫停；短於 1.5 s 的安靜不會 `resume` |
 | T-AUD-49 | U | `write_slices` 在暫停中、恢復後、以及 cancel 與 pause 同時成立 | 暫停期間一個切片都不寫；恢復後每個切片只寫一次（不重複）；cancel 優先，回傳 0 |
 | T-AUD-50 | U | `PlaybackGate` 被 `hold()` 時逾期、以及 `resume()` 之後 | hold 期間 `tick()` 不開麥、旗標保持；resume 後截止時間平移、`tick()` 才開麥 |
 | T-AUD-51 | U | `barge_in = door`，224 ms 的誤判爆發之後恢復；辨識器在任何音訊下都會回「為」 | 恢復時清掉辨識狀態；整段 session 沒有送出任何 `input.text`（殘字不變成回合） |
 | T-AUD-52 | U | `barge_in = aec`，暫停期間饋入 1.3 s 音訊安靜，讓辨識先完成一個語句 | 該語句在暫停中完成時被丟棄；沒有 `input.text` |
+| T-AUD-53 | U | `barge_in = door`，512 ms 的語音但辨識定稿後沒有文字 | 不確認、不送 `input.text`；等 1.5 s 後恢復（能量長度本身不再能砍答案） |
+| T-AUD-54 | U | `barge_in = door`，224 ms 的語音（咳嗽）被辨識成「為」 | 不確認（`burst_ms` 低於 512 的下限）、不送 `input.text`；恢復 |
 | T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
 | T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
 | T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |

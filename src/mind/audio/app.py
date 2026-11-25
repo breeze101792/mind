@@ -585,34 +585,32 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 # becomes a turn once playback stops.
                 pipeline.discard()
                 _dbg("barge-in: false alarm, playback resumes")
-            elif decision == "commit":
-                pause.clear()
-                interrupt.set()
-                if active_turn[0]:
-                    cancel_message = {
-                        "type": "turn.cancel",
-                        "id": SOCKET_ID,
-                        "turn_id": active_turn[0],
-                    }
-                    try:
-                        connection.sendall((json.dumps(cancel_message) + "\n").encode())
-                    except OSError:
-                        pass
+            # "ready" needs no action: it only says the burst was long enough
+            # for words to count. The recogniser decides.
             if far and door_gate is not None and not user_speech:
-                # Below the door it is our own voice. Feeding it would put my
-                # words into your turn, which is the whole reason this gate
-                # exists; only what clears the door reaches the recogniser.
-                if reference is not None:
-                    reference.read(len(chunk))
-                continue
+                if pause.is_set() and near_rms < cfg.audio.vad_threshold:
+                    # Real silence while paused. It goes to the recogniser so
+                    # the utterance we are about to judge can end at all; the
+                    # band between the vad threshold and the door is our own
+                    # echo tail and is dropped.
+                    pass
+                else:
+                    if reference is not None:
+                        reference.read(len(chunk))
+                    continue
             utter = pipeline.feed(residual)
             if utter is not None and pause.is_set():
-                # The recogniser finished an utterance while we were deciding
-                # whether this burst was real. It was not: end_silence is
-                # shorter than the grace window, so a cough completes here
-                # first. Dropping the text is not enough — the pipeline has
-                # already reset itself — so say so and move on.
-                _dbg(f"barge-in: dropped {len(utter.text)} chars captured during a pause")
+                if utter.text and arbiter.burst_ms >= BARGE_IN_COMMIT_MS:
+                    _dbg(f"barge-in: confirmed by {len(utter.text)} chars after {arbiter.burst_ms} ms")
+                    _commit_barge_in(connection, active_turn[0], interrupt, pause)
+                    _send_input(connection, utter)
+                else:
+                    # Either no words at all, or a syllable the recogniser
+                    # turned into one. Not enough to throw away an answer.
+                    _dbg(
+                        f"barge-in: dropped {len(utter.text)} chars "
+                        f"after {arbiter.burst_ms} ms of speech"
+                    )
             elif utter is not None and utter.text:
                 _dbg(
                     f"utterance after {(time.monotonic() - speech_onset[0]) if speech_onset[0] else 0.0:.2f}s "
@@ -717,6 +715,29 @@ def _finish_or_line(text: str) -> None:
         terminal.line(text)
 
 
+def _commit_barge_in(
+    connection: socket.socket,
+    turn_id: str | None,
+    interrupt: threading.Event,
+    pause: threading.Event,
+) -> None:
+    """Give up on the answer: the user's words are on record, so this is final.
+
+    The order matters. `interrupt` is what stops the player, so it is set before
+    the pause is cleared; a writer that woke up first would put one more slice
+    into a turn that is about to be thrown away.
+    """
+    interrupt.set()
+    pause.clear()
+    if not turn_id:
+        return
+    message = {"type": "turn.cancel", "id": SOCKET_ID, "turn_id": turn_id}
+    try:
+        connection.sendall((json.dumps(message) + "\n").encode())
+    except OSError:
+        pass
+
+
 def _send_input(connection: socket.socket, utter: Utterance) -> None:
     if terminal.streaming_partial:
         terminal.end()
@@ -758,13 +779,17 @@ CUE_YOUR_TURN = "listening - your turn"
 
 
 class BargeInArbiter:
-    """Pause on the first burst, then commit or resume from what follows.
+    """Pause on the first burst, then confirm, resume, or stay paused.
 
     The gate can fire on a cough, a door, or one of our own stressed syllables.
     Killing the turn for that costs the whole answer, so playback is paused
     first: the queued audio stays in the player and a resume continues at the
     same sample. `feed()` is called once per captured frame with that frame's
-    verdict and returns "pause", "commit", "resume", or None.
+    verdict and returns "pause", "ready", "resume", or None.
+
+    "ready" only says the burst was long enough for words to count; it is not a
+    decision. What confirms an interruption is text from the recogniser, so the
+    length is a floor under that evidence rather than evidence of its own.
     """
 
     def __init__(
@@ -780,33 +805,46 @@ class BargeInArbiter:
         self._commit_ms = commit_ms
         self._grace_s = grace_ms / 1000
         self._speech_ms = 0
+        self._burst_ms = 0
         self._paused = False
+        self._ready = False
         self._last_speech: float | None = None
 
     @property
     def paused(self) -> bool:
         return self._paused
 
+    @property
+    def burst_ms(self) -> int:
+        """Longest continuous speech since the pause began."""
+        return self._burst_ms
+
     def reset(self) -> None:
         """Forget a pause that can no longer apply (playback ended, mode changed)."""
         self._paused = False
+        self._ready = False
         self._speech_ms = 0
+        self._burst_ms = 0
 
     def feed(self, speech: bool, now: float) -> str | None:
         self._speech_ms = self._speech_ms + self._frame_ms if speech else 0
         if speech:
             self._last_speech = now
+            self._burst_ms = max(self._burst_ms, self._speech_ms)
         if not self._paused:
             if self._speech_ms >= self._pause_ms:
                 self._paused = True
+                self._burst_ms = self._speech_ms
                 return "pause"
             return None
-        if self._speech_ms >= self._commit_ms:
-            self._speech_ms = 0
-            self._paused = False
-            return "commit"
+        if not self._ready and self._speech_ms >= self._commit_ms:
+            # Long enough to count, but only the recogniser can say whether it
+            # was words. Stay paused until it reports back.
+            self._ready = True
+            return "ready"
         if self._last_speech is not None and now - self._last_speech >= self._grace_s:
             self._paused = False
+            self._ready = False
             return "resume"
         return None
 
