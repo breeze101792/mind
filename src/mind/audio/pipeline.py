@@ -127,6 +127,30 @@ class VoicePipeline:
     def finish(self) -> Utterance:
         return self._finalize()
 
+    def discard(self) -> None:
+        """Throw away whatever is being captured: it was not the user talking.
+
+        A tentative barge-in that turns out to be a cough has already fed a few
+        frames into the recogniser. Left in flight, they end an utterance of
+        their own once playback stops, and a stray syllable becomes a turn.
+        """
+        self._asr.reset()
+        if self._trigger == "ptt":
+            # Push-to-talk owns its capture: leave it primed rather than dead.
+            self._asr.start()
+            self._asr.accept(self._lead_silence)
+            self._capturing = True
+            self._fed_frames = 0
+        else:
+            self._capturing = False
+            self._vad.reset()
+        self._partials = []
+        self._last_partial = ""
+        self._quiet_ms = 0
+        self._low_energy_ms = 0
+        self._vad_ended = False
+        self._pre_roll.clear()
+
     def _finalize(self) -> Utterance:
         silence = [0.0] * (self._sample_rate * self._frame_ms // 1000)
         for _ in range(self._tail_pad_frames):

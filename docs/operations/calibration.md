@@ -182,7 +182,7 @@ vad threshold: 0.008
 barge-in mode: half-duplex
 ```
 
-2026-11-19 起多印一行 `playback buffer`，並寫入 `calibration.toml` 的 `playback_buffer_ms`。它量的是「寫 5 s 音訊，實際阻塞多久」的差值 —— 也就是播放路徑（管線＋聲音伺服器）能提前吃掉多少音訊。本機量到 1.86 s。
+2026-11-19 起多印一行 `playback buffer`，並寫入 `calibration.toml` 的 `playback_buffer_ms`。它量的是「寫 5 s 音訊，實際阻塞多久」的差值 —— 也就是播放路徑（管線＋聲音伺服器）能提前吃掉多少音訊。本機 2026-11-19 量到 1.86 s，2026-11-25 把播放管線縮到 4 KiB 之後是 **0.17 s**。
 
 這是**每臺機器都不同**的量：換音效卡、換 PipeWire 設定、改用 PulseAudio，數字都會變。所以它屬於校正，不屬於程式碼常數。它不需要手動填，也不是 `mind-audio` 的設定值 —— 開麥時刻由音訊時間軸決定，這個數字只是讓人看得見那條時間軸為什麼可信（見 MOD-0011「開麥時間怎麼算」）。
 

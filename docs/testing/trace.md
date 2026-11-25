@@ -172,13 +172,13 @@
 | NARR | 7 | 15 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 14 | 7＋45 | T-VOICE、T-AUD |
+| VOICE | 14 | 7＋52 | T-VOICE、T-AUD |
 | SYS | 12 | 13＋9＋5＋7＋6 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | WEB | 7 | 17 | T-WS |
 | 回合機制（不對應單一需求） | — | 31 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 3＋12 | T-MODEL、L |
-| **合計** | **101** | **282** | |
+| **合計** | **101** | **289** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 的 12 個真實模型案例計入但不在 `cases.md` 的表格中。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。
 
@@ -226,10 +226,17 @@
 | T-AUD-24 | `test_audio_playback.py::test_the_streaming_path_pushes_the_reference_before_each_chunk_is_written` | 通過 |
 | T-AUD-25 | `test_audio_barge_in.py::test_an_unusable_reference_rate_degrades_the_session_to_half_duplex`、`::test_an_unusable_source_rate_is_refused` | 通過（2） |
 | T-AUD-30 | `test_audio_barge_in.py::test_door_mode_never_feeds_the_recogniser_below_the_threshold` | 通過 |
-| T-AUD-31 | `test_audio_barge_in.py::test_door_mode_interrupts_only_after_two_hundred_milliseconds` | 通過 |
+| T-AUD-31 | `test_audio_barge_in.py::test_a_burst_under_the_pause_threshold_does_nothing` | 通過 |
 | T-AUD-32 | `test_calibration.py::test_door_without_a_usable_threshold_falls_back_to_half_duplex` | 通過 |
 | T-AUD-33 | `test_calibration.py::test_a_removed_mode_falls_back_to_half_duplex` | 通過 |
-| T-AUD-34 | `test_audio_barge_in.py::test_door_mode_interrupts_only_after_two_hundred_milliseconds`（另見 `test_door_mode_never_feeds_the_recogniser_below_the_threshold`） | 通過（2） |
+| T-AUD-34 | `test_audio_barge_in.py::test_door_mode_cuts_the_turn_once_the_user_keeps_talking` | 通過 |
+| T-AUD-46 | `test_audio_barge_in.py::test_a_false_alarm_pauses_and_then_resumes_without_cutting_the_turn` | 通過 |
+| T-AUD-47 | `test_audio_barge_in.py::test_speech_that_resumes_after_a_pause_still_commits` | 通過 |
+| T-AUD-48 | `test_audio_barge_in.py::test_the_arbiter_pauses_on_the_first_burst_and_commits_if_it_continues`、`::test_the_arbiter_resumes_after_the_grace_window`、`::test_speech_after_a_pause_continues_the_same_count`、`::test_reset_drops_a_pause_that_can_no_longer_apply` | 通過（4） |
+| T-AUD-49 | `test_audio_playback.py::test_pausing_the_writer_stops_between_slices_and_resumes_without_repeating`、`::test_a_committed_interrupt_wins_over_a_pause` | 通過（2） |
+| T-AUD-50 | `test_audio_playback.py::test_a_held_gate_keeps_the_microphone_closed_until_it_resumes` | 通過 |
+| T-AUD-51 | `test_audio_barge_in.py::test_a_false_alarm_never_becomes_a_turn` | 通過 |
+| T-AUD-52 | `test_audio_barge_in.py::test_an_utterance_that_completes_while_paused_is_dropped` | 通過 |
 | T-AUD-35 | 無自動測試：實機打斷 TTS 串流後檢查 stderr | 手動驗證（2026-11-25，兩種模式乾淨） |
 | T-AUD-36 | `test_tts_edge.py::test_a_decode_that_fails_on_its_own_is_quiet_without_debug`、`::test_a_decode_that_fails_on_its_own_is_reported_under_debug`、`::test_a_broken_pipe_from_an_interrupt_is_not_reported` | 通過（3） |
 | T-AUD-37 | `test_audio.py::test_the_pending_task_message_is_dropped_but_a_real_loop_error_is_not` | 通過 |

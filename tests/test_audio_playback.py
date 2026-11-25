@@ -107,7 +107,7 @@ class FakePlayer:
         self.observe = None
         self.dead = False
 
-    def write(self, samples, *, cancel=None) -> int:
+    def write(self, samples, *, cancel=None, pause=None) -> int:
         self.entered.set()
         self.entered_count += 1
         if self.observe is not None:
@@ -1060,3 +1060,80 @@ def test_a_narration_only_turn_in_flight_is_accepted(cfg, monkeypatch):
         assert reports[0]["heard_chars"] == 0, "narration never advances the cut point"
     finally:
         rig.close()
+
+
+class _RecordingSink:
+    """Stands in for the player's stdin: counts writes, never blocks."""
+
+    def __init__(self) -> None:
+        self.chunks: list[bytes] = []
+
+    def write(self, data: bytes) -> int:
+        self.chunks.append(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_pausing_the_writer_stops_between_slices_and_resumes_without_repeating():
+    from mind.audio.devices import write_slice_samples, write_slices
+
+    rate = 16000
+    step = write_slice_samples(rate)
+    samples = [0.1] * (step * 3)
+    sink = _RecordingSink()
+    pause = threading.Event()
+    pause.set()
+    result: list[int] = []
+
+    writer = threading.Thread(
+        target=lambda: result.append(write_slices(sink, samples, rate, pause=pause)), daemon=True
+    )
+    writer.start()
+    time.sleep(0.05)
+    assert sink.chunks == [], "nothing is written while paused"
+
+    pause.clear()
+    writer.join(timeout=2)
+    assert result == [len(samples)]
+    # Three slices, each written once: a resume continues at the next slice.
+    assert len(sink.chunks) == 3
+
+
+def test_a_committed_interrupt_wins_over_a_pause():
+    from mind.audio.devices import write_slices
+
+    sink = _RecordingSink()
+    pause = threading.Event()
+    cancel = threading.Event()
+    pause.set()
+    cancel.set()
+    assert write_slices(sink, [0.1] * 2000, 16000, cancel=cancel, pause=pause) == 0
+    assert sink.chunks == []
+
+
+def test_a_kernel_that_will_not_shrink_the_pipe_still_plays(monkeypatch, caplog):
+    from mind.audio import devices
+
+    def refuse(*args):
+        raise OSError(22, "Invalid argument")
+
+    monkeypatch.setattr(devices.fcntl, "fcntl", refuse)
+    with caplog.at_level("WARNING"):
+        devices._cap_pipe(SimpleNamespace(fileno=lambda: 0))
+    assert "could not cap the playback pipe" in caplog.text
+    devices._cap_pipe(None)  # no player, no warning, no crash
+
+
+def test_a_held_gate_keeps_the_microphone_closed_until_it_resumes():
+    far_active = threading.Event()
+    gate = PlaybackGate(far_active, margin_s=0.0)
+    gate.mark(0.0)  # due immediately
+    gate.hold()
+    assert gate.tick() is False, "a paused player is not playing the queue"
+    assert far_active.is_set()
+
+    gate.resume()
+    assert gate.tick() is True
+    assert not far_active.is_set()

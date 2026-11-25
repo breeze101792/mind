@@ -160,3 +160,85 @@ def test_the_pending_task_message_is_dropped_but_a_real_loop_error_is_not(caplog
 
     assert "Task was destroyed" not in caplog.text
     assert "a real loop failure" in caplog.text
+
+
+def test_discard_throws_away_a_capture_that_was_never_the_user():
+    from mind.audio.asr import Transcript
+
+    class _WordASR:
+        """Recognises whatever it was given, so the frame count is the text's fate."""
+
+        def __init__(self) -> None:
+            self.accepted = 0
+            self.reset_calls = 0
+
+        def start(self) -> None:
+            self.accepted = 0
+
+        def accept(self, samples) -> None:
+            self.accepted += len(samples)
+
+        def partial(self) -> str:
+            return ""
+
+        def is_endpoint(self) -> bool:
+            return False
+
+        def finish(self) -> Transcript:
+            return Transcript("為" if self.accepted else "", True)
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+            self.accepted = 0
+
+    asr = _WordASR()
+    vad = EnergyVad(sample_rate=RATE, frame_ms=FRAME_MS, threshold=0.02, end_silence_ms=200, min_speech_ms=100)
+    pipeline = VoicePipeline(vad=vad, asr=asr, trigger="continuous", end_silence_ms=200, sample_rate=RATE, frame_ms=FRAME_MS)
+
+    speech = tone(0.3, amplitude=0.3)
+    for frame in frames(speech, vad.frame_samples):
+        pipeline.feed(frame)
+    assert asr.accepted > 0, "the burst reached the recogniser"
+
+    pipeline.discard()
+    assert asr.reset_calls == 1
+    assert asr.accepted == 0, "the recogniser no longer holds the burst"
+    assert not pipeline.capturing, "nothing is in flight afterwards"
+    # Silence from here cannot complete the stray word.
+    for frame in frames([0.0] * RATE, vad.frame_samples):
+        assert pipeline.feed(frame) is None
+
+
+def test_discard_leaves_push_to_talk_primed():
+    from mind.audio.asr import Transcript
+
+    class _CountingASR:
+        def __init__(self) -> None:
+            self.starts = 0
+
+        def start(self) -> None:
+            self.starts += 1
+
+        def accept(self, samples) -> None:
+            pass
+
+        def partial(self) -> str:
+            return ""
+
+        def is_endpoint(self) -> bool:
+            return False
+
+        def finish(self) -> Transcript:
+            return Transcript("", True)
+
+        def reset(self) -> None:
+            pass
+
+    asr = _CountingASR()
+    vad = EnergyVad(sample_rate=RATE, frame_ms=FRAME_MS, threshold=0.02)
+    pipeline = VoicePipeline(vad=vad, asr=asr, trigger="ptt", sample_rate=RATE, frame_ms=FRAME_MS)
+    assert pipeline.capturing
+
+    pipeline.discard()
+    assert pipeline.capturing, "push-to-talk stays capturing"
+    assert asr.starts >= 2, "and its recogniser is primed again, not left dead"

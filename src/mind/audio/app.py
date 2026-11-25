@@ -426,6 +426,8 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     speech: "queue.Queue[SpeechItem]" = queue.Queue(maxsize=cfg.audio.speech_queue_max)
     stop = threading.Event()
     interrupt = threading.Event()
+    # A tentative barge-in: the player stops writing, everything else stays.
+    pause = threading.Event()
     aec_fault = threading.Event()
     active_turn: list[str | None] = [None]
     reference = ReferenceBuffer(cfg.audio.sample_rate) if cfg.audio.aec else None
@@ -455,6 +457,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             ledger,
             aec_fault,
             aec,
+            pause,
         ),
         daemon=True,
     ).start()
@@ -499,7 +502,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     echo_gate = EchoGate() if cfg.barge_in == BARGE_IN_AEC else None
     door_gate = DoorGate(threshold=cfg.barge_in_door) if cfg.barge_in == BARGE_IN_DOOR else None
     barge_in_mode = [cfg.barge_in]
-    speech_ms = 0
+    arbiter = BargeInArbiter(frame_ms=cfg.audio.frame_ms)
     ready = False
     try:
         for chunk in stream:
@@ -544,7 +547,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     barge_in_mode[0] = HALF_DUPLEX_MODE
                     if reference is not None:
                         reference.clear()
-                    speech_ms = 0
+                    arbiter.reset()
                     continue
                 aec_ran = True
             if far and aec_ran and echo_gate is not None:
@@ -560,18 +563,31 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 )
             else:
                 user_speech = near_rms > cfg.audio.vad_threshold
-            if far and door_gate is not None and not user_speech:
-                # Below the door it is our own voice. Feeding it would put my
-                # words into your turn, which is the whole reason this gate
-                # exists; only what clears the door reaches the recogniser.
-                if reference is not None:
-                    reference.read(len(chunk))
-                speech_ms = 0
-                continue
-            speech_ms = speech_ms + cfg.audio.frame_ms if user_speech else 0
-            if should_interrupt(far_active=far, barge_in=barge_in_mode[0], speech_ms=speech_ms):
+            if far and barge_in_mode[0] != HALF_DUPLEX_MODE:
+                # Every frame feeds the arbiter, including the ones below the
+                # door: silence is what ends a pause, so it has to be seen.
+                decision = arbiter.feed(user_speech, time.monotonic())
+            else:
+                if arbiter.paused:
+                    # Playback ended (or the mode degraded) while we were paused:
+                    # nothing is left to resume, and the flag must not leak into
+                    # the next answer.
+                    pause.clear()
+                arbiter.reset()
+                decision = None
+            if decision == "pause":
+                pause.set()
+                _dbg("barge-in: playback paused, waiting to see whether it was real")
+            elif decision == "resume":
+                pause.clear()
+                # The burst that paused us is still inside the recogniser. Left
+                # there it ends an utterance of its own and a stray syllable
+                # becomes a turn once playback stops.
+                pipeline.discard()
+                _dbg("barge-in: false alarm, playback resumes")
+            elif decision == "commit":
+                pause.clear()
                 interrupt.set()
-                speech_ms = 0
                 if active_turn[0]:
                     cancel_message = {
                         "type": "turn.cancel",
@@ -582,8 +598,22 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                         connection.sendall((json.dumps(cancel_message) + "\n").encode())
                     except OSError:
                         pass
+            if far and door_gate is not None and not user_speech:
+                # Below the door it is our own voice. Feeding it would put my
+                # words into your turn, which is the whole reason this gate
+                # exists; only what clears the door reaches the recogniser.
+                if reference is not None:
+                    reference.read(len(chunk))
+                continue
             utter = pipeline.feed(residual)
-            if utter is not None and utter.text:
+            if utter is not None and pause.is_set():
+                # The recogniser finished an utterance while we were deciding
+                # whether this burst was real. It was not: end_silence is
+                # shorter than the grace window, so a cough completes here
+                # first. Dropping the text is not enough — the pipeline has
+                # already reset itself — so say so and move on.
+                _dbg(f"barge-in: dropped {len(utter.text)} chars captured during a pause")
+            elif utter is not None and utter.text:
                 _dbg(
                     f"utterance after {(time.monotonic() - speech_onset[0]) if speech_onset[0] else 0.0:.2f}s "
                     f"(includes {cfg.audio.end_silence_ms} ms hangover), {len(utter.text)} chars, "
@@ -698,7 +728,13 @@ def _send_input(connection: socket.socket, utter: Utterance) -> None:
 
 
 PLAYBACK_MARGIN_S = 0.2
+# A candidate barge-in pauses playback at this much speech over the gate. It
+# is committed only if the user keeps talking; otherwise it is resumed. A cough
+# is 200-400 ms, a real interruption runs longer, and the pause costs nothing
+# when it turns out to be nothing.
 BARGE_IN_SPEECH_MS = 200
+BARGE_IN_COMMIT_MS = 500
+BARGE_IN_GRACE_MS = 1500
 SPEECH_GET_TIMEOUT_S = 0.05
 WATCHDOG_TICK_S = 0.05
 DRAIN_TIMEOUT_S = 90.0
@@ -721,9 +757,59 @@ CUE_READY = "listening - talk now (Ctrl-C to quit)"
 CUE_YOUR_TURN = "listening - your turn"
 
 
-def should_interrupt(*, far_active: bool, barge_in: str, speech_ms: int) -> bool:
-    """The user talking over us is only actionable when we are allowed to listen."""
-    return far_active and barge_in != HALF_DUPLEX_MODE and speech_ms >= BARGE_IN_SPEECH_MS
+class BargeInArbiter:
+    """Pause on the first burst, then commit or resume from what follows.
+
+    The gate can fire on a cough, a door, or one of our own stressed syllables.
+    Killing the turn for that costs the whole answer, so playback is paused
+    first: the queued audio stays in the player and a resume continues at the
+    same sample. `feed()` is called once per captured frame with that frame's
+    verdict and returns "pause", "commit", "resume", or None.
+    """
+
+    def __init__(
+        self,
+        *,
+        frame_ms: int,
+        pause_ms: int = BARGE_IN_SPEECH_MS,
+        commit_ms: int = BARGE_IN_COMMIT_MS,
+        grace_ms: int = BARGE_IN_GRACE_MS,
+    ) -> None:
+        self._frame_ms = frame_ms
+        self._pause_ms = pause_ms
+        self._commit_ms = commit_ms
+        self._grace_s = grace_ms / 1000
+        self._speech_ms = 0
+        self._paused = False
+        self._last_speech: float | None = None
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def reset(self) -> None:
+        """Forget a pause that can no longer apply (playback ended, mode changed)."""
+        self._paused = False
+        self._speech_ms = 0
+
+    def feed(self, speech: bool, now: float) -> str | None:
+        self._speech_ms = self._speech_ms + self._frame_ms if speech else 0
+        if speech:
+            self._last_speech = now
+        if not self._paused:
+            if self._speech_ms >= self._pause_ms:
+                self._paused = True
+                return "pause"
+            return None
+        if self._speech_ms >= self._commit_ms:
+            self._speech_ms = 0
+            self._paused = False
+            return "commit"
+        if self._last_speech is not None and now - self._last_speech >= self._grace_s:
+            self._paused = False
+            return "resume"
+        return None
+
 
 
 def should_cue_turn(*, turn_active: bool, pending_speech: bool) -> bool:
@@ -776,6 +862,9 @@ class PlaybackGate:
         self._until = 0.0
         self._closed = False
         self._margin_s = margin_s
+        # Set while playback is paused for a tentative barge-in: the queue is
+        # not draining, so the deadline must not move either.
+        self._held_at: float | None = None
 
     @property
     def active(self) -> bool:
@@ -787,7 +876,23 @@ class PlaybackGate:
         """Audio written but not yet played, in seconds."""
         with self._lock:
             until = self._until
-        return max(0.0, until - time.monotonic())
+            now = self._held_at if self._held_at is not None else time.monotonic()
+        return max(0.0, until - now)
+
+    def hold(self) -> None:
+        """Pause the timeline: a paused player is not playing the queue."""
+        with self._lock:
+            if self._held_at is None:
+                self._held_at = time.monotonic()
+
+    def resume(self) -> None:
+        """Push the deadline by however long the timeline was held."""
+        with self._lock:
+            if self._held_at is None:
+                return
+            if self._closed:
+                self._until += time.monotonic() - self._held_at
+            self._held_at = None
 
     def mark(self, duration_s: float) -> float:
         """Queue a clip and return the moment its last sample has been played.
@@ -815,11 +920,14 @@ class PlaybackGate:
         with self._lock:
             self._until = 0.0
             self._closed = False
+            self._held_at = None
             self._active.clear()
 
     def tick(self) -> bool:
         """Close the gate if the queued audio has played. True on that edge."""
         with self._lock:
+            if self._held_at is not None:
+                return False
             if not self._closed or time.monotonic() < self._until + self._margin_s:
                 return False
             self._closed = False
@@ -1343,10 +1451,15 @@ class _SpeakerSlot:
             player.close()
 
 
-def _write(player: Speaker, samples: list[float], cancel: threading.Event) -> int:
+def _write(
+    player: Speaker,
+    samples: list[float],
+    cancel: threading.Event,
+    pause: threading.Event | None = None,
+) -> int:
     """Write, counting a player killed mid-clip as a cancelled write."""
     try:
-        return player.write(samples, cancel=cancel)
+        return player.write(samples, cancel=cancel, pause=pause)
     except (OSError, ValueError) as exc:
         # The watchdog aborts the player between two slices, so the pipe can be
         # closed under the writer: that is the mute path, not a crash.
@@ -1367,6 +1480,7 @@ def _handle_interrupt(
     turn_id: str | None = None,
     muted_mid_clip: bool = False,
     aec: EchoCanceller | None = None,
+    pause: threading.Event | None = None,
 ) -> None:
     """Stop playback now. The only place that clears `interrupt`.
 
@@ -1405,6 +1519,10 @@ def _handle_interrupt(
         # What the user actually heard is settled here; the capture thread,
         # which owns the socket, sends it on its next frame.
         ledger.request(turn_id, REPORT_BARGE_IN)
+    if pause is not None:
+        # A pause that ended in a commit must not outlive it: the next answer
+        # would never start writing.
+        pause.clear()
     interrupt.clear()
     _close_stream_async(stream)
 
@@ -1422,6 +1540,7 @@ def _speak_loop(
     ledger: PlaybackLedger | None = None,
     aec_fault: threading.Event | None = None,
     aec: EchoCanceller | None = None,
+    pause: threading.Event | None = None,
 ) -> None:
     from .wavfile import write_wav
 
@@ -1457,10 +1576,21 @@ def _speak_loop(
             turn_id=playing_turn,
             muted_mid_clip=players.take_cut(),
             aec=aec,
+            pause=pause,
         )
 
+    held = False
+
     def watch_playback() -> None:
+        nonlocal held
         while not stop.is_set():
+            if pause is not None and gate is not None:
+                if pause.is_set() and not held:
+                    gate.hold()
+                    held = True
+                elif not pause.is_set() and held:
+                    gate.resume()
+                    held = False
             if cancel.is_set() and players.mute(playing=gate is not None and gate.active):
                 # The speak thread can sit inside the synthesizer for the first
                 # chunk of the next sentence while the previous one is still
@@ -1540,7 +1670,7 @@ def _speak_loop(
                         gate_reported = True
                 if item.turn_id is not None:
                     playing_turn = item.turn_id
-                count = _write(player, chunk, cancel)
+                count = _write(player, chunk, cancel, pause)
                 written += count
                 if count < len(chunk):
                     # The watchdog muted the player, or the player died. Only the
@@ -1593,7 +1723,7 @@ def _speak_loop(
                 )
             if item.turn_id is not None:
                 playing_turn = item.turn_id
-            written = _write(player, spoken.samples, cancel)
+            written = _write(player, spoken.samples, cancel, pause)
             if written < len(spoken.samples):
                 if cancel.is_set():
                     stop_playback()

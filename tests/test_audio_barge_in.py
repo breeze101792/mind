@@ -21,7 +21,8 @@ from mind.audio.asr import Transcript
 CAPTURE_RATE = 16000
 FRAME_SAMPLES = 512  # 32 ms at 16 kHz, the audio frontend's frame
 LOUD = 0.3
-BARGE_IN_FRAMES = app.BARGE_IN_SPEECH_MS // 32 + 1
+PAUSE_FRAMES = app.BARGE_IN_SPEECH_MS // 32 + 1  # 224 ms: pauses, does not commit
+COMMIT_FRAMES = app.BARGE_IN_COMMIT_MS // 32 + 1  # 512 ms: kills the turn
 WAIT_S = 3.0
 POLL_S = 0.002
 TURN = "turn-echo"
@@ -114,7 +115,7 @@ class _SessionPlayer:
         self.writes: list[int] = []
         self.aborted = 0
 
-    def write(self, samples, *, cancel=None) -> int:
+    def write(self, samples, *, cancel=None, pause=None) -> int:
         self.writes.append(len(samples))
         self.state.playing.set()
         return len(samples)
@@ -169,6 +170,7 @@ def _run_session(
     events=(),
     barge_in="aec",
     door=0.0,
+    asr=None,
 ):
     """Run one `_session` against fakes; returns the rig once it exits."""
     rig = Rig()
@@ -185,7 +187,7 @@ def _run_session(
         "socket",
         SimpleNamespace(AF_UNIX=None, SOCK_STREAM=None, socket=lambda *args: connection),
     )
-    monkeypatch.setattr(app, "_asr", lambda loaded: _SilentASR())
+    monkeypatch.setattr(app, "_asr", lambda loaded: asr if asr is not None else _SilentASR())
     monkeypatch.setattr(app, "_tts", lambda loaded: _SessionTTS())
     monkeypatch.setattr(app, "wav_frames", lambda *args, **kwargs: frames())
     monkeypatch.setattr(app, "Speaker", lambda rate, device="": _SessionPlayer(rate, device, state=rig))
@@ -241,15 +243,15 @@ def test_loud_playback_is_judged_on_the_residual_not_the_near_signal(cfg, monkey
     def frames():
         rig.playing.wait(timeout=WAIT_S)
         # Our own echo comes back loud; AEC removes all of it.
-        yield from _loud_frames(BARGE_IN_FRAMES * 2)
+        yield from _loud_frames(PAUSE_FRAMES * 2)
         snapshot("echo")
         # A quieter residual that is still under the double-talk ratio.
         canceller.residual_gain = 0.3
-        yield from _loud_frames(BARGE_IN_FRAMES * 2)
+        yield from _loud_frames(PAUSE_FRAMES * 2)
         snapshot("under-the-ratio")
         # Double talk: the user's voice survives cancellation untouched.
         canceller.residual_gain = 1.0
-        yield from _loud_frames(BARGE_IN_FRAMES)
+        yield from _loud_frames(COMMIT_FRAMES)
         _wait_until(
             lambda: rig.ledger is not None and (TURN, "barge_in") in rig.ledger.requests, timeout=1.0
         )
@@ -300,7 +302,7 @@ def test_door_mode_never_feeds_the_recogniser_below_the_threshold(cfg, monkeypat
 
     def frames():
         rig.playing.wait(timeout=WAIT_S)
-        yield from [[QUIET] * FRAME_SAMPLES for _ in range(BARGE_IN_FRAMES * 3)]
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES * 3)]
         yield [0.0] * FRAME_SAMPLES
 
     rig, connection, thread, finished = _run_session(
@@ -317,20 +319,36 @@ def test_door_mode_never_feeds_the_recogniser_below_the_threshold(cfg, monkeypat
 
 
 # T-AUD-31
-def test_door_mode_interrupts_only_after_two_hundred_milliseconds(cfg, monkeypatch):
+def test_a_burst_under_the_pause_threshold_does_nothing(cfg, monkeypatch):
     _SpyPipeline.fed = []
     monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
-    cancels: list[int] = []
 
     def frames():
         rig.playing.wait(timeout=WAIT_S)
-        # 96 ms above the door is under the 200 ms gate; the capture chunk is
-        # 32 ms, so six chunks (192 ms) still do not commit and seven do.
-        # Six chunks is 192 ms: under the 200 ms gate, so it must not commit.
+        # Six chunks is 192 ms: under the 200 ms gate, so no pause and no cut.
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(6)]
         yield from [[QUIET] * FRAME_SAMPLES for _ in range(2)]
-        cancels.append(len([m for m in connection.sent if m.get("type") == "turn.cancel"]))
-        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(BARGE_IN_FRAMES)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.aborts == 0
+    assert not [m for m in connection.sent if m.get("type") == "turn.cancel"]
+    assert rig.ledger is not None and rig.ledger.requests == []
+
+
+# T-AUD-34
+def test_door_mode_cuts_the_turn_once_the_user_keeps_talking(cfg, monkeypatch):
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES)]
         _wait_until(
             lambda: rig.ledger is not None and (TURN, "barge_in") in rig.ledger.requests, timeout=1.0
         )
@@ -342,8 +360,7 @@ def test_door_mode_interrupts_only_after_two_hundred_milliseconds(cfg, monkeypat
     assert finished.wait(timeout=WAIT_S), "the session must finish"
     thread.join(timeout=WAIT_S)
 
-    assert cancels and cancels[0] == 0, "192 ms above the door must not interrupt"
-    assert rig.aborts == 1, "sustained speech above the door must interrupt, exactly once"
+    assert rig.aborts == 1, "512 ms above the door is a real interruption"
     assert [m for m in connection.sent if m.get("type") == "turn.cancel"] == [
         {"type": "turn.cancel", "id": "audio", "turn_id": TURN}
     ]
@@ -352,6 +369,49 @@ def test_door_mode_interrupts_only_after_two_hundred_milliseconds(cfg, monkeypat
     assert [(m["turn_id"], m["reason"]) for m in reports] == [(TURN, "barge_in")]
     # The frames above the door are the user, so they do reach the recogniser.
     assert any(abs(level - LOUD_VOICE) < 1e-9 for level in _SpyPipeline.fed)
+
+
+# T-AUD-46
+def test_a_false_alarm_pauses_and_then_resumes_without_cutting_the_turn(cfg, monkeypatch):
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        # One cough clears the gate; nothing follows it.
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
+        time.sleep(app.BARGE_IN_GRACE_MS / 1000 + 0.2)
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(2)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.playing.is_set(), "the answer was still playing"
+    assert rig.aborts == 0, "a cough must not kill the answer"
+    assert not [m for m in connection.sent if m.get("type") == "turn.cancel"]
+    assert rig.ledger is not None and rig.ledger.requests == []
+
+
+# T-AUD-47
+def test_speech_that_resumes_after_a_pause_still_commits(cfg, monkeypatch):
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        # A pause, a gap shorter than the grace window, then a real interruption.
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(4)]
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES)]
+        _wait_until(lambda: rig.aborts >= 1, timeout=1.0)
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.aborts == 1
+    assert len([m for m in connection.sent if m.get("type") == "turn.cancel"]) == 1
 
 
 def test_door_mode_turns_echo_cancellation_off(cfg):
@@ -384,7 +444,7 @@ def test_an_unusable_reference_rate_degrades_the_session_to_half_duplex(cfg, mon
 
     def frames():
         rig.playing.wait(timeout=WAIT_S)
-        yield from _loud_frames(BARGE_IN_FRAMES * 4)
+        yield from _loud_frames(PAUSE_FRAMES * 4)
 
     # An AEC that would accept the user (residual untouched): with the reference
     # unusable the session must stop judging, not keep judging without it.
@@ -413,3 +473,142 @@ def test_an_unusable_source_rate_is_refused(caplog):
     assert len(buffer) == 0
     assert "unusable source rate" in caplog.text
     assert buffer.push([0.5] * 100, CAPTURE_RATE) is True
+
+
+# T-AUD-48
+def test_the_arbiter_pauses_on_the_first_burst_and_commits_if_it_continues():
+    arbiter = app.BargeInArbiter(frame_ms=32)
+    decisions = [arbiter.feed(True, index * 0.032) for index in range(1, 17)]
+
+    assert decisions.index("pause") == 6, "224 ms is the first frame over the gate"
+    assert decisions.index("commit") == 15, "512 ms of speech is a real interruption"
+    assert decisions.count("pause") == 1
+    assert decisions.count("commit") == 1
+    assert not arbiter.paused
+
+
+def test_the_arbiter_resumes_after_the_grace_window():
+    arbiter = app.BargeInArbiter(frame_ms=32)
+    now = 0.0
+    for _ in range(PAUSE_FRAMES):
+        now += 0.032
+        arbiter.feed(True, now)
+    assert arbiter.paused
+
+    assert arbiter.feed(False, now + 0.5) is None
+    assert arbiter.feed(False, now + 1.4) is None
+    assert arbiter.feed(False, now + 1.6) == "resume"
+    assert not arbiter.paused
+
+
+def test_speech_after_a_pause_continues_the_same_count():
+    arbiter = app.BargeInArbiter(frame_ms=32)
+    now = 0.0
+    for _ in range(PAUSE_FRAMES):
+        now += 0.032
+        assert arbiter.feed(True, now) in (None, "pause")
+    # A gap shorter than the grace window resets the counter, so the next burst
+    # has to reach the commit threshold on its own.
+    now += 0.4
+    assert arbiter.feed(False, now) is None
+    decisions = []
+    for _ in range(PAUSE_FRAMES):
+        now += 0.032
+        decisions.append(arbiter.feed(True, now))
+    assert "commit" not in decisions
+    # ...and one more burst on top of the paused one does commit.
+    for _ in range(COMMIT_FRAMES):
+        now += 0.032
+        decisions.append(arbiter.feed(True, now))
+    assert "commit" in decisions
+
+
+def test_reset_drops_a_pause_that_can_no_longer_apply():
+    arbiter = app.BargeInArbiter(frame_ms=32)
+    now = 0.0
+    for _ in range(PAUSE_FRAMES):
+        now += 0.032
+        arbiter.feed(True, now)
+    assert arbiter.paused
+
+    arbiter.reset()
+    assert not arbiter.paused
+    assert arbiter.feed(True, now + 10.0) is None, "the count starts again from zero"
+
+
+class _WordASR:
+    """Recognises '為' whenever it was fed anything: the stray-syllable case."""
+
+    def __init__(self) -> None:
+        self.accepted = 0
+        self.reset_calls = 0
+
+    def start(self) -> None:
+        self.accepted = 0
+
+    def accept(self, samples) -> None:
+        self.accepted += 1
+
+    def partial(self) -> str:
+        return ""
+
+    def is_endpoint(self) -> bool:
+        return False
+
+    def finish(self):
+        return Transcript("為" if self.accepted else "", True)
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self.accepted = 0
+
+
+# T-AUD-51
+def test_a_false_alarm_never_becomes_a_turn(cfg, monkeypatch):
+    asr = _WordASR()
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        # One stray syllable clears the gate, then nothing follows it.
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
+        time.sleep(app.BARGE_IN_GRACE_MS / 1000 + 0.2)
+        yield from [[QUIET] * FRAME_SAMPLES for _ in range(4)]
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(8)]
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch, cfg, frames=frames, events=PLAYING_EVENTS, barge_in="door", door=DOOR, asr=asr
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.aborts == 0
+    assert asr.reset_calls >= 1, "the resume must clear the recogniser"
+    assert [m for m in connection.sent if m.get("type") == "input.text"] == [], (
+        "a cough must not become a user message"
+    )
+
+
+# T-AUD-52
+def test_an_utterance_that_completes_while_paused_is_dropped(cfg, monkeypatch):
+    asr = _WordASR()
+
+    def frames():
+        rig.playing.wait(timeout=WAIT_S)
+        # Enough to pause, then 1.3 s of audio silence: with AEC on, the
+        # recogniser sees it and endpoints while we are still deciding.
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch,
+        cfg,
+        frames=frames,
+        canceller=_StubCanceller(residual_gain=1.0),
+        events=PLAYING_EVENTS,
+        asr=asr,
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert [m for m in connection.sent if m.get("type") == "input.text"] == []

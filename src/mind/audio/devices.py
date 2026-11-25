@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import logging
 import subprocess
 import threading
 import time
@@ -11,6 +13,15 @@ from pathlib import Path
 from .wavfile import read_wav
 
 WRITE_SLICE_MS = 20
+# Stopping the writer is how a tentative barge-in pauses playback, so what sits
+# in the pipe is the delay between "stop" and silence at the speaker. The
+# default pipe holds about two seconds of 24 kHz mono, far too much; 4 KiB is
+# about 85 ms, plus the player's own 150 ms buffer. F_SETPIPE_SZ is Linux-only
+# and may be refused; playback then keeps the old, slower pause.
+SPEAKER_PIPE_BYTES = 4096
+SPEAKER_BUFFER_US = 150_000
+SPEAKER_PERIOD_US = 25_000
+PAUSE_POLL_S = 0.005
 
 
 def write_slice_samples(rate: int) -> int:
@@ -79,6 +90,49 @@ def _encode(samples: list[float]) -> bytes:
     return values.tobytes()
 
 
+def _cap_pipe(stream) -> None:
+    """Shrink the OS pipe so stopping the writer is heard within ~250 ms."""
+    if stream is None:
+        return
+    try:
+        fcntl.fcntl(stream.fileno(), fcntl.F_SETPIPE_SZ, SPEAKER_PIPE_BYTES)
+    except (AttributeError, OSError) as exc:
+        logging.getLogger(__name__).warning(
+            "could not cap the playback pipe (%s); pausing playback will be slow", exc
+        )
+
+
+def write_slices(
+    sink,
+    samples: list[float],
+    rate: int,
+    *,
+    cancel: threading.Event | None = None,
+    pause: threading.Event | None = None,
+) -> int:
+    """Write in 20 ms slices, standing still at a boundary while `pause` is set.
+
+    Pausing instead of killing the player is what makes a false barge-in
+    recoverable: the queued audio stays queued and the loop resumes at the next
+    slice, so the sentence continues where it stopped rather than being
+    repeated. `cancel` still wins: it is the committed interrupt.
+    """
+    step = write_slice_samples(rate)
+    written = 0
+    for index in range(0, len(samples), step):
+        if cancel is not None and cancel.is_set():
+            break
+        while pause is not None and pause.is_set():
+            if cancel is not None and cancel.is_set():
+                return written
+            time.sleep(PAUSE_POLL_S)
+        piece = samples[index : index + step]
+        sink.write(_encode(piece))
+        sink.flush()
+        written += len(piece)
+    return written
+
+
 class Speaker:
     """One long-lived playback process instead of one per sentence.
 
@@ -88,17 +142,29 @@ class Speaker:
     """
 
     def __init__(self, rate: int, device: str = "") -> None:
-        command = ["aplay", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"]
+        command = [
+            "aplay", "-q",
+            "--buffer-time", str(SPEAKER_BUFFER_US),
+            "--period-time", str(SPEAKER_PERIOD_US),
+            "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw",
+        ]
         if device:
             command[1:1] = ["-D", device]
         self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self._rate = rate
+        _cap_pipe(self._process.stdin)
 
     @property
     def rate(self) -> int:
         return self._rate
 
-    def write(self, samples: list[float], *, cancel: threading.Event | None = None) -> int:
+    def write(
+        self,
+        samples: list[float],
+        *,
+        cancel: threading.Event | None = None,
+        pause: threading.Event | None = None,
+    ) -> int:
         """Write in 20 ms slices and return how many samples actually went out.
 
         A whole-sentence write blocks for seconds, so the interrupt flag was
@@ -107,16 +173,9 @@ class Speaker:
         """
         if self._process.stdin is None:
             return 0
-        step = write_slice_samples(self._rate)
-        written = 0
-        for index in range(0, len(samples), step):
-            if cancel is not None and cancel.is_set():
-                break
-            piece = samples[index : index + step]
-            self._process.stdin.write(_encode(piece))
-            self._process.stdin.flush()
-            written += len(piece)
-        return written
+        return write_slices(
+            self._process.stdin, samples, self._rate, cancel=cancel, pause=pause
+        )
 
     def abort(self) -> None:
         """Stop mid-sentence: used when the user starts talking over us."""

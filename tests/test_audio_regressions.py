@@ -11,11 +11,9 @@ import threading
 import time
 
 from mind.audio.app import (
-    BARGE_IN_SPEECH_MS,
     PlaybackGate,
     _sentence_end,
     should_cue_turn,
-    should_interrupt,
 )
 from mind.audio.pipeline import VoicePipeline
 from mind.audio.vad import EnergyVad, frames
@@ -160,13 +158,6 @@ def test_silence_alone_never_produces_an_utterance():
     )
     for frame in frames([0.0] * int(RATE * 1.0), vad.frame_samples):
         assert pipeline.feed(frame) is None
-
-
-def test_barge_in_only_when_we_are_allowed_to_listen():
-    assert should_interrupt(far_active=True, barge_in="aec", speech_ms=BARGE_IN_SPEECH_MS)
-    assert not should_interrupt(far_active=True, barge_in="half-duplex", speech_ms=1000)
-    assert not should_interrupt(far_active=False, barge_in="aec", speech_ms=1000)
-    assert not should_interrupt(far_active=True, barge_in="aec", speech_ms=BARGE_IN_SPEECH_MS - 32)
 
 
 def test_headphones_override_listens_and_skips_aec(cfg):
