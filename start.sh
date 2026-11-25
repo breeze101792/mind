@@ -2,6 +2,8 @@
 # One entry point for every command. Extra arguments are appended to the target.
 #
 #   ./start.sh daemon                 mind daemon          (terminal A)
+#   ./start.sh daemon --restart       mind daemon --restart (stop it, then run it)
+#   ./start.sh daemon --stop          mind daemon --stop
 #   ./start.sh chat                   mind                (terminal B)
 #   ./start.sh voice                  mind-audio session
 #   ./start.sh calibrate --yes        mind-audio calibrate --yes
@@ -17,7 +19,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV="$ROOT/scripts/venv.sh"
 
 usage() {
-  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 CONFIG=""

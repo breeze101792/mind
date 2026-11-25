@@ -34,12 +34,16 @@ uv run mind-audio session
 
 daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不做自動啟動**。
 
+改了程式或設定要換掉跑著的 daemon：`uv run mind daemon --restart`（先停舊的，再由同一個指令接手）。只想停：`uv run mind daemon --stop`。
+
 ## 常用指令
 
 | 指令 | 用途 |
 | --- | --- |
 | `uv run mind` | 文字對話 |
-| `uv run mind daemon` | 前景執行 daemon |
+| `uv run mind daemon` | 前景執行 daemon（等於 `daemon --start`） |
+| `uv run mind daemon --restart` | 停掉舊的、原地接手（改完程式或設定後用） |
+| `uv run mind daemon --stop` | 送 SIGTERM，等它關完 |
 | `uv run mind status` | 設定、資料目錄、socket、模型、server 數 |
 | `uv run mind sessions` | 最近的 session 與首句 |
 | `uv run mind tools` | 已設定的 MCP server 與工具權限 |
@@ -133,7 +137,8 @@ uv run mind-audio calibrate --yes
 | 症狀 | 原因與處理 |
 | --- | --- |
 | `mind` 結束碼 3 | daemon 沒開；先跑 `uv run mind daemon` |
-| `another daemon is already listening` | 已經有一個在跑，直接用它；`uv run mind status` 看 pid |
+| `another daemon is already listening` | 已經有一個在跑；`uv run mind status` 看 pid，或用 `uv run mind daemon --restart` 換掉它 |
+| 改了程式但行為沒變 | daemon 還是舊行程；`uv run mind status` 看 pid，再 `uv run mind daemon --restart` |
 | daemon 完全沒輸出 | 檢查 `.mind/logs/mind.log`；啟動第一行 log 會立刻寫出 |
 | 沒有聲音 | `pactl get-default-sink`；確認音量與裝置 |
 | 開頭掉字 | 麥克風收到的語音太小；`calibrate` 的 `speech_level_rms` 低於 0.02 就是餘裕不足 |

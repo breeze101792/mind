@@ -14,7 +14,7 @@
 ./start.sh chat
 ```
 
-就是這樣。沒有 `--foreground` 旗標（它永遠是前景），沒有自動拉起，沒有安裝步驟。
+就是這樣。沒有 `--foreground` 旗標（它永遠是前景），沒有自動拉起，沒有安裝步驟。要換掉跑著的 daemon 用 `./start.sh daemon --restart`，只停用 `./start.sh daemon --stop`；兩者都只操作 socket 旁的 pid 檔，不會留下背景行程。
 
 `start.sh` 只是薄包裝：它用這臺機器自己的 `.venv_<host>`（第一次執行會先建立），把多餘的參數原樣接在目標後面。等價的底層指令是 `mind daemon` 與 `mind`；需要 `uv` 時用 `scripts/venv.sh run …`。
 
@@ -82,7 +82,7 @@ socket 與 pid 放在 `$XDG_RUNTIME_DIR`，理由不只是整潔：Unix domain s
 ```bash
 git pull
 uv sync
-# 重啟終端 A 的 daemon；終端 B 的 CLI 重連
+./start.sh daemon --restart      # 終端 B 的 CLI 重連即可
 ```
 
 資料 schema 只向前升級，升級前備份受影響檔案為 `<name>.v<n>.bak`。索引版本不符直接重建。遇到未知的永久記憶版本則拒絕啟動並指出檔案。

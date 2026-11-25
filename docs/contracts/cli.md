@@ -8,7 +8,7 @@ CLI 是一個前端：它把使用者輸入送給 daemon，把事件畫在終端
 
 ```
 mind [--config PATH] [--json] [--session ID | --new]
-mind daemon [--config PATH]
+mind [--config PATH] daemon [--start | --stop | --restart]
 mind status
 mind sessions [--limit N]
 mind memory search QUERY [--limit N]
@@ -21,7 +21,9 @@ mind version
 | 命令 | 行為 | 結束條件 |
 | --- | --- | --- |
 | `mind` | 連上 daemon（未啟動則先啟動），進入互動模式 | 使用者輸入 `/exit` 或 EOF |
-| `mind daemon` | 前景執行 daemon（唯一模式，不 detach、不自動啟動） | 收到 SIGINT/SIGTERM |
+| `mind daemon` / `mind daemon --start` | 前景執行 daemon（預設動作；不 detach、不自動啟動） | 收到 SIGINT/SIGTERM |
+| `mind daemon --stop` | 對 pid 檔記錄的行程送 SIGTERM，等它結束（上限 10 s） | 行程結束，或逾時／拒絕（結束碼 1） |
+| `mind daemon --restart` | 先停（沒在跑就跳過），再由同一個指令行程接手成為 daemon | 同 `--start` |
 | `mind status` | 印出 daemon pid、socket 路徑、模型、server 數、工具數 | 立即 |
 | `mind sessions` | 列出 session：id、時間、首句、訊息數 | 立即 |
 | `mind memory search` | 走檢索介面，印出命中的 id 與片段 | 立即 |
@@ -89,6 +91,14 @@ daemon is not running. start it in another terminal:
 並以結束碼 3 結束，附上 `.mind/logs/mind.log` 最後 20 行（若有）。
 
 理由：自動背景啟動會留下使用者不知道存在與否的行程，還要處理 pid 檔、殘留 socket、兩份程式同時啟動的競態。兩個終端是刻意的選擇，見 `operations/deploy.md` §9。
+
+`--stop` 與 `--restart` **不改變這個立場**：pid 檔就在 socket 旁邊（`<socket>.pid`），由 daemon 啟動時寫入、正常關閉時刪除。兩者都只操作那個檔案記錄的行程：
+
+- 送 SIGTERM 之前先確認 pid 還活著，且 `/proc/<pid>/cmdline` 看起來是 `mind`；不是就拒絕並要求人工處理，不對陌生行程送訊號。
+- pid 檔不存在但 socket 仍有人服務 → 拒絕並說明（pid 檔被刪了，不能猜）。
+- pid 已死 → 回報 `daemon is not running`，結束碼 0（可重複執行）。
+- 等不到行程結束（10 s，大於關閉順序的 8 s 上限）→ 不送 SIGKILL，結束碼 1 並指出 pid。
+- `--restart` 是同一個指令行程先停舊的、再自己接手跑，不會留下背景行程；三個選項互斥，預設是 `--start`。
 
 ## 6. 不做
 

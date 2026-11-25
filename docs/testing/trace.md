@@ -110,8 +110,9 @@
 | REQ-SYS-010 | T-SYS-08 | 未執行 |
 | REQ-SYS-011 | T-SYS-09、T-SYS-11、T-SYS-12 | 未執行 |
 | REQ-SYS-012 | T-SYS-10 | 未執行 |
+| REQ-SYS-013 | T-DMN-11、T-DMN-12、T-DMN-13、T-DMN-14 | 通過（4） |
 
-未對應需求：**0**（104 條全部至少一個測試）。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09（實機端到端）、以及各 L-* 對話案例。
+未對應需求：**0**（105 條全部至少一個測試）。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09（實機端到端）、以及各 L-* 對話案例。
 
 ## 2. 每個測試是否追溯到需求或契約
 
@@ -145,6 +146,7 @@
 | T-AGT-32～45 | MOD-0003「報告合併」的閘門、收養、五條回滾、outbox 與非回滾情形；ADR-0015；`schemas.md` §1 `input.state`、§4 不變量 5 |
 | T-AUD-55～59 | MOD-0011「說話中不開播」、不變量 10～11；ADR-0015 |
 | T-DMN-07～10 | `protocols.md` §1 控制訊息與連線生命週期；ADR-0015 |
+| T-DMN-11～14 | `contracts/cli.md` §1、§5；MOD-0001 `stop`／`running_pid`／`pid_file` |
 | T-JOB-13、14 | MOD-0005 `JobResult` 契約 |
 | T-AUD-01、06、07 | MOD-0011 錯誤碼與降級 |
 | T-AUD-08 | MOD-0011「使用者的狀態提示」 |

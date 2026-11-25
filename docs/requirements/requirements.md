@@ -153,6 +153,7 @@
 | REQ-SYS-010 | 所有對外呼叫（LLM、MCP）有明確逾時；無任何無限等待的路徑。 | R |
 | REQ-SYS-011 | 持久資料只寫入 `.mind/`；刪除 `.mind/` 後不留下任何使用者資料。socket 與 pid 等執行期檔案放 `$XDG_RUNTIME_DIR`（未設則 `/tmp`），正常關閉時刪除。 | I |
 | REQ-SYS-012 | 不安裝 systemd unit、不寫入 `~/.local/bin`、不做自動背景啟動；CLI 連不上 daemon 時以結束碼 3 結束並印出啟動指令。 | I |
+| REQ-SYS-013 | `mind daemon` 預設等於 `start`；`stop` 以 socket 旁的 pid 檔送 SIGTERM 並等行程結束（上限 10 s，逾時不送 SIGKILL）；`restart` 先停再於同一行程接手，不留背景行程。pid 檔已死、指向非 `mind` 行程、或缺少而 socket 仍被服務時不得送訊號，須回報並以結束碼 1 結束。 | U |
 
 ## 待決與已知不足
 

@@ -7,6 +7,8 @@ import contextlib
 import logging
 import os
 import signal
+import socket as socket_module
+import time
 from pathlib import Path
 
 from ..core import agent as agent_module
@@ -23,6 +25,8 @@ from ..core.tools.gateway import ToolGateway
 from .server import Services, handle_connection
 
 SHUTDOWN_GRACE_S = 5.0
+STOP_TIMEOUT_S = 10.0
+STOP_POLL_S = 0.05
 PID_SUFFIX = ".pid"
 SOCKET_MODE = 0o600
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
@@ -171,11 +175,81 @@ async def _prepare_socket(cfg: Config) -> None:
     raise SystemExit(f"another daemon is already listening on {path}")
 
 
+def pid_file(cfg: Config) -> Path:
+    return Path(str(cfg.socket_path) + PID_SUFFIX)
+
+
 def _write_pid(cfg: Config) -> None:
-    Path(str(cfg.socket_path) + PID_SUFFIX).write_text(str(os.getpid()), encoding="utf-8")
+    pid_file(cfg).write_text(str(os.getpid()), encoding="utf-8")
 
 
 def _cleanup(cfg: Config) -> None:
-    for path in (Path(str(cfg.socket_path) + PID_SUFFIX), cfg.socket_path):
+    for path in (pid_file(cfg), cfg.socket_path):
         with contextlib.suppress(OSError):
             path.unlink()
+
+
+def running_pid(cfg: Config) -> int | None:
+    """The pid recorded for this socket, if it is alive and looks like the daemon."""
+    try:
+        pid = int(pid_file(cfg).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if not _pid_alive(pid) or not _is_daemon_process(pid):
+        return None
+    return pid
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _is_daemon_process(pid: int) -> bool:
+    """A pid file can outlive a crash; the pid may belong to something else by now."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return True
+    return any(part == b"mind" or part.endswith(b"/mind") for part in raw.split(b"\0") if part)
+
+
+def _socket_live(cfg: Config) -> bool:
+    probe = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+    try:
+        probe.settimeout(0.2)
+        probe.connect(str(cfg.socket_path))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def stop(cfg: Config) -> str:
+    """Ask the recorded daemon to shut down and wait for it; returns what happened."""
+    path = pid_file(cfg)
+    if not path.exists():
+        if _socket_live(cfg):
+            raise SystemExit(f"{cfg.socket_path} is served but {path} is missing; stop it by hand")
+        return "daemon is not running"
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        raise SystemExit(f"{path} does not contain a pid; remove it") from None
+    if not _pid_alive(pid):
+        return "daemon is not running"
+    if not _is_daemon_process(pid):
+        raise SystemExit(f"{path} points at pid {pid}, which is not mind; remove the file if it is stale")
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return f"stopped daemon {pid}"
+        time.sleep(STOP_POLL_S)
+    raise SystemExit(f"daemon {pid} did not stop within {STOP_TIMEOUT_S:.0f}s")

@@ -24,6 +24,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "examples:\n"
             "  mind daemon                 run the daemon in the foreground (terminal A)\n"
+            "  mind daemon --restart       stop it, then run it again\n"
+            "  mind daemon --stop          ask it to shut down\n"
             "  mind                        talk to it (terminal B)\n"
             "  mind status                 config, data dir, socket, model, servers\n"
             "  mind --json                 same, but print raw events for scripts\n"
@@ -35,7 +37,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session", dest="session_id", default=None, help="resume this session id")
     parser.add_argument("--new", action="store_true", help="start a new session")
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("daemon", help="run the daemon in the foreground")
+    daemon = sub.add_parser("daemon", help="run, stop, or restart the daemon")
+    action = daemon.add_mutually_exclusive_group()
+    action.add_argument(
+        "--start",
+        dest="action",
+        action="store_const",
+        const="start",
+        help="run it in the foreground (default)",
+    )
+    action.add_argument(
+        "--stop", dest="action", action="store_const", const="stop", help="ask the running daemon to shut down"
+    )
+    action.add_argument(
+        "--restart",
+        dest="action",
+        action="store_const",
+        const="restart",
+        help="stop the running daemon, then run it again",
+    )
+    daemon.set_defaults(action="start")
     sub.add_parser("status", help="show daemon and configuration status")
     sub.add_parser("sessions", help="list recorded sessions")
     sub.add_parser("tools", help="list configured MCP tool servers")
@@ -55,6 +76,10 @@ def main(argv: list[str] | None = None) -> int:
         print("mind 0.1.0")
         return EXIT_OK
     if args.command == "daemon":
+        if args.action in ("stop", "restart"):
+            print(daemon_main.stop(cfg), flush=True)
+        if args.action == "stop":
+            return EXIT_OK
         try:
             asyncio.run(daemon_main.run(cfg))
         except KeyboardInterrupt:
@@ -72,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
 def _status(cfg: config_module.Config) -> int:
     print(f"config      {cfg.path}")
     print(f"data        {cfg.data_dir}")
+    pid = daemon_main.running_pid(cfg)
+    print(f"pid         {pid if pid is not None else '(not running)'}")
     print(f"socket      {cfg.socket_path} ({'present' if cfg.socket_path.exists() else 'absent'})")
     print(f"model       {cfg.llm.provider}/{cfg.llm.model}")
     print(f"servers     {', '.join(server.name for server in cfg.servers) or '(none)'}")

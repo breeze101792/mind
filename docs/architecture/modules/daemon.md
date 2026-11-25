@@ -35,6 +35,25 @@ async def run(cfg: Config) -> None
 6. `mcp.stop()`：先對所有進行中的 `tools/call` 送取消（`ERR-MCP-006`），等 2 s，再 SIGTERM，2 s 後 SIGKILL。
 7. 移除 socket 與 pid。
 
+### `stop` / `running_pid` / `pid_file`
+
+```python
+def stop(cfg: Config) -> str
+def running_pid(cfg: Config) -> int | None
+def pid_file(cfg: Config) -> Path
+```
+
+| 欄位 | 內容 |
+| --- | --- |
+| 用途 | 由 `mind daemon --stop`／`--restart` 從行程外停止這個 daemon；pid 檔是唯一的把手 |
+| 回傳 | `stop`：`"stopped daemon <pid>"` 或 `"daemon is not running"`；pid 檔存在但內容或對象不對時拋 `SystemExit`（結束碼 1），不送訊號 |
+| 前條件 | 無（pid 檔不存在即視為沒在跑） |
+| 後條件 | 送 SIGTERM 後等行程消失，上限 `STOP_TIMEOUT_S`（10 s，大於關閉順序的 8 s 上限）；逾時不送 SIGKILL，拋 `SystemExit` |
+| 副作用 | 對 `/proc/<pid>/cmdline` 不在 `mind` 名稱上的行程拒絕操作；pid 檔已死只回報，不刪除 |
+| 上下文 | 同步、阻塞（最多 10 s）；只在 CLI 行程呼叫，不在 daemon 內 |
+
+`--restart` 不是另一支程式：同一個 CLI 行程先呼叫 `stop()`，再 `asyncio.run(run(cfg))` 接手成為 daemon。因此不會留下背景行程，也不改變「兩個終端、不自動啟動」的立場。
+
 ## PROVIDES（`daemon/server.py`）
 
 ### 連線處理
@@ -87,6 +106,8 @@ async def handle_connection(reader: StreamReader, writer: StreamWriter, ctx: Ser
 3. 前端斷線 ⇒ 其權限詢問以 `cancelled` 收尾，任務續跑。
 4. 寫入端不得因慢速前端而阻塞核心：每連線有界佇列，滿則依 `bus` 的丟棄規則。
 5. 輸出必為單行 JSON；序列化失敗記 error 並丟棄該事件，不得中斷連線。
+6. pid 檔與 socket 檔同進同出：啟動成功才寫，正常關閉時一併刪除；內容是十進位 pid，不加其他欄位。
+7. `stop()` 只對「pid 活著、cmdline 名稱是 mind、且 pid 檔存在」的目標送訊號；任一條件不成立即拒絕或回報，不猜。
 
 ## ERRORS
 
@@ -118,3 +139,7 @@ async def handle_connection(reader: StreamReader, writer: StreamWriter, ctx: Ser
 | 關閉順序與逾時 | 整合 | T-DMN-04 |
 | 慢速前端不阻塞核心 | 整合（慢讀者） | T-DMN-05 |
 | 殘留 socket 處理 | 整合 | T-DMN-06 |
+| `stop` 送出 SIGTERM 並等行程結束 | 單元（替身行程） | T-DMN-11 |
+| 錯的 pid 檔不送訊號（已死、非 mind、有 socket 沒 pid 檔） | 單元 | T-DMN-12 |
+| `mind daemon` 預設 `start`；`restart` 先停再起 | 單元（參數解析） | T-DMN-13 |
+| `mind status` 印出 pid 或 `(not running)` | 單元 | T-DMN-14 |

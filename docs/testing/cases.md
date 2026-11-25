@@ -335,6 +335,10 @@
 | T-DMN-08 | I | `input.state` 送 `"true"`（字串）、`{"capturing":1}`、缺欄位 | 各回一次 `bad_request`；擷取狀態不變 |
 | T-DMN-09 | I | `capturing=true` 後直接關閉連線 | 該 session 視為 `false`，被扣住的批次立即排出（有前端時排回合；無前端時進 outbox） |
 | T-DMN-10 | I | `capturing=true` 後送 `session.new` | 舊 session 的擷取狀態立即清除（批次可排出）；新 session 為 `false` |
+| T-DMN-11 | U | `mind daemon --stop`，pid 檔指向存活的 `mind` 行程（替身） | 送 SIGTERM；行程結束後回報 `stopped daemon <pid>`；`running_pid` 變 `None`；等不到則 10 s 後以結束碼 1 失敗 |
+| T-DMN-12 | U | pid 檔指向已死的 pid、指向非 `mind` 的行程、以及沒有 pid 檔但 socket 仍有人服務 | 三者都不送任何訊號；已死者回報 `daemon is not running`；另兩者拒絕並以結束碼 1 結束 |
+| T-DMN-13 | U | `mind daemon`、`--start`、`--stop`、`--restart` 的參數，以及 `--stop --restart` 並用 | 無參數等於 `--start`；其餘對應正確；並用兩個動作選項為用法錯誤（結束碼 2）；`--help` 列出三者 |
+| T-DMN-14 | U | `mind status`，有 pid 檔與沒有時 | 分別印出 `pid <n>` 與 `pid (not running)` |
 
 ## toolshell（SH）
 
