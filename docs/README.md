@@ -25,12 +25,13 @@
 2. `requirements/requirements.md` — 105 條可驗證需求。
 3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
-5. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
-6. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-7. `testing/` — 策略、312 個測試案例、追溯矩陣。
-8. `operations/` — 建置、佈署、依賴與授權。
-9. `architecture/decisions/` — 十一個決策與被否決的替代方案。
-10. `research/` — 語音與 MCP 的事實查證（含來源）。
+5. `architecture/conversation-state-machine.md` — 對話狀態機的權威圖；改動執行緒、閘門、插話或報告路徑前先看它。
+6. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
+7. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
+8. `testing/` — 策略、312 個測試案例、追溯矩陣。
+9. `operations/` — 建置、佈署、依賴與授權。
+10. `architecture/decisions/` — 十五個決策與被否決的替代方案。
+11. `research/` — 語音與 MCP 的事實查證（含來源）。
 
 ## 文件索引
 
@@ -56,6 +57,7 @@
 | MOD-0013 | `architecture/modules/subagents.md` | 子代理：獨立 context、受限工具、預算、摘要 | draft |
 | MOD-0014 | `architecture/modules/websearch.md` | 自家網頁取用 MCP server：搜尋與抓取 | draft |
 | — | `architecture/data-model.md` | 實體、欄位、儲存、生命週期、遷移 | draft |
+| — | `architecture/conversation-state-machine.md` | 對話狀態機的權威圖（Mermaid）：執行緒、擷取、插話、播放、報告；**改動狀態機或常數時必須同步** | current |
 | ADR-0001 | `architecture/decisions/ADR-0001-cascade-voice.md` | 串接式語音而非即時音訊模型 | accepted |
 | ADR-0002 | `architecture/decisions/ADR-0002-daemon-frontend.md` | 常駐 daemon，前端只顯示 | accepted |
 | ADR-0003 | `architecture/decisions/ADR-0003-mcp-only-tools.md` | 工具只走 MCP，權限在自家 gateway | accepted |
@@ -143,6 +145,7 @@
 | 2026-11-25 | 語音中斷的 stderr 噪音：`tts_edge.stream` 接管 ffmpeg 的 stderr，取消造成的 `Broken pipe` 永不印；真正的解碼失敗只在 `--debug` 印一行。`edge_tts` 的非同步產生器改在自己的事件迴圈內 `aclose()` 修掉洩漏，並在一般模式過濾 `Unclosed client session` 與 `Task was destroyed but it is pending` 這兩則（只濾這兩個字串，其他 asyncio 錯誤照常）。
 | 2026-11-25 | ADR-0013：`door` 模式（`barge_in` 第三個值）。門檻 `barge_in_door = speech_level_rms × 2`，判定用原始音框、不用殘餘（本機 ERLE 0.6–1.7 dB，殘餘比值恆真）；低於門檻的音框不進辨識，否則等於把自己的句子錄成使用者的。`transcript` 移除（從來沒有行為）；6–15 dB 這一帶改落 `door`。REQ-VOICE-011 收斂為 `aec` 專屬，新增 REQ-VOICE-014；案例 T-AUD-30～33。 |
 | 2026-11-25 | 校正拆成三個可獨立執行的步驟（`mind-audio calibrate [1-3\|名稱]`），只覆蓋該步量到的欄位；衍生值（`echo_path`、`vad_threshold`、`barge_in`）只在相關量測這次跑過時重算，避免過期 ERLE 把人工判定的 `half-duplex` 改回 `aec`。第 2 步多印 `barge-in door`＝原始回音 + 6 dB，也就是使用者要壓過才能插話的音量；用原始回音而非 AEC 殘餘，避免不穩定的 ERLE 進入門檻。`calibration.toml` 格式不變。 |
+| 2026-11-25 | 新增 `architecture/conversation-state-machine.md`：把「你講話 → 端點 → 回合 → 工具／子代理 → 報告或合併 → 播放」整條路徑畫成 Mermaid，含擷取迴圈、仲裁器、播放執行緒、核心回合與回滾、以及一次 384 ms 被丟棄的真實時序；附生效常數與四個已知取捨。硬性規則：改動狀態機或常數必須在同一變更更新此檔。 |
 | 2026-11-25 | `mind daemon` 加上 `--stop`／`--restart`，預設仍是 `--start`。pid 檔就在 socket 旁，`--stop` 先確認 pid 活著、cmdline 名稱是 `mind`，才送 SIGTERM 並等 10 s；`--restart` 由同一個指令行程先停舊的再接手，不留背景行程。起因是一次測試：daemon 從 11/19 跑著，不認識新前端的 `input.state`，把合併邏輯整個跳過，而 `bad_request` 只回到前端、被忽略。需求 104→105、案例 308→312（T-DMN-11～14）。 |
 | 2026-11-25 | ADR-0015：使用者說話時不出聲，背景結果併入下一句回答。前端新增 `input.state`（擷取狀態，`input.text` 必先於 `capturing=false`）；播放執行緒在擷取期間不開播；核心在擷取期間不排 `report` 回合，下一則 `input.text` 收養整批任務、同一則回覆先答問題再講結果；等待上限 `report_hold_max_ms`（60 s）到期則降級為獨立報告回合。合併回合不發 `job.report`、不寫 outbox、`kind=user` 帶 `report_ids`；來源子句改以 `job_ids` 而非 `kind` 為條件。需求 101→104，案例總數 308（T-AGT-32～48、T-AUD-55～59、T-DMN-07～10、T-CFG-10～11）；主機測試 372 通過、25 個實模型案例未執行。 |
 | 2026-11-25 | 顯示層：`audio/display.py` 的契約（`line`／`chunk`／`end`／`stream`／`streaming_partial`／`close`）寫進 MOD-0011。partial 只印新增的字，一句話佔一個段落；回答串流中 partial 讓位；不做游標控制。刪除 `CLEAR_LINE`、`PARTIAL_LINE_OPEN` 與寬度感知的 `live()`。案例 274→282（T-AUD-38～45）。起因是終端太窄時提示行殘字、partial 整段重印。 |
