@@ -233,6 +233,36 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 確認語（ack）的播放結束時回合仍在執行，那時**不得**出提示——答案還會再來，提示會誘發中途插話。判定條件寫成 `should_cue_turn(turn_active, pending_speech)`。
 
+### 顯示層
+
+`session` 與 `listen` 路徑的提示、partials、串流回答、`warning:`、`[HH:MM:SS.mmm]` 除錯行全部經過 `audio/display.py` 的 `terminal`（一個 `Display` 實例）。`_session()`、`_read_events()`、`_speak_loop()`、`pipeline.py`、`tts_edge.py` 都不得直接寫 `sys.stdout`／`sys.stderr`。`say`／`transcribe`／`compare`／`calibrate` 的一次性輸出仍直接 `print`：它們只印一次，沒有未結束的行。
+
+原因有兩個，都不是整齊：
+
+1. **partial 是累積字串**。每次更新都重印整段，一段十秒的話會在畫面上留下十幾條幾乎相同的行，把 `you ›` 推走。只印新增的部分，一句話就只佔一個段落。
+2. **兩種未結束的行不能同時存在**。回答與 partial 都會停在半行；partial 在回答串流中到達時要讓位，不能接到回答後面。
+
+| 方法 | 行為 |
+| --- | --- |
+| `line(text)` | 追加一整行；先收尾任何未結束的行 |
+| `chunk(text)` | 串流回答的一段，不換行 |
+| `end(text)` | 接上最後一段並換行 |
+| `stream(text)` | 只寫 `text` 相對上一次新增的部分，不換行（partials） |
+| `streaming_partial` | 目前是否有一條 partial 行未收尾 |
+| `close()` | 收尾；由 `_session()` 的 `finally` 呼叫，避免 shell prompt 接在未結束的行尾 |
+
+規則：
+
+1. **partial 只印增量**。`stream(text)` 的參數是完整累積字串；記住上次全文，只寫後綴。前綴由呼叫端給（`you › `），顯示層不知道誰在說話。重複的更新寫零個字。
+2. **辨識器改寫前綴時不重印**。`text` 不是上次全文的前綴（`VIST` → `LIST`）時，已印出的字保留，記錄對齊到新字串，下一次從新位置接。更正一個字母不值得重印一整段。
+3. **partial 讓位給回答**。回答的串流行開著時，`stream()` 直接丟棄這次更新：不接在回答後面，也不把句子切斷。`aec`／`door`／`--headphones` 播放中仍在收音，這條路徑真的會走到。
+4. **兩種行不能混**。`chunk()` 遇到開著的 partial 行先補 `\n` 收尾；`line()`、`end()` 同理。任何方法都不會把 partial 接進回答。
+5. **定稿不重印**。`_send_input()` 若這一輪有 partial 行（`streaming_partial`），只補換行；沒有 partial（短句）才整行輸出 `you › …`。`listen` 的逐句輸出走 `_finish_or_line()`，規則相同。
+6. **只有一把鎖**。所有方法共用；私有收尾不重入鎖。
+7. **不做游標控制**。沒有 `\r`、`\033[K`、寬度計算、節流、`SIGWINCH`。終端自己折行；這一層只決定「這一段是不是新的」與「要先換行嗎」。
+
+被取代的程式碼：`CLEAR_LINE`、`PARTIAL_LINE_OPEN` 與後來的寬度感知 `live()` 都刪除；partial 由 `stream()` 取代。`_partial`、`_send_input`、`_cue`、`_warn`、`_dbg` 改為呼叫 `terminal`；`pipeline.py` 的 `[start]`／`[finalize]` 與 `tts_edge.py` 的 `tts: ffmpeg failed` 也改走它——它們原本每句都會插進 partial 行。`frontends/cli.py` 的 `assistant.delta` 有同類缺陷，但不在本輪範圍。
+
 **開麥時間怎麼算**。`PlaybackGate` 只追一條時間軸：串流合成每收到一個 chunk，就以「樣本數 ÷ 取樣率」推進；非串流引擎用 `Spoken.duration_s`。開麥時刻 = 時間軸終點 + `playback_margin_ms`，沒有第二個常數。
 
 這條時間軸之所以就是播放結束時刻，是因為播放路徑會反壓：管線與聲音伺服器填滿後 `write()` 就阻塞，所以寫入時間軸不會跑在聲音前面。實測（2026-11-19，本機）：5 s 音訊寫入耗時 3.17 s、緩衝 1.83 s，時間軸終點 5.00 s；2 s 音訊耗時 0.11 s、緩衝 1.89 s，終點 2.00 s。
@@ -312,6 +342,14 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 串流路徑每寫一個 chunk 就推入參考 | 單元 | T-AUD-24 |
 | AEC 失效時本 session 降級半雙工 | 單元 | T-AUD-25 |
 | 未知 `turn_id` 的回報被忽略 | 單元 | T-AUD-26 |
+| partial 只印新增的字 | 單元 | T-AUD-38 |
+| 重複的 partial 寫零個字 | 單元 | T-AUD-39 |
+| 辨識器改寫前綴時不重印，下一次從新位置接 | 單元 | T-AUD-40 |
+| partial 在回答串流中讓位 | 單元 | T-AUD-41 |
+| 回答開始前先收尾開著的 partial 行 | 單元 | T-AUD-42 |
+| 並發寫入不交錯 | 單元（兩執行緒） | T-AUD-43 |
+| 一句話在畫面上只佔一個段落 | 實機 | T-AUD-44 |
+| `close()` 收尾 partial 行，`streaming_partial` 隨之清除 | 單元 | T-AUD-45 |
 
 ## 實作狀態（2026-11-20）
 
@@ -326,6 +364,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`；英文優先模型，檔名以 glob 匹配 |
 | TTS | `audio/tts.py`、`tts_edge.py`、`tts_gpt_sovits.py` | Kokoro／Edge／GPT-SoVITS，經 registry 抽換 |
 | 前端 | `audio/app.py` | `say`、`transcribe`、`listen`、`session`（麥克風→daemon→喇叭）、`PlaybackLedger`、`_handle_interrupt()`、插話看門狗 |
+| 顯示層 | `audio/display.py` | 唯一的終端輸出入口：寬度感知、單一可刷新行、非 tty 退化、一把鎖 |
 
 本節的四項設計（播放可搶佔、插話判定在 AEC 之後、切點回報、參考重採樣）**已實作**。仍待實機驗證：喇叭實際靜音延遲（T-AUD-02）、修正後的 ERLE（T-AUD-19）、`aec` 模式下 10 分鐘不自觸發（REQ-VOICE-011）。
 

@@ -1,6 +1,6 @@
 # 追溯矩陣
 
-狀態：draft · 更新：2026-11-25（ADR-0013 `door` 模式；T-AUD-30～33 主機通過，實機觀察未執行）· `結果` 由 `tester` 在實作後填入
+狀態：draft · 更新：2026-11-25（顯示層 `audio/display.py` 已實作；T-AUD-38～43、45 主機通過，T-AUD-44 實機未執行）· `結果` 由 `tester` 在實作後填入
 
 ## 1. 每個需求是否都有測試
 
@@ -143,6 +143,7 @@
 | T-AUD-01、06、07 | MOD-0011 錯誤碼與降級 |
 | T-AUD-08 | MOD-0011「使用者的狀態提示」 |
 | T-AUD-09 | MOD-0011「開麥時間怎麼算」 |
+| T-AUD-38～45 | MOD-0011「顯示層」 |
 | T-AUD-10 | MOD-0011「開麥時間怎麼算」的實測前提 |
 | T-SYS-09、10 | ADR-0010、`contracts/cli.md` §5 |
 
@@ -171,13 +172,13 @@
 | NARR | 7 | 15 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 14 | 7＋37 | T-VOICE、T-AUD |
+| VOICE | 14 | 7＋45 | T-VOICE、T-AUD |
 | SYS | 12 | 13＋9＋5＋7＋6 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | WEB | 7 | 17 | T-WS |
 | 回合機制（不對應單一需求） | — | 31 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 3＋12 | T-MODEL、L |
-| **合計** | **101** | **274** | |
+| **合計** | **101** | **282** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 的 12 個真實模型案例計入但不在 `cases.md` 的表格中。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。
 
@@ -232,6 +233,14 @@
 | T-AUD-35 | 無自動測試：實機打斷 TTS 串流後檢查 stderr | 手動驗證（2026-11-25，兩種模式乾淨） |
 | T-AUD-36 | `test_tts_edge.py::test_a_decode_that_fails_on_its_own_is_quiet_without_debug`、`::test_a_decode_that_fails_on_its_own_is_reported_under_debug`、`::test_a_broken_pipe_from_an_interrupt_is_not_reported` | 通過（3） |
 | T-AUD-37 | `test_audio.py::test_the_pending_task_message_is_dropped_but_a_real_loop_error_is_not` | 通過 |
+| T-AUD-38 | `test_display.py::test_a_partial_prints_only_what_is_new` | 通過 |
+| T-AUD-39 | `test_display.py::test_a_partial_that_repeats_prints_nothing` | 通過 |
+| T-AUD-40 | `test_display.py::test_a_revised_partial_is_not_reprinted_and_continues_from_the_new_text` | 通過 |
+| T-AUD-41 | `test_display.py::test_a_partial_yields_while_an_answer_is_streaming` | 通過 |
+| T-AUD-42 | `test_display.py::test_an_answer_finishes_a_partial_line_before_it_starts` | 通過 |
+| T-AUD-43 | `test_display.py::test_lines_from_two_threads_are_never_spliced` | 通過 |
+| T-AUD-44 | 無自動測試：實機麥克風與真實終端 | 未執行 |
+| T-AUD-45 | `test_display.py::test_close_ends_an_open_partial`、`::test_streaming_partial_reports_the_open_partial_and_clears_it`、`::test_streaming_partial_is_false_while_an_answer_is_open` | 通過（3） |
 | CAL-01 | `test_calibrate_cli.py::test_all_three_steps_run_by_default_and_report_their_number` | 通過 |
 | CAL-02 | `test_calibrate_cli.py::test_one_step_only_overwrites_the_fields_it_measured` | 通過 |
 | CAL-03 | `test_calibrate_cli.py::test_a_dry_run_writes_nothing` | 通過 |

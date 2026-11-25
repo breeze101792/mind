@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 from ..core import config as config_module
 from .aec import DoorGate, EchoCanceller, EchoGate, ReferenceBuffer, apply_to_chunk
 from .devices import Speaker, microphone_frames, play, wav_frames
+from .display import terminal
 from .pipeline import Utterance, VoicePipeline
 from .sanitize import sanitize_for_speech
 from .supervisor import ManagedEngine, Supervisor
@@ -190,7 +191,7 @@ def _listen(cfg, path: Path, realtime: bool) -> int:
     pipeline = VoicePipeline(
         vad=vad,
         asr=_asr(cfg),
-        on_partial=lambda text: print(f"\r… {text}", end="", file=sys.stderr),
+        on_partial=terminal.stream,
         trigger="continuous",
         pre_roll_ms=cfg.audio.pre_roll_ms,
         tail_pad_ms=cfg.audio.tail_pad_ms,
@@ -203,12 +204,13 @@ def _listen(cfg, path: Path, realtime: bool) -> int:
         utter = pipeline.feed(chunk)
         if utter is not None and utter.text:
             count += 1
-            print(utter.text)
+            _finish_or_line(utter.text)
     if pipeline.capturing:
         tail = pipeline.finish()
         if tail.text:
             count += 1
-            print(tail.text)
+            _finish_or_line(tail.text)
+    terminal.close()
     return 0 if count else 1
 
 
@@ -383,23 +385,23 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     )
     if headphones:
         cfg = headphones_mode(cfg)
-        print("headphones mode: you can interrupt while I speak", file=sys.stderr)
+        terminal.line("headphones mode: you can interrupt while I speak", err=True)
     elif cfg.barge_in == BARGE_IN_DOOR:
         cfg = door_mode(cfg)
-        print(
+        terminal.line(
             f"door mode: speak above {cfg.barge_in_door:.4f} to interrupt while I talk",
-            file=sys.stderr,
+            err=True,
         )
     supervisor = _supervise(cfg)
     if wav is None and supervisor.managed:
-        print(CUE_STARTING, file=sys.stderr, flush=True)
+        terminal.line(CUE_STARTING, err=True)
     supervisor.start_all()
     _dbg(f"engines started ({supervisor.managed} managed)")
     try:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.connect(str(cfg.socket_path))
     except OSError:
-        print("daemon is not running. start it in another terminal:\n  uv run mind daemon", file=sys.stderr)
+        terminal.line("daemon is not running. start it in another terminal:\n  uv run mind daemon", err=True)
         supervisor.stop_all()
         return 3
 
@@ -434,9 +436,10 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     finished = threading.Event()
     idle = threading.Event()
     idle.set()
-    threading.Thread(
+    reader = threading.Thread(
         target=_read_events, args=(connection, speech, stop, finished, ledger, active_turn), daemon=True
-    ).start()
+    )
+    reader.start()
     threading.Thread(
         target=_speak_loop,
         args=(
@@ -470,10 +473,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
         _dbg(f"speech started (playback_active={far_active.is_set()})")
 
     def _partial(text: str) -> None:
-        global PARTIAL_LINE_OPEN
-        sys.stderr.write(f"\r… {text}")
-        sys.stderr.flush()
-        PARTIAL_LINE_OPEN = True
+        terminal.stream(f"you › {text}")
 
     pipeline = VoicePipeline(
         vad=vad,
@@ -615,7 +615,13 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     finally:
         stop.set()
         connection.close()
-        supervisor.stop_all()
+        # The reader is the only thread that opens a streamed answer line;
+        # joining it makes terminal.close() the last writer.
+        reader.join(timeout=READER_JOIN_S)
+        try:
+            supervisor.stop_all()
+        finally:
+            terminal.close()
     return 0
 
 
@@ -673,16 +679,19 @@ def _drain(speech: "queue.Queue[SpeechItem]", idle: threading.Event, *, timeout_
         time.sleep(DRAIN_POLL_S)
 
 
+def _finish_or_line(text: str) -> None:
+    """A sentence the recogniser already streamed needs its newline, not a reprint."""
+    if terminal.streaming_partial:
+        terminal.end()
+    else:
+        terminal.line(text)
+
+
 def _send_input(connection: socket.socket, utter: Utterance) -> None:
-    global PARTIAL_LINE_OPEN
-    # Partials already streamed on this line; erase it so the finished sentence
-    # appears once instead of looking like the same speech was printed twice.
-    if PARTIAL_LINE_OPEN:
-        sys.stderr.write("\n")
-        PARTIAL_LINE_OPEN = False
-    if sys.stdout.isatty():
-        sys.stdout.write("\r\033[K")
-    print(f"you › {utter.text}", flush=True)
+    if terminal.streaming_partial:
+        terminal.end()
+    else:
+        terminal.line(f"you › {utter.text}")
     connection.sendall(
         (json.dumps({"type": "input.text", "id": "audio", "text": utter.text, "source": "voice"}) + "\n").encode()
     )
@@ -694,6 +703,7 @@ SPEECH_GET_TIMEOUT_S = 0.05
 WATCHDOG_TICK_S = 0.05
 DRAIN_TIMEOUT_S = 90.0
 DRAIN_POLL_S = 0.1
+READER_JOIN_S = 1.0
 HALF_DUPLEX_MODE = "half-duplex"
 BARGE_IN_AEC = "aec"
 BARGE_IN_DOOR = "door"
@@ -706,11 +716,9 @@ SOCKET_ID = "audio"
 ERR_AUD_003 = "ERR-AUD-003"
 ERR_AUD_007 = "ERR-AUD-007"
 DEBUG = bool(os.environ.get("MIND_AUDIO_DEBUG"))
-PARTIAL_LINE_OPEN = False
 CUE_STARTING = "starting voice engine..."
 CUE_READY = "listening - talk now (Ctrl-C to quit)"
 CUE_YOUR_TURN = "listening - your turn"
-CLEAR_LINE = "\r\033[K"
 
 
 def should_interrupt(*, far_active: bool, barge_in: str, speech_ms: int) -> bool:
@@ -730,32 +738,20 @@ def should_cue_turn(*, turn_active: bool, pending_speech: bool) -> bool:
 
 
 def _dbg(message: str) -> None:
-    global PARTIAL_LINE_OPEN
     if not DEBUG:
         return
     now = time.time()
     stamp = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now % 1 * 1000):03d}"
-    if PARTIAL_LINE_OPEN:
-        # Never erase: stdout may be mid-line on the same terminal, and erasing
-        # what another stream wrote is what scrambled the log.
-        sys.stderr.write("\n")
-        PARTIAL_LINE_OPEN = False
-    print(f"[{stamp}] {message}", file=sys.stderr, flush=True)
+    terminal.line(f"[{stamp}] {message}", err=True)
 
 
 def _warn(message: str) -> None:
     """Say something once, without landing in the middle of a partial line."""
-    global PARTIAL_LINE_OPEN
-    if PARTIAL_LINE_OPEN:
-        sys.stderr.write("\n")
-        PARTIAL_LINE_OPEN = False
-    print(f"warning: {message}", file=sys.stderr, flush=True)
+    terminal.line(f"warning: {message}", err=True)
 
 
 def _cue(text: str) -> None:
-    if sys.stdout.isatty():
-        sys.stdout.write(CLEAR_LINE)
-    print(text, flush=True)
+    terminal.line(text)
 
 
 class PlaybackGate:
@@ -1119,7 +1115,7 @@ def _read_events(
     turn_id: str | None = None
     pending = ""
     consumed = 0
-    display = ""
+    shown = ""
     first_delta = False
     warned_truncation = False
 
@@ -1147,11 +1143,11 @@ def _read_events(
             return
         buffer += chunk
         while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
-            if not line.strip():
+            raw, buffer = buffer.split(b"\n", 1)
+            if not raw.strip():
                 continue
             try:
-                event = json.loads(line)
+                event = json.loads(raw)
             except json.JSONDecodeError:
                 continue
             kind = event.get("type")
@@ -1159,7 +1155,7 @@ def _read_events(
                 _dbg(f"event {kind} {event.get('reason') or ''}".rstrip())
             if kind == "turn.start":
                 turn_id = event.get("turn_id")
-                pending, consumed, display = "", 0, ""
+                pending, consumed, shown = "", 0, ""
                 if active_turn is not None:
                     active_turn[0] = turn_id
             elif kind == "turn.end":
@@ -1171,7 +1167,7 @@ def _read_events(
             elif kind == "narration":
                 text = event.get("text") or ""
                 if text.strip():
-                    print(f"mind › {text}", flush=True)
+                    terminal.line(f"mind › {text}")
                     if event.get("speakable", False):
                         # Narration is not part of any display_text: it never
                         # advances the cut point, so it carries no count.
@@ -1183,10 +1179,10 @@ def _read_events(
                 delta_turn = event.get("turn_id") or turn_id
                 if not first_delta:
                     _dbg("first delta")
-                    print("mind › ", end="", flush=True)
+                    terminal.chunk("mind › ")
                     first_delta = True
-                print(text, end="", flush=True)
-                display += text
+                terminal.chunk(text)
+                shown += text
                 pending += text
                 while (boundary := _sentence_end(pending)) is not None:
                     sentence, pending = pending[: boundary + 1], pending[boundary + 1 :]
@@ -1200,14 +1196,14 @@ def _read_events(
                 consumed += len(rest)
                 ended_turn = event.get("turn_id") or turn_id
                 if rest.strip():
-                    print(rest, flush=True)
+                    terminal.end(rest)
                     enqueue(SpeechItem(ended_turn, rest, consumed))
                 elif not rest:
-                    print(flush=True)
+                    terminal.end()
                 display_text = event.get("display_text") or ""
                 if not ended_turn:
                     continue
-                if display_text.startswith(display):
+                if display_text.startswith(shown):
                     ledger.resolve(ended_turn, trusted=True)
                 else:
                     # assistant.delta is the only droppable event on the bus: our
@@ -1218,7 +1214,7 @@ def _read_events(
             elif kind == "job.report":
                 text = event.get("text") or ""
                 if text.strip():
-                    print(f"mind › {text}", flush=True)
+                    terminal.line(f"mind › {text}")
                     # A report turn's text arrives only here, in one piece, and
                     # it is that turn's whole display_text.
                     enqueue(SpeechItem(event.get("turn_id") or turn_id, text, len(text)))
@@ -1578,7 +1574,7 @@ def _speak_loop(
         if out is not None:
             path = out.with_name(f"{out.stem}-{index}{out.suffix or '.wav'}")
             write_wav(path, spoken.samples, spoken.sample_rate)
-            print(f"spoke -> {path}", file=sys.stderr)
+            terminal.line(f"spoke -> {path}", err=True)
             index += 1
         else:
             player = players.open(spoken.sample_rate, cfg.audio.output_device)

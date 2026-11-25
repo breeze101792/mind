@@ -1,6 +1,6 @@
 # 測試案例
 
-狀態：draft · 更新：2026-11-19 · 策略見 `TEST_PLAN.md`
+狀態：draft · 更新：2026-11-25 · 策略見 `TEST_PLAN.md`
 
 `層`：U 單元、I 整合、S 靜態、H 實機、M 手動（需真實模型）。
 預期結果寫成可判定的句子；「恰好一次」「不得出現」這類字樣即為斷言。
@@ -233,7 +233,7 @@
 | T-AUD-05 | H | 播放 10 分鐘不說話 | 自身回音觸發 0 次 |
 | T-AUD-06 | I | 殺掉音訊行程 | 5 s 內降級純文字，回合可用 |
 | T-AUD-07 | I | 純中文輸入 | 同 T-VOICE-06 |
-| T-AUD-08 | U | 回合進行中確認語播完；回合已結束且無待播句子 | 前者不出提示，後者出一次「可以說話 ▸」 |
+| T-AUD-08 | U | 回合進行中確認語播完；回合已結束且無待播句子 | 前者不出提示，後者出一次 `listening - your turn` |
 | T-AUD-09 | U | 20 個 50 ms 音框連續標記 | 開麥時間 ≈ 1.0 s ＋ `playback_margin_ms`；不得為每框各加一次 margin |
 | T-AUD-10 | H | 寫入 2 s 音訊並計時 | 返回的緩衝量介於 0 與 2 s；證明播放路徑會反壓，時間軸可重建播完時刻 |
 | T-AUD-11 | U | 假 sink，取消在寫入途中到達 | `write()` 在一個 20 ms 切片內返回；回傳值小於總樣本數 |
@@ -263,6 +263,14 @@
 | T-AUD-35 | U | 中斷 TTS 串流（第一個 chunk 之前與之後各一次） | stderr 沒有任何 `Broken pipe` 或 ffmpeg 訊息；正常播完不受影響 |
 | T-AUD-36 | U | ffmpeg 解碼失敗（整段讀完但非零退出） | 一般模式不印；`MIND_AUDIO_DEBUG=1` 印一行 `tts: ffmpeg failed (...)` |
 | T-AUD-37 | U | asyncio 記錄 `Task was destroyed but it is pending`，以及另一則真正的 loop 錯誤；一般模式 | 第一則被丟棄；第二則照常顯示（過濾器只認那一則字串） |
+| T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
+| T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
+| T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |
+| T-AUD-41 | U | 回答行開著（`chunk("mind › hel")`）時 `stream("you › 我")`，再 `end("lo")` | partial 被丟棄；stdout 恰好 `mind › hello\n`，句子不被切開 |
+| T-AUD-42 | U | partial 行開著時開始回答（`chunk("mind › hi")`） | partial 行先被補 `\n` 收尾；回答從新行開始，不接在 partial 後面 |
+| T-AUD-43 | U | 兩個執行緒同時各寫 200 行 `line()`（`Barrier` 同時起跑） | 恰好 400 行，每行都是完整的一筆，沒有殘缺的半行 |
+| T-AUD-44 | H | 實機 `session`：說一段十秒的話，終端窄於與寬於該句 | 整段話只佔一個段落（自然折行），沒有重複的 partial 行；定稿後不出現第二次 `you ›` |
+| T-AUD-45 | U | partial 行開著時呼叫 `close()`；另查 `streaming_partial` 的變化 | 補一個 `\n`；`streaming_partial` 由真轉假；回答行開著時它是假 |
 
 ## 校正（CAL）
 

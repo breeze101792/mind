@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .display import terminal
 from .wavfile import samples_from_wav_bytes
 
 DEFAULT_VOICE = "en-US-AriaNeural"
@@ -183,7 +184,7 @@ def _stop_decoder(decoder: "subprocess.Popen[bytes]", *, completed: bool) -> Non
     except OSError:
         return
     if completed and detail and decoder.returncode not in (0, None) and _debug_enabled():
-        print(f"tts: ffmpeg failed ({detail})", file=sys.stderr)
+        terminal.line(f"tts: ffmpeg failed ({detail})", err=True)
 
 
 def _debug_enabled() -> bool:

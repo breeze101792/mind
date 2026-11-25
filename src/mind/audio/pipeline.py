@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .asr import StreamingASR
+from .display import terminal
 from .vad import EnergyVad, VadEvent
 
 
@@ -66,7 +67,7 @@ class VoicePipeline:
             self._asr.accept(self._lead_silence)
             self._fed_frames = len(self._pre_roll)
             if os.environ.get("MIND_AUDIO_DEBUG"):
-                print(f"\n[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr, flush=True)
+                terminal.line(f"[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", err=True)
 
     @property
     def capturing(self) -> bool:
@@ -81,7 +82,7 @@ class VoicePipeline:
             self._asr.accept(self._lead_silence)
             self._fed_frames = len(self._pre_roll)
             if os.environ.get("MIND_AUDIO_DEBUG"):
-                print(f"\n[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", file=__import__("sys").stderr, flush=True)
+                terminal.line(f"[start] preroll={len(self._pre_roll)} low={self._low_energy_ms}", err=True)
             for buffered in list(self._pre_roll):
                 self._asr.accept(buffered)
             self._pre_roll.clear()
@@ -133,8 +134,7 @@ class VoicePipeline:
         transcript = self._asr.finish()
         if os.environ.get("MIND_AUDIO_DEBUG"):
             ms = self._fed_frames * self._frame_ms
-            print(f"\n[finalize] fed={ms}ms chars={len(transcript.text)} {transcript.text[:60]!r}",
-                  file=__import__("sys").stderr, flush=True)
+            terminal.line(f"[finalize] fed={ms}ms chars={len(transcript.text)} {transcript.text[:60]!r}", err=True)
         utter = Utterance(transcript.text.strip(), list(self._partials))
         self._capturing = self._trigger == "ptt"
         self._partials = []
