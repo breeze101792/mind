@@ -16,7 +16,7 @@ IDLE ──input──► THINKING ──text──► THINKING ──► 定稿
                    │        ┌───────────────┴────────────────┐
                    │        ▼                                ▼
                    │  ≤ ack_threshold_ms                 > ack_threshold_ms
-                   │  結果回饋模型                         ack 播報
+                   │  結果回饋模型                         ack 播報（ADR-0018）
                    │  續答（回到 THINKING）               turn.end(reason=suspended)
                    │                                      → SUSPENDED → IDLE
                    │                                           │
@@ -29,11 +29,13 @@ P2 才進入：LISTENING、SPEAKING。
 `LISTENING` 由核心之外觀測（ADR-0015）：前端以 `input.state{capturing:true}` 告知，核心只把它當成「不要把報告回合排進來」的閘門，不改回合狀態、不影響 `turn.start`。所以圖上不畫成狀態，畫成 `SUSPENDED` 旁的一個條件：任務完成 → 若 `capturing` 則留在 `pending_reports`，否則排 `report` 回合。
 ```
 
-關鍵：**每個工具呼叫都是任務**（`runner=ToolRunner`）。沒有「先判斷快慢再決定要不要背景執行」這種不可能實作的規則。快慢由 `ack_threshold_ms` 的等待結果決定：在門檻內完成就當場續答，超過就把回合掛起、留下一句確認語，任務在背景跑完後以新回合報告。
+關鍵：**每個工具呼叫都是任務**（`runner=ToolRunner`）。沒有「先判斷快慢再決定要不要背景執行」這種不可能實作的規則。快慢由 `ack_threshold_ms` 的等待結果決定：在門檻內完成就當場續答，超過就把回合掛起；**本回合尚未產生顯示文字時**留下一句確認語（ADR-0018），任務在背景跑完後以新回合報告。
 
-**查資料走子代理，不留在回合裡**。需要查證的事情（地址、營業時間、價格、天氣、新聞、任何當下的事實）由模型呼叫 `subagent.spawn`，並在 `tools` 指定 `web.search`／`web.fetch`。子代理有自己的 context，能在內部完成「先搜尋、再抓頁」的多輪流程。父層把它當普通工具呼叫：等滿 `ack_threshold_ms` 仍未完成 → 播一句確認語 → **掛起回合**。使用者可以立刻繼續講話，子代理跑完後以 `report` 回合回報摘要（MOD-0013、MOD-0014）。
+確認語的守門在 `agent`，不在 `narration`：判定點是 `jobs.wait()` 逾時的那一刻，此時 `"".join(context.display).strip()` 就是本回合已經講給使用者聽的全部。非空就不呼叫 `acknowledge()`——模型自己講了「我幫你查一下」，使用者不是安靜的，再補一句就是重複。基準是整回合，不是單一輪：第一輪的預告同樣涵蓋第二輪的工具。
 
-**`[tools] inline` 是逃生門，預設關閉**。名稱符合樣式的工具不掛起回合：等滿 `ack_threshold_ms` 仍未完成 → `narration.acknowledge()` 照樣播一句 → **繼續等**，最多 `tools.inline_timeout_ms` → 結果以 `role=tool` 附回、回合續答，`reason` 維持 `complete`。只適合確定短、且必須在同一回合內拿到結果的工具；聲音前端留空，因為等待期間使用者對著一個不會回應的麥克風說話。等待期間 `context.cancel` 到達即 `jobs.cancel(job_id)` 並以 `reason=interrupted` 結束。
+**查資料走子代理，不留在回合裡**。需要查證的事情（地址、營業時間、價格、天氣、新聞、任何當下的事實）由模型呼叫 `subagent.spawn`，並在 `tools` 指定 `web.search`／`web.fetch`。子代理有自己的 context，能在內部完成「先搜尋、再抓頁」的多輪流程。父層把它當普通工具呼叫：等滿 `ack_threshold_ms` 仍未完成 → 本回合尚未出聲時播一句確認語 → **掛起回合**。使用者可以立刻繼續講話，子代理跑完後以 `report` 回合回報摘要（MOD-0013、MOD-0014）。
+
+**`[tools] inline` 是逃生門，預設關閉**。名稱符合樣式的工具不掛起回合：等滿 `ack_threshold_ms` 仍未完成 → 本回合尚未出聲時 `narration.acknowledge()` 播一句 → **繼續等**，最多 `tools.inline_timeout_ms` → 結果以 `role=tool` 附回、回合續答，`reason` 維持 `complete`。只適合確定短、且必須在同一回合內拿到結果的工具；聲音前端留空，因為等待期間使用者對著一個不會回應的麥克風說話。等待期間 `context.cancel` 到達即 `jobs.cancel(job_id)` 並以 `reason=interrupted` 結束。
 
 ## 回合種類
 
@@ -164,10 +166,10 @@ def state(self, session_id: str) -> AgentState
 4. **串流**：`llm.stream(messages, tools)`。
 5. **工具事件**：`ToolCalls` → `jobs.create(runner=ToolRunner(...), origin_session=..., frontend=...)` → `await jobs.wait(job_id, ack_threshold_ms)`。
    - **回傳終態** → 標記 `claimed_by_turn`（在同一次呼叫內完成，避免與 `on_finished` 競態）→ 結果以 `role=tool` 附回 → 回到步驟 4。
-   - **回傳 `None`（逾時）** → `narration.acknowledge(turn_id, job)` → **仍走步驟 6、7、8**，`reason="suspended"` → 狀態 `SUSPENDED` → 回到 IDLE。任務續跑。
-   - **工具名稱符合 `tools.inline`（fnmatch 樣式，預設空）** → 超過 `ack_threshold_ms` 時照樣 `narration.acknowledge()` 播一次，但**不掛起**：以 `tools.inline_timeout_ms` 再等一次，等到即續答（`claimed_by_turn` 照舊），等不到才依上一條掛起。inline 只改變「等多久」，不改變任務、稽核與播報的既有規則。
+   - **回傳 `None`（逾時）** → 若本回合尚未產生顯示文字（`"".join(context.display).strip()` 為空）呼叫 `narration.acknowledge(turn_id, job)`，否則跳過（ADR-0018）→ **仍走步驟 6、7、8**，`reason="suspended"` → 狀態 `SUSPENDED` → 回到 IDLE。任務續跑。
+   - **工具名稱符合 `tools.inline`（fnmatch 樣式，預設空）** → 超過 `ack_threshold_ms` 且本回合尚未出聲時 `narration.acknowledge()` 播一次，但**不掛起**：以 `tools.inline_timeout_ms` 再等一次，等到即續答（`claimed_by_turn` 照舊），等不到才依上一條掛起。inline 只改變「等多久」，不改變任務、稽核與播報的既有規則。
 6. **定稿**：`spoken_text = await narration.close_turn(turn_id)`。這一步會**先送出該回合仍在佇列中的句子（不丟棄）**，再封閉計時器與入口，回傳最終字串。
-7. **寫入**：`memory.append_turn()`（含 `display_text`、`spoken_text`、`reason`、`interrupted`、`tool_calls`）→ 索引 → 由模型決定是否 `write_memory`（每回合至多一則）。**掛起的回合照樣寫入**：使用者的問句與已播出的確認語都在裡面，否則報告回合同不到它在報告什麼。
+7. **寫入**：`memory.append_turn()`（含 `display_text`、`spoken_text`、`reason`、`interrupted`、`tool_calls`）→ 索引 → 由模型決定是否 `write_memory`（每回合至多一則）。**掛起的回合照樣寫入**：使用者的問句與已播出的確認語（或模型的預告句）都在裡面，否則報告回合同不到它在報告什麼。
 8. **收尾**：`assistant.end` → `turn.end(reason)`。`report` 回合額外發 `job.report`；若此時無前端連線或處於 `quiet_hours`，再呼叫 `narration.deliver_later(job_ids, text)`。帶 `job_ids` 的回合要沿用同一段收尾（`job.report` 只給 `report` 回合；`delivered` 兩者都要），因此把它抽成一個 `_close_reports(request, text, *, announce: bool)`：`_run_report()` 的既有行為不變，`_run_turn()` 在 `_finalize()` 之後對 `job_ids` 非空且 `reason != "suspended"` 的回合呼叫它。**合併回合永遠不寫 outbox**：報告內容已經在使用者的答案裡，而答案已寫進 session；再寫一筆 outbox 會在下次啟動時重講一次。outbox 只服務「沒有聽眾的獨立報告回合」。`_finalize()` 的回傳值也必須在這種回合回 `display_text`（不是 `spoken`），否則文字前端的答案是空的。
 
 順序的理由：第 6 步必須在第 7 步之前，否則定稿後仍可能有 ack 計時器觸發，寫入的 `spoken_text` 就與使用者看到的不一致（ADR-0007 要防的正是這件事）。
@@ -194,11 +196,11 @@ def state(self, session_id: str) -> AgentState
 | 佇列已滿 `ERR-AGT-006`（合併回合或獨立 `report` 回合） | `_enqueue()` 回 `False` | 使用者回合照舊被拒；批次放回清單，稍後重試 |
 | 合併回合在產生任何文字前被取消 | `reason=interrupted` 且 `display_text` 空白 | 批次放回清單 |
 | 合併回合以 `reason=error` 結束 | 模型不可達（即使有 fallback 句） | 批次放回清單：那句錯誤訊息不是答案 |
-| 合併回合自己掛起（`reason=suspended`） | 回合內的工具超過 `ack_threshold_ms` | 批次放回清單，**不**設 `delivered`、不進 outbox：掛起回合只留下一句確認語，報告根本沒被說出來 |
+| 合併回合自己掛起（`reason=suspended`） | 回合內的工具超過 `ack_threshold_ms` | 批次放回清單，**不**設 `delivered`、不進 outbox：掛起回合只留下確認語或先前串流的文字，報告根本沒被說出來 |
 | 排隊中的合併回合被 `turn.cancel` | worker 取到墓碑 | 批次放回清單 |
 | 回合沒有完成收尾 | `_build_messages()`、`close_turn()` 或 `append_turn()` 拋錯（`settled` 仍為假） | worker 的 `except` 把批次放回清單，再發 `ERR-AGT-001` |
 
-`reason=budget` 與「已有部分文字的 `interrupted`」**不**回滾：模型已經看過報告區塊，回滾會讓下一回合重講一次使用者可能已聽到的內容。`suspended` 例外，因為確定沒說：掛起路徑的 `display_text` 通常只有確認語。
+`reason=budget` 與「已有部分文字的 `interrupted`」**不**回滾：模型已經看過報告區塊，回滾會讓下一回合重講一次使用者可能已聽到的內容。`suspended` 例外，因為確定沒說：掛起路徑的 `display_text` 通常為空，或只有模型自己的預告句。
 
 ## 報告回合的 payload
 
@@ -262,6 +264,7 @@ def state(self, session_id: str) -> AgentState
 
 - 你是使用者的個人助理，不是客服。直接、簡短、不寒暄。
 - 不描述工具、參數、檔案路徑，除非使用者要求細節。
+- 不要預告工具呼叫（「我查一下」「我看看」這類話由機制講）；需要查就直接呼叫，回答時講結果。
 - 不確定就說不確定；不要用肯定句包裝猜測。
 - 需要查證當下的事實（地址、營業時間、價格、天氣、新聞）就交給 `subagent.spawn`，`tools` 帶 `web.search`／`web.fetch`；不得憑印象回答。
 - 需要授權時才提工具內容，這是唯一例外。

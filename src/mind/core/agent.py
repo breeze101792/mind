@@ -620,12 +620,15 @@ class Agent:
         template = _ack_template(calls[0].name)
         waited = await self._jobs.wait(job.job_id, self._cfg.narration.ack_threshold_ms)
         if waited is None:
-            self._narration.acknowledge(
-                turn_id=context.request.turn_id,
-                job_id=job.job_id,
-                template_key=template,
-                session_id=context.request.session_id,
-            )
+            # Only fill silence: a turn that already spoke must not repeat
+            # itself with an acknowledgement (ADR-0018).
+            if not "".join(context.display).strip():
+                self._narration.acknowledge(
+                    turn_id=context.request.turn_id,
+                    job_id=job.job_id,
+                    template_key=template,
+                    session_id=context.request.session_id,
+                )
             if self._is_inline(calls[0].name):
                 waited, cancelled = await self._wait_inline(context, job.job_id)
                 if cancelled:

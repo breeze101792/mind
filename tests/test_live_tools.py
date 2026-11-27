@@ -449,16 +449,28 @@ async def test_live_lookup_keeps_the_conversation_open(tmp_path, live_model, liv
         event = await chat.next_event()
         while event.type != "turn.start":
             event = await chat.next_event()
+        turn_id = event.payload["turn_id"]
         event = await chat.next_event()
         while event.type != "turn.end":
             event = await chat.next_event()
         assert event.payload["reason"] == "suspended"
-        ack = next(
+        # ADR-0018: exactly one announcement, either the model's own sentence or
+        # the mechanism's acknowledgement, never both.
+        acks = [
             item.payload["text"]
             for item in chat.events
-            if item.type == "narration" and item.payload["kind"] == "ack"
+            if item.type == "narration"
+            and item.payload.get("turn_id") == turn_id
+            and item.payload.get("kind") == "ack"
+        ]
+        ended = next(
+            item
+            for item in chat.events
+            if item.type == "assistant.end" and item.payload.get("turn_id") == turn_id
         )
-        assert ack.strip(), "the acknowledgement must be spoken before the answer exists"
+        said = ended.payload["display_text"].strip()
+        assert said or acks, "the turn must announce the lookup before the answer exists"
+        assert not (said and acks), "the announcement must not be spoken twice"
 
         await chat.send("Skip the lookup for now and say one encouraging sentence while we wait")
         start = await chat.next_event()

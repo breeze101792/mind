@@ -1,6 +1,6 @@
 # 對話狀態機（權威圖）
 
-狀態：current（ADR-0017 已實作；第 5 列的 50 ms 競態分支為防禦性、不可達）· 更新：2026-11-25 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
+狀態：current（ADR-0017、ADR-0018 已納入；第 5 列的 50 ms 競態分支為防禦性、不可達）· 更新：2026-11-27 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
 
 **維護規則（硬性）**：任何改動這一組狀態機、判定條件，或第 8 節的常數，必須在**同一個變更**裡更新這份文件；只改程式不改這張圖，視為未完成。`docs/README.md` 的索引列要在同一次變更裡一起改。
 
@@ -209,8 +209,8 @@ flowchart TD
 stateDiagram-v2
   [*] --> IDLE
   IDLE --> THINKING: input.text<br/>收養 pending_reports
-  THINKING --> THINKING: tool_calls → job<br/>≤300 ms 結果回模型
-  THINKING --> SUSPENDED: 工具超過門檻<br/>播 ack、turn.end(suspended)
+  THINKING --> THINKING: tool_calls → job<br/>≤ ack_threshold_ms 結果回模型
+  THINKING --> SUSPENDED: 工具超過門檻<br/>尚未出聲才播 ack<br/>turn.end(suspended)
   THINKING --> IDLE: 定稿（accepted 或回滾）
   SUSPENDED --> PENDING: 任務完成 job_finished
   PENDING --> PENDING: 使用者正在講話<br/>最多 60 s
@@ -221,6 +221,7 @@ stateDiagram-v2
 
 `PENDING` 不是回合，只是 `pending_reports[session]`。相關規則：
 
+- **確認語只在該回合尚未出聲時播（ADR-0018）**：掛起前的 `ack` 以 `"".join(context.display).strip()` 為判準；模型自己預告了查資料就不再補一句，`narration_text` 為空。`progress` 的 `turn_id` 仍是 `null`，不受影響。
 - **收養是無條件的**：只要 `pending_reports` 非空，下一則 `input.text`（語音或文字）就整批併入該 `user` 回合。`capturing` 只決定「報告回合能不能開始」，不決定「要不要合併」。
 - **等待**：合併計時器到期時若你正在講話，不排回合，等放開或 `report_hold_max_ms`（預設 60 s）到期；worker 在呼叫模型前再檢查一次，被擋下就把批次放回清單（批次已等滿上限時不再擋）。
 - **回滾**（批次放回 `pending_reports`）：`suspended`、`error`、沒有任何文字的中斷、排隊中被取消、收尾途中拋錯。

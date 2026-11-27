@@ -1,6 +1,6 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1 已實作；P2 進行中，ADR-0015 已實作、PTT 邊緣未接；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-25
+狀態：draft（P1、P1.1 已實作；P2 進行中，ADR-0015 已實作、PTT 邊緣未接；ADR-0018 已實作；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-27
 
 ## 這是什麼
 
@@ -28,9 +28,9 @@
 5. `architecture/conversation-state-machine.md` — 對話狀態機的權威圖；改動執行緒、閘門、插話或報告路徑前先看它。
 6. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
 7. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-8. `testing/` — 策略、312 個測試案例、追溯矩陣。
+8. `testing/` — 策略、365 個測試案例、追溯矩陣。
 9. `operations/` — 建置、佈署、依賴與授權。
-10. `architecture/decisions/` — 十七個決策與被否決的替代方案。
+10. `architecture/decisions/` — 十八個決策與被否決的替代方案。
 11. `research/` — 語音與 MCP 的事實查證（含來源）。
 
 ## 文件索引
@@ -75,11 +75,12 @@
 | ADR-0015 | `architecture/decisions/ADR-0015-hold-report-until-you-stop.md` | 使用者說話時不出聲；背景結果併入下一句的回答 | accepted |
 | ADR-0016 | `architecture/decisions/ADR-0016-door-only-for-the-onset.md` | `door` 只管起音；`pause` 成立就改用一般 VAD（計數與餵入） | accepted |
 | ADR-0017 | `architecture/decisions/ADR-0017-mute-the-rest-of-a-cut-turn.md` | 插話成立後，已切回合的其餘輸出全部靜音；記帳保留 | accepted（未實作） |
+| ADR-0018 | `architecture/decisions/ADR-0018-one-owner-for-the-ack.md` | 確認語只在該回合尚未出聲時播；模型不得預告工具呼叫 | accepted（已實作） |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 360 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
+| T | `testing/cases.md` | 365 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -156,6 +157,7 @@
 | 2026-11-25 | 邊界案例盤點與兩個缺陷修正：暫停中 AEC 失效降級為 `half-duplex` 時沒有清 `pause`，watchdog 會一直 hold，播放器不續播、麥克風不再開（session 卡死）；`numbers_to_words` 對超過 Python 4300 位上限的數字會在 `int()` 拋錯（違反「never raises」），改成長度超過 15 位就直接逐位讀。新增 23 個案例（T-AUD-74～90、T-AGT-49～52、T-DMN-15～16，共 35 個測試），6 個 mutant 檢查確認有鑑別力。案例 337→360；主機測試 435 通過、1 個 `unverified`（T-AUD-67 不可達分支）。 |
 | 2026-11-25 | 顯示層：`audio/display.py` 的契約（`line`／`chunk`／`end`／`stream`／`streaming_partial`／`close`）寫進 MOD-0011。partial 只印新增的字，一句話佔一個段落；回答串流中 partial 讓位；不做游標控制。刪除 `CLEAR_LINE`、`PARTIAL_LINE_OPEN` 與寬度感知的 `live()`。案例 274→282（T-AUD-38～45）。起因是終端太窄時提示行殘字、partial 整段重印。 |
 | 2026-11-25 | ADR-0016 改寫：`door` 只管起音，`pause` 成立的那一刻起計數與餵入都改用 `vad_threshold`，不再等 0.3 s 的回音尾巴。先前的尾巴版本會切掉短句（0.64 s 的「说中文」只剩 256 ms 計入）；現在整段都算，代價是每次暫停多算約 0.2 s 的緩衝回音（咳嗽 424 ms 仍低於 500，前提是緩衝 <276 ms），而且緩衝的助理聲音會混進辨識（已觀察多次，接受）。移除 `BARGE_IN_ECHO_TAIL_S`；T-AUD-60／61 改寫，狀態機 A/B/C/D 與常數表同步。 |
+| 2026-11-27 | ADR-0018：一句話只能有一個主人。實測一次語音回合裡，模型先串流「我幫你查一下八G能跑的。」，數秒後機制又播「我查一下。」——`REQ-TOOL-015` 當時寫「一律先播確認語」，所以程式沒錯，是規格讓兩個寫入者都出聲。改成：工具超過門檻仍掛起回合，但只有在本回合尚未產生顯示文字（`"".join(context.display).strip()` 為空）時才播確認語；system prompt 同時禁止模型預告工具呼叫。`inline` 走同一條守門；`progress`、`spoken_text` 公式、報告與合併路徑不動。需求改寫 REQ-TOOL-014／015、REQ-NARR-002／005；案例 360→365（T-NAR-16～20）。 |
 
 ## 已知的設計債
 

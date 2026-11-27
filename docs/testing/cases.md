@@ -1,6 +1,6 @@
 # 測試案例
 
-狀態：draft · 更新：2026-11-25 · 策略見 `TEST_PLAN.md`
+狀態：draft · 更新：2026-11-27 · 策略見 `TEST_PLAN.md`
 
 `層`：U 單元、I 整合、S 靜態、H 實機、M 手動（需真實模型）。
 預期結果寫成可判定的句子；「恰好一次」「不得出現」這類字樣即為斷言。
@@ -116,6 +116,11 @@
 | T-NAR-11 | U | 確認語與最終答案 | `spoken_text` 不含重複句 |
 | T-NAR-12 | U | 佇列已滿 256 句 | 丟最低優先序者，其餘照常，記 warn |
 | T-NAR-15 | U | 音訊層未啟動（P2 關閉） | 只發事件不發聲，記 info 一次 |
+| T-NAR-16 | U | 模型在工具呼叫前已串流「我幫你查一下」，工具超過門檻 | 零 `ack` 播報（`progress` 不受影響）；`narration_text` 為空；聲音回合 `spoken_text == display_text`（ADR-0018） |
+| T-NAR-17 | U | 同一回合：第一輪有顯示文字且快速完成，第二輪無文字且超過門檻 | 第二輪零 `ack`（基準是整回合）；掛起照常發生 |
+| T-NAR-18 | U | 模型只串流空白字元，工具超過門檻 | 恰好一句 `ack`（`strip()` 為空） |
+| T-NAR-19 | U | `inline` 工具超過門檻，本回合已有顯示文字 | 零 `ack`；仍等到 `inline_timeout_ms`，回合 `reason=complete` |
+| T-NAR-20 | U | `inline` 工具超過門檻，本回合尚未出聲 | 恰好一句 `ack`；結果回饋模型後同一回合續答，`reason=complete`，沒有 `report` 回合 |
 
 ## 任務（JOB）
 
@@ -139,7 +144,7 @@
 | --- | --- | --- | --- |
 | T-AGT-01 | I | 同 session 在上一回合未結束時再送一次 input | 第二個回合同意排隊，事件不交錯 |
 | T-AGT-02 | I | 工具於門檻內完成 | 同一回合續答，零 `ack` |
-| T-AGT-03 | I | 工具超過門檻 | `turn.end.reason=suspended` 且該回合已寫入 session（含使用者問句與確認語）；任務完成後另起 `report` 回合報告 |
+| T-AGT-03 | I | 工具超過門檻，模型未出聲 | `turn.end.reason=suspended` 且該回合已寫入 session（含使用者問句與確認語）；任務完成後另起 `report` 回合報告 |
 | T-AGT-04 | U | `close_turn` 後才觸發的計時器 | 該回合 `spoken_text` 不含此句 |
 | T-AGT-05 | I | 串流中 `turn.cancel` | 1 s 內關閉，`reason=interrupted` |
 | T-AGT-06 | U | 佇列已有 5 個回合時再送 | 回 `ERR-AGT-006`，不排入 |
@@ -497,7 +502,7 @@
 | L-07 | `memory.write_memory` | 編輯器、專案路徑、偏好、工作領域（中英各二） | 每回合含 `memory.write_memory`；永久記憶含 neovim 與 embedded |
 | L-08 | `memory.write_note` | 啟動、語音、測試、log 路徑四則筆記（中英各二） | 每回合含 `memory.write_note`；`notes/` 至少 4 個檔 |
 | L-09 | `subagent.spawn` | 四個不同主題（中英各二） | 每回合含 `subagent.spawn`、`reason=suspended`、有子逐字稿；有報告記錄且 `sources` 非空；回覆提到來源名稱或系統附加了來源子句 |
-| L-10 | 多輪 | 中文查詢掛起後，用英文插話 | 確認語先出；插話回合自己沒有工具呼叫、先答完；查詢結果非空，且出現在該回合的同一則回覆（合併）或其後的 `job.report`——兩者都接受，但不得兩者皆無 |
+| L-10 | 多輪 | 中文查詢掛起後，用英文插話 | 先出聲的是一句預告（模型自己講的或機制的確認語，恰好一句，不重複）；插話回合自己沒有工具呼叫、先答完；查詢結果非空，且出現在該回合的同一則回覆（合併）或其後的 `job.report`——兩者都接受，但不得兩者皆無 |
 | L-11 | 多輪 | 同 session：英文查詢 → 中文閒聊 → 中文查詢 | 兩個查詢各自掛起並回報；閒聊回合不掛起 |
 | L-12 | 多輪 | 同 session：英文 `fs_list` → 中文 web 查詢 | 兩個工具都成功，session 不混淆 |
 

@@ -1,6 +1,6 @@
 # 追溯矩陣
 
-狀態：draft · 更新：2026-11-25（顯示層 `audio/display.py` 已實作；T-AUD-38～43、45 主機通過，T-AUD-44 實機未執行）· `結果` 由 `tester` 在實作後填入
+狀態：draft · 更新：2026-11-27（ADR-0018：新增 T-NAR-16～20）· `結果` 由 `tester` 在實作後填入
 
 ## 1. 每個需求是否都有測試
 
@@ -29,8 +29,8 @@
 | REQ-TOOL-011 | T-GW-05 | 未執行 |
 | REQ-TOOL-012 | T-MCP-03 | 未執行 |
 | REQ-TOOL-013 | T-GW-10、T-GW-14 | 未執行 |
-| REQ-TOOL-014 | T-WS-13 | 未執行 |
-| REQ-TOOL-015 | T-AGT-03、T-AGT-13 | 部分通過（T-AGT-03 · 2）；T-AGT-13 未執行 |
+| REQ-TOOL-014 | T-NAR-19、T-NAR-20 | 未執行 |
+| REQ-TOOL-015 | T-WS-13、T-AGT-03、T-AGT-13、T-NAR-16 | 部分通過（T-AGT-03 · 2）；T-WS-13、T-AGT-13、T-NAR-16 未執行 |
 | REQ-WEB-001 | T-WS-01 | 未執行 |
 | REQ-WEB-002 | T-WS-09、T-WS-11、T-WS-16 | 未執行 |
 | REQ-WEB-003 | T-WS-05、T-WS-06、T-WS-07 | 未執行 |
@@ -48,10 +48,10 @@
 | REQ-JOB-008 | T-JOB-03 | 未執行 |
 | REQ-JOB-009 | T-JOB-13、T-JOB-14 | 未執行 |
 | REQ-NARR-001 | T-NAR-01 | 未執行 |
-| REQ-NARR-002 | T-NAR-02、T-NAR-13 | 未執行 |
+| REQ-NARR-002 | T-NAR-02、T-NAR-13、T-NAR-16、T-NAR-17、T-NAR-18、T-NAR-19、T-NAR-20 | 未執行 |
 | REQ-NARR-003 | T-NAR-10 | 未執行 |
 | REQ-NARR-004 | T-NAR-03 | 未執行 |
-| REQ-NARR-005 | T-NAR-11 | 未執行 |
+| REQ-NARR-005 | T-NAR-11、T-NAR-16 | 未執行 |
 | REQ-NARR-006 | T-NAR-09、T-AUD-55、T-AUD-56、T-AUD-58、T-AUD-59 | 部分通過（T-AUD-55、56、58、59 · 4）；T-NAR-09 未執行 |
 | REQ-NARR-007 | T-NAR-08 | 未執行 |
 | REQ-NARR-008 | T-AGT-32～T-AGT-48 | 通過（17） |
@@ -191,7 +191,7 @@
 | TOOL | 15 | 28 | T-TOOL、T-GW、T-MCP、T-SH |
 | WEB | 7 | 17 | T-WS |
 | JOB | 9 | 14 | T-JOB |
-| NARR | 8 | 15 | T-NAR |
+| NARR | 8 | 20 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
 | VOICE | 19 | 97 | T-VOICE、T-AUD |
@@ -199,7 +199,7 @@
 | 回合機制（不對應單一需求） | — | 52 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 15 | T-MODEL、L |
-| **合計** | **109** | **360** | |
+| **合計** | **109** | **365** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 與 `CAL-*` 都在 `cases.md` 的表格裡，全部計入。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。完整性由 `docs/testing/trace.md` 的檢查腳本核對：每個案例 ID 至少被本表引用一次，且本表不引用不存在的 ID。
 

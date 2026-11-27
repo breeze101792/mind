@@ -1,6 +1,6 @@
 # 系統架構總覽
 
-狀態：draft · 更新：2026-11-19 · 模組契約見 `modules/`
+狀態：draft · 更新：2026-11-27 · 模組契約見 `modules/`
 
 ## 1. 形狀
 
@@ -97,7 +97,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 3. `llm.stream()` 回非同步事件：`text` 或 `tool_calls`。
 4. 首事件為 `tool_calls` → `jobs.create(runner=ToolRunner)` → `jobs.wait(job_id, ack_threshold_ms)`。
 5. 任務內：`gateway` 決策 → 必要時 `permission`（經 bus，只送發起連線）→ `mcp` 呼叫 → 截斷 → 稽核。
-6. 門檻內完成 → 結果回饋模型 → 續答 → `assistant.delta`；逾時 → `narration.acknowledge()` → `close_turn()` → `turn.end(reason=suspended)`，任務轉背景。
+6. 門檻內完成 → 結果回饋模型 → 續答 → `assistant.delta`；逾時 → 本回合尚未出聲才 `narration.acknowledge()`（ADR-0018）→ `close_turn()` → `turn.end(reason=suspended)`，任務轉背景。
 7. 回合結束：定稿 `spoken_text` → 寫 session → 索引 upsert → 可能寫一則永久記憶。
 8. 事件經 `bus` → `server` → 前端。
 
@@ -127,7 +127,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 
 | # | 問題 | 機制 |
 | --- | --- | --- |
-| 1 | 確認語與結果競態（講了「我查一下」又講一次） | 每個（回合，工具）只 arm 一次；narration 去重；單一佇列消費者 |
+| 1 | 確認語與結果競態（講了「我查一下」又講一次） | 每個（回合，工具）只 arm 一次；本回合已產生顯示文字就不播確認語（ADR-0018）；單一佇列消費者（去重只作用在 `progress`，不套用 `ack`） |
 | 2 | 任務結果遺失 | job 狀態含 `delivered`；報告先寫 session 再送前端；重啟掃 journal 補報**仍在執行**的任務。已 `done` 但尚未回報的批次只存在記憶體，重啟即失去播報（記錄與索引仍在，可檢索）——等待使用者說完會把這個窗口從 1.5 s 放大到 60 s，見 ADR-0015 |
 | 3 | 重複朗讀（工具續答後模型重講） | 回饋給模型的是定稿的 `spoken_text`，不是原始 delta；相鄰近重複句去重 |
 | 4 | context 漂移（自以為講過別的、把截斷結果當完整） | `spoken_text` 帶切斷標記；截斷結果帶明確註記；記憶版本化 |

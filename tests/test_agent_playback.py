@@ -251,7 +251,9 @@ async def test_a_suspended_voice_turn_keeps_its_narration_as_a_prefix(cfg, mcp_s
 
         record = _assistant(stack.memory)
         assert record["reason"] == "suspended"
-        assert record["narration_text"], "the acknowledgement is the narration of a suspended turn"
+        assert record["narration_text"], (
+            "this turn's model said nothing, so the acknowledgement is its narration"
+        )
         assert record["narration_text"] + record["display_text"] == record["spoken_text"]
 
         views = [view for view in stack.memory.load_recent_turns(SESSION) if view.turn_id == turn_id]

@@ -148,7 +148,7 @@ args = ["-m", "mind.websearch", "--searxng-url", "<endpoint>"]
 
 ## 與回合的關係
 
-`search` 與 `fetch` 都會超過 `ack_threshold_ms`（`mind.toml` 現值 300 ms），因此呼叫它們就等於把回合掛起：先播一句確認語，回合進 `SUSPENDED`，使用者可以立刻繼續講話，任務跑完後另起 `report` 回合。（`_report_payload` 解析 spawn 的工具結果，渲染結論／來源／未確認／已讀取四行；見 MOD-0003。）
+`search` 與 `fetch` 都會超過 `ack_threshold_ms`，因此呼叫它們就等於把回合掛起：本回合尚未出聲時先播一句確認語（ADR-0018），回合進 `SUSPENDED`，使用者可以立刻繼續講話，任務跑完後另起 `report` 回合。（`_report_payload` 解析 spawn 的工具結果，渲染結論／來源／未確認／已讀取四行；見 MOD-0003。）
 
 所以查資料由模型交給 `subagent.spawn`（MOD-0013），並在 `tools` 指定 `web.search`／`web.fetch`：「先搜尋、再抓頁」在子代理自己的 agent loop 裡完成，回給父層的是一段帶來源的摘要（MOD-0013）。父層只做一次工具呼叫，掛起後就讓出回合。
 

@@ -18,17 +18,19 @@
 ### `acknowledge`
 
 ```python
-def acknowledge(self, *, turn_id: str, job: Job, template_key: str) -> None
+def acknowledge(self, *, turn_id: str, job_id: str, template_key: str, session_id: str) -> None
 ```
 
 | 欄位 | 內容 |
 | --- | --- |
-| 用途 | 在 `agent` 判定任務超出門檻時，送出一句確認語 |
-| 前條件 | 該（`turn_id`，`job_id`）未曾 acknowledge |
+| 用途 | 在 `agent` 判定任務超出門檻、且本回合尚未產生顯示文字時，送出一句確認語 |
+| 前條件 | 該（`turn_id`，`job_id`）未曾 acknowledge；呼叫者已確認本回合尚未產生顯示文字（ADR-0018） |
 | 後條件 | 恰好一句 `ack` 入佇列；`spoken_for(turn_id)` 之後包含它 |
 | 副作用 | 發 `narration` 事件 |
 
-注意：**門檻不由 narration 計時**。`agent` 用 `jobs.wait(job_id, ack_threshold_ms)` 等；逾時才呼叫 `acknowledge`。這樣「800 ms」量的是任務實際時長，不是決策時間。
+注意：**門檻不由 narration 計時**。`agent` 用 `jobs.wait(job_id, ack_threshold_ms)` 等；逾時才呼叫 `acknowledge`。這樣「`ack_threshold_ms`」量的是任務實際時長，不是決策時間。
+
+**守門也在 `agent`（ADR-0018）。** `narration` 看不到模型的串流文字，所以由 `agent` 在呼叫前檢查 `"".join(context.display).strip()`：本回合已經有顯示文字就**不呼叫** `acknowledge`。模型自己講了「我幫你查一下」，確認語就是重複；那一句已經在 `display_text` 裡，`narration_text` 為空，`spoken_text` 仍是 `narration_text + display_text`。
 
 去重只作用在 `progress`。`ack` 屬於一組（`turn_id`，`job_id`），跨回合用同一句模板是正常的：使用者連續兩次要求查資料，就該聽到兩次「我查一下。」。若把 `ack` 也丟進去重視窗，第二次查詢會完全沒有聲音，`spoken_text` 也是空的。
 
@@ -99,7 +101,8 @@ def mark_reported(self, ids: list[str]) -> None
 | 情境 | 行為 |
 | --- | --- |
 | 任務 < `ack_threshold_ms` 完成 | `agent` 不呼叫 `acknowledge`；零確認語 |
-| 任務 ≥ 門檻 | 恰好一句 `ack` |
+| 任務 ≥ 門檻，本回合尚未產生顯示文字 | 恰好一句 `ack` |
+| 任務 ≥ 門檻，本回合已產生顯示文字 | 零句 `ack`（ADR-0018）：模型已經預告，再播就是重複 |
 | 執行中未達進度門檻 | 靜默 |
 | `progress_threshold_ms` 到 | 一句 `progress`，之後每 `progress_interval_ms` 最多一句 |
 | 任務完成 | `report` 回合（模型措辭），或在使用者說話時併入下一則回覆（ADR-0015）；合併由 `agent` 負責，不在本模組 |
