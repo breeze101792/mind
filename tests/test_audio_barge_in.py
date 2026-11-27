@@ -1045,11 +1045,14 @@ def test_a_whitespace_only_transcript_is_not_words(cfg, monkeypatch):
 
 REPORT_TURN = "turn-report-live"
 REPORT_TEXT = "The lookup finished and the answer is forty two."
+# The daemon finalises a report turn before it announces it: `assistant.end`,
+# then `turn.end`, then `job.report`. The audio therefore starts after the turn
+# is over, which is the state this case pins.
 REPORT_DONE_EVENTS = [
     {"type": "turn.start", "turn_id": REPORT_TURN, "kind": "report"},
-    {"type": "job.report", "turn_id": REPORT_TURN, "text": REPORT_TEXT},
     {"type": "assistant.end", "turn_id": REPORT_TURN, "display_text": REPORT_TEXT},
     {"type": "turn.end", "turn_id": REPORT_TURN, "reason": "complete"},
+    {"type": "job.report", "turn_id": REPORT_TURN, "text": REPORT_TEXT},
 ]
 
 
