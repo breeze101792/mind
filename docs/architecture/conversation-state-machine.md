@@ -50,7 +50,7 @@ flowchart LR
 | `epoch`（ADR-0019） | 插話成立時遞增；合成與播放各比對一次，擋掉清佇列之後才 push 的 clip | `_handle_interrupt()` |
 | `ledger` | 每回合已播到哪裡（`speech.report` 的來源） | 播放側寫、擷取側送 |
 | `arbiter` | 插話仲裁 | 擷取執行緒 |
-| `cut_turn`（ADR-0017，未實作） | 插話成立後要靜音的回合；`active_turn` 的值 | 擷取執行緒寫、reader 讀 |
+| `cut_turn`（ADR-0017，已實作） | 插話成立後要靜音的回合；`active_turn` 的值 | 擷取執行緒寫、reader 讀 |
 
 ## 2. 擷取迴圈（每 32 ms）
 

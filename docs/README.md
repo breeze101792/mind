@@ -1,6 +1,6 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1 已實作；P2 進行中，ADR-0015 已實作、PTT 邊緣未接；ADR-0018 已實作；ADR-0019／0020／0021 已實作；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-27
+狀態：draft（P1、P1.1、P1.2、P1.3 已實作；P2 進行中，ADR-0013～0021 已實作；P2 剩下按鍵／喚醒詞觸發、語音確認、Silero VAD、`asr.partial` 上報、ruff／mypy 與 `door` 的實機 10 分鐘觀察）· 更新：2026-11-27
 
 ## 這是什麼
 
@@ -74,7 +74,7 @@
 | ADR-0014 | `architecture/decisions/ADR-0014-pause-then-resume.md` | 插話先暫停（停止寫入）再確認或恢復；播放管線縮到 4 KiB | accepted |
 | ADR-0015 | `architecture/decisions/ADR-0015-hold-report-until-you-stop.md` | 使用者說話時不出聲；背景結果併入下一句的回答 | accepted |
 | ADR-0016 | `architecture/decisions/ADR-0016-door-only-for-the-onset.md` | `door` 只管起音；`pause` 成立就改用一般 VAD（計數與餵入） | accepted |
-| ADR-0017 | `architecture/decisions/ADR-0017-mute-the-rest-of-a-cut-turn.md` | 插話成立後，已切回合的其餘輸出全部靜音；記帳保留 | accepted（未實作） |
+| ADR-0017 | `architecture/decisions/ADR-0017-mute-the-rest-of-a-cut-turn.md` | 插話成立後，已切回合的其餘輸出全部靜音；記帳保留 | accepted（已實作） |
 | ADR-0018 | `architecture/decisions/ADR-0018-one-owner-for-the-ack.md` | 確認語只在該回合尚未出聲時播；模型不得預告工具呼叫 | accepted（已實作） |
 | ADR-0019 | `architecture/decisions/ADR-0019-synthesis-and-playback-are-two-stages.md` | 合成與播放是兩個階段，中間一個 clip；epoch 擋遲到的音訊 | accepted（已實作） |
 | ADR-0020 | `architecture/decisions/ADR-0020-one-voice-per-turn.md` | 聲音在回合層級決定；取代 ADR-0009 | accepted（已實作） |
@@ -123,15 +123,15 @@
 ## 現狀與下一步
 
 - 設計文件完成。
-- 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。64 個單元／整合測試 + 3 個實模型測試通過。
+- 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。主機測試 464 通過、1 個 skip（T-AUD-67 不可達分支）、25 個實模型案例未執行。
 - P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、TTS（Kokoro／Edge／GPT-SoVITS）、麥克風／喇叭前端與 AEC；**插話的機制已實作**（見下條）。
 - 插話的四項設計已實作：切點回報（ADR-0012、`speech.report`、`playback` 記錄）、可搶佔播放（20 ms 切片）、待播佇列上限、AEC 參考重採樣。四項的契約在 `architecture/modules/audio-pipeline.md`、`agent-loop.md`、`contracts/schemas.md`；驗證案例 T-AUD-11～26、T-CONV-10～12、T-AGT-28～30。
 - AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間真人語句僅 1.5–1.7 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式（`half-duplex`／`aec`／`door`，ADR-0013）；`door` 已實作，門檻是第 2 步量到的自身回音 × 2，實機 10 分鐘觀察尚未執行。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
-- ADR-0015 已定案、**未實作**：`input.state`（前端→daemon 的擷取狀態）、播放執行緒的擷取閘門、核心在擷取期間不排 `report` 回合、下一則 `input.text` 併入待回報的任務。驗證案例 T-AGT-32～38、T-AUD-55～57、T-DMN-07～08、T-CFG-10；`mind.toml.example` 需同步 `narration.report_hold_max_ms`。
+- ADR-0015 已實作：`input.state`（前端→daemon 的擷取狀態）、播放執行緒的擷取閘門、核心在擷取期間不排 `report` 回合、下一則 `input.text` 併入待回報的任務，`report_hold_max_ms`（60 s）到期則降級為獨立報告回合。驗證案例 T-AGT-32～48、T-AUD-55～59、T-DMN-07～10、T-CFG-10～11。
 - 顯示層已實作：`audio/display.py`（MOD-0011「顯示層」，T-AUD-38～43、45 主機通過，T-AUD-44 實機未執行）。partial 只印新增的字，一句話佔一個段落；回答與 partial 不會互相插入；沒有游標控制。`frontends/cli.py` 的流式輸出不在此輪。
-- 未解問題：`requirements.md` 的 OPEN-1～OPEN-3（說話者辨識、中文 TTS、記憶漂移）與 OPEN-5（來源可被捏造，`sources`／`fetched` 已分開存放，尚無自動比對）。
-- P1.3（報告引註與回溯查詢）已實作：footer 解析、`.mind/reports/`、`memory.search`／`memory.show`、報告 renderer 與來源子句；210 個測試通過（`test_tts_edge.py` 需要 ffmpeg，本機未安裝）。`mind.toml` 已加 `[reports]` 與兩個工具權限，**daemon 需重啟**才生效。
-- 建置順序見 `architecture/overview.md` §8；下一步是第 6 步（記憶索引與檢索）。
+- 未解問題：`requirements.md` 的 OPEN-1（說話者辨識）、OPEN-3（記憶漂移）、OPEN-5（來源可被捏造，`sources`／`fetched` 已分開存放，尚無自動比對）與 OPEN-6（檢索排序）。
+- P1.3（報告引註與回溯查詢）已實作：footer 解析、`.mind/reports/`、`memory.search`／`memory.show`、報告 renderer 與來源子句。`mind.toml` 已加 `[reports]` 與兩個工具權限，**daemon 需重啟**才生效。
+- 下一步是語音確認（audio 前端不答 `permission.request`，語音回合遇到 `ask` 只能等 `timeout_voice_ms`）與 context 裁切（`context_budget_tokens` 仍沒有消費者）；按鍵／喚醒詞觸發排在 P2 尾端。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。
 
 ## 修訂記錄
@@ -161,11 +161,14 @@
 | 2026-11-25 | 顯示層：`audio/display.py` 的契約（`line`／`chunk`／`end`／`stream`／`streaming_partial`／`close`）寫進 MOD-0011。partial 只印新增的字，一句話佔一個段落；回答串流中 partial 讓位；不做游標控制。刪除 `CLEAR_LINE`、`PARTIAL_LINE_OPEN` 與寬度感知的 `live()`。案例 274→282（T-AUD-38～45）。起因是終端太窄時提示行殘字、partial 整段重印。 |
 | 2026-11-25 | ADR-0016 改寫：`door` 只管起音，`pause` 成立的那一刻起計數與餵入都改用 `vad_threshold`，不再等 0.3 s 的回音尾巴。先前的尾巴版本會切掉短句（0.64 s 的「说中文」只剩 256 ms 計入）；現在整段都算，代價是每次暫停多算約 0.2 s 的緩衝回音（咳嗽 424 ms 仍低於 500，前提是緩衝 <276 ms），而且緩衝的助理聲音會混進辨識（已觀察多次，接受）。移除 `BARGE_IN_ECHO_TAIL_S`；T-AUD-60／61 改寫，狀態機 A/B/C/D 與常數表同步。 |
 | 2026-11-27 | ADR-0018：一句話只能有一個主人。實測一次語音回合裡，模型先串流「我幫你查一下八G能跑的。」，數秒後機制又播「我查一下。」——`REQ-TOOL-015` 當時寫「一律先播確認語」，所以程式沒錯，是規格讓兩個寫入者都出聲。改成：工具超過門檻仍掛起回合，但只有在本回合尚未產生顯示文字（`"".join(context.display).strip()` 為空）時才播確認語；system prompt 同時禁止模型預告工具呼叫。`inline` 走同一條守門；`progress`、`spoken_text` 公式、報告與合併路徑不動。需求改寫 REQ-TOOL-014／015、REQ-NARR-002／005；案例 360→365（T-NAR-16～20）。 |
+| 2026-11-27 | ADR-0019／0020／0021：使用者回報「中英文句子輪流換聲音」與「句與句之間停頓很長」。量到的事實：edge 每段音檔尾巴靜音 0.74–0.86 s、開頭 0.16–0.35 s（數位零），每句首音 0.5–1.2 s，而 OS 管線只剩 0.17 s，所以句界死寂 0.9–1.5 s。三個決策：合成與播放拆成兩個階段（`ready` 深度 1、clip 是 chunk 串流、插話靠 epoch、`idle` 由 `_StageQueues` 判斷、合成有 `tts_timeout_ms`）；聲音在回合層級決定一次（`voice_policy=zh`／`auto_turn`，取代 ADR-0009 與 REQ-VOICE-007）；頭尾靜音依 provider 宣告的上限修剪（只剪低於 −60 dBFS 的樣本、保留 40 ms guard）。合併相鄰句子的方案撤案（階段重疊之後買不到東西，卻讓切點變粗、400 字截斷賠整批）。需求 109→116（REQ-VOICE-020～026）、案例 365→376（T-AUD-91～101）；`conversation-state-machine.md` 的執行緒表、播放圖與常數同步，標為未實作。 |
+| 2026-11-27 | ADR-0019／0020／0021 實作：`reader`／`synth`／`play` 三條執行緒，clip 是「標頭 + chunk 串流」（`_StageQueues` 統一擁有 `speech`／`ready`／`idle`／`epoch`，插話靠 epoch）；聲音在回合層級決定（`voice_policy`、引擎收 `language`）；`audio/trim.py` 依 `padding_ms` 修剪頭尾靜音，實測一句 2.06 s → 1.15 s；切句移到 `audio/split.py`（`1.0`／`e.g.` 不再被切，`turn.end` 也會 flush）；`sanitize_with_truncation` 讓 400 字截斷變成看得見的 `truncated`。主機測試 464 通過（新增 T-AUD-91～101、11 個迴歸案例）。 |
+| 2026-11-27 | 狀態同步：P1.2（websearch）與 P1.3 標為已實作，ADR-0015／0017 改標已實作，「下一步」改為語音確認與 context 裁切；兩列 ADR-0019／0020／0021 的修訂記錄原本落在設計債之後，接回表格；設計債第 2 條改寫為 OPEN-2 的殘餘。 |
 
 ## 已知的設計債
 
 1. 說話者辨識缺位（OPEN-1）：持續監聽在有人看電視的房間裡無法保證誤觸率。
-2. 中文 TTS 缺位（OPEN-2）：P2 第一版對中文使用者不是可用功能。
+2. 中文 TTS 的殘餘（OPEN-2）：中文已是預設聲音（ADR-0020），剩下的待決是「中文聲音念英文片段的腔調是否可接受」（只能由人耳判定），以及 agent 在執行中自己切換聲音（需新增核心→前端的控制訊息，另立 ADR）。
 3. 永久記憶無人工審核（OPEN-3）：衝突有規則，錯誤沒有機制。
 4. 子代理來源可被捏造（OPEN-5）：`sources` 由模型宣告，`fetched` 由程式記錄；兩者已分開存放，但沒有自動比對。
 5. 檢索排序：問句回聲已降權，但同義改寫仍可能排在答案前（OPEN-6）。
@@ -173,5 +176,3 @@
 7. context 裁切未實作（`context_budget_tokens` 沒有消費者）：`memory.show` 與多次工具呼叫的總量目前只靠單次上限約束，一回合 8 次 `show` 可達約 200 KB。ADR-0011 的報告回合依賴這個裁切。
 8. `_frontends()` 是全域連線數，不是「這個 session 有沒有人聽」：前端重啟會換 session，舊 session 尚未回報的批次因此不會進 outbox。ADR-0015 的等待上限把這個窗口放大，但成因在既有判斷。
 9. 載荷預算不一致：`memory` 的 `PAYLOAD_BUDGET_BYTES` 由 `result_max_bytes` 推導，`websearch` 仍是寫死的 24576（MOD-0014）。把 `result_max_bytes` 調到 24576 以下時，`websearch` 會退回 gateway 的裁切。
-| 2026-11-27 | ADR-0019／0020／0021：使用者回報「中英文句子輪流換聲音」與「句與句之間停頓很長」。量到的事實：edge 每段音檔尾巴靜音 0.74–0.86 s、開頭 0.16–0.35 s（數位零），每句首音 0.5–1.2 s，而 OS 管線只剩 0.17 s，所以句界死寂 0.9–1.5 s。三個決策：合成與播放拆成兩個階段（`ready` 深度 1、clip 是 chunk 串流、插話靠 epoch、`idle` 由 `_StageQueues` 判斷、合成有 `tts_timeout_ms`）；聲音在回合層級決定一次（`voice_policy=zh`／`auto_turn`，取代 ADR-0009 與 REQ-VOICE-007）；頭尾靜音依 provider 宣告的上限修剪（只剪低於 −60 dBFS 的樣本、保留 40 ms guard）。合併相鄰句子的方案撤案（階段重疊之後買不到東西，卻讓切點變粗、400 字截斷賠整批）。需求 109→116（REQ-VOICE-020～026）、案例 365→376（T-AUD-91～101）；`conversation-state-machine.md` 的執行緒表、播放圖與常數同步，標為未實作。 |
-| 2026-11-27 | ADR-0019／0020／0021 實作：`reader`／`synth`／`play` 三條執行緒，clip 是「標頭 + chunk 串流」（`_StageQueues` 統一擁有 `speech`／`ready`／`idle`／`epoch`，插話靠 epoch）；聲音在回合層級決定（`voice_policy`、引擎收 `language`）；`audio/trim.py` 依 `padding_ms` 修剪頭尾靜音，實測一句 2.06 s → 1.15 s；切句移到 `audio/split.py`（`1.0`／`e.g.` 不再被切，`turn.end` 也會 flush）；`sanitize_with_truncation` 讓 400 字截斷變成看得見的 `truncated`。主機測試 464 通過（新增 T-AUD-91～101、11 個迴歸案例）。 |
