@@ -59,7 +59,9 @@ def measured(monkeypatch, tmp_path):
     monkeypatch.setattr(calibrate, "measure_noise", noise)
     monkeypatch.setattr(calibrate, "measure_echo", echo)
     monkeypatch.setattr(calibrate, "measure_buffer", buffer)
-    monkeypatch.setattr(calibrate, "build_stimulus", lambda tts, out: tmp_path / "stimulus.wav")
+    monkeypatch.setattr(
+        calibrate, "build_stimulus", lambda tts, out, **kwargs: tmp_path / "stimulus.wav"
+    )
     monkeypatch.setattr(app, "_tts", lambda loaded: object())
     return calls
 

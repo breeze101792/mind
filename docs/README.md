@@ -1,6 +1,6 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1 已實作；P2 進行中，ADR-0015 已實作、PTT 邊緣未接；ADR-0018 已實作；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-27
+狀態：draft（P1、P1.1 已實作；P2 進行中，ADR-0015 已實作、PTT 邊緣未接；ADR-0018 已實作；ADR-0019／0020／0021 已實作；P1.2 設計完成、未實作；P1.3 已實作）· 更新：2026-11-27
 
 ## 這是什麼
 
@@ -22,13 +22,13 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 109 條可驗證需求。
+2. `requirements/requirements.md` — 116 條可驗證需求。
 3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/conversation-state-machine.md` — 對話狀態機的權威圖；改動執行緒、閘門、插話或報告路徑前先看它。
 6. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
 7. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-8. `testing/` — 策略、365 個測試案例、追溯矩陣。
+8. `testing/` — 策略、376 個測試案例、追溯矩陣。
 9. `operations/` — 建置、佈署、依賴與授權。
 10. `architecture/decisions/` — 十八個決策與被否決的替代方案。
 11. `research/` — 語音與 MCP 的事實查證（含來源）。
@@ -38,7 +38,7 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 109 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
+| REQ | `requirements/requirements.md` | 116 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
 | — | `requirements/flows.md` | F-01～F-12 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
@@ -66,7 +66,7 @@
 | ADR-0006 | `architecture/decisions/ADR-0006-narration-as-mechanism.md` | 播報是機制不是提示詞 | accepted |
 | ADR-0007 | `architecture/decisions/ADR-0007-dual-transcript.md` | 雙軌對話紀錄 | accepted |
 | ADR-0008 | `architecture/decisions/ADR-0008-restart-policy.md` | 重啟不續跑任務，但回報 | accepted |
-| ADR-0009 | `architecture/decisions/ADR-0009-english-first-voice.md` | 語音第一版只做英文 | accepted |
+| ADR-0009 | `architecture/decisions/ADR-0009-english-first-voice.md` | 語音第一版只做英文 | superseded（ADR-0020） |
 | ADR-0010 | `architecture/decisions/ADR-0010-no-system-install.md` | 不落地到系統 | accepted |
 | ADR-0011 | `architecture/decisions/ADR-0011-report-provenance-and-recall.md` | 報告帶引註，舊記錄用拉的 | accepted |
 | ADR-0012 | `architecture/decisions/ADR-0012-playback-cut-report.md` | 播放切點由前端回報位置，文字仍由核心定稿 | accepted |
@@ -76,11 +76,14 @@
 | ADR-0016 | `architecture/decisions/ADR-0016-door-only-for-the-onset.md` | `door` 只管起音；`pause` 成立就改用一般 VAD（計數與餵入） | accepted |
 | ADR-0017 | `architecture/decisions/ADR-0017-mute-the-rest-of-a-cut-turn.md` | 插話成立後，已切回合的其餘輸出全部靜音；記帳保留 | accepted（未實作） |
 | ADR-0018 | `architecture/decisions/ADR-0018-one-owner-for-the-ack.md` | 確認語只在該回合尚未出聲時播；模型不得預告工具呼叫 | accepted（已實作） |
+| ADR-0019 | `architecture/decisions/ADR-0019-synthesis-and-playback-are-two-stages.md` | 合成與播放是兩個階段，中間一個 clip；epoch 擋遲到的音訊 | accepted（已實作） |
+| ADR-0020 | `architecture/decisions/ADR-0020-one-voice-per-turn.md` | 聲音在回合層級決定；取代 ADR-0009 | accepted（已實作） |
+| ADR-0021 | `architecture/decisions/ADR-0021-trim-provider-padding.md` | 頭尾靜音由 provider 宣告、播放側修剪 | accepted（已實作） |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 365 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
+| T | `testing/cases.md` | 376 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -111,7 +114,7 @@
 | 何時出聲 | 800 ms／20 s／60 s 門檻 | 可測、可預期（ADR-0006） |
 | 講過什麼 | display／spoken 雙軌 | 模型必須知道自己實際說了什麼（ADR-0007） |
 | 重啟 | 不續跑，標 orphaned 並回報 | 副作用不可重複（ADR-0008） |
-| 語音語言 | 第一版英文 TTS | 中英同句合成無可信證據（ADR-0009） |
+| 語音語言 | 中文聲音為主，`voice_policy` 選 `zh`／`auto_turn` | 中英同句合成無可信證據；Edge 沒有 `zh-*` multilingual 聲音（ADR-0020） |
 | 安裝方式 | 不安裝，`uv run` + 專案內 `.mind/` | 使用者要求不動系統（ADR-0010） |
 | 報告引註 | 子代理 footer 宣告來源，程式解析；報告回合說出來源 | 400 字元截斷把證據切掉，模型只能講結論（ADR-0011） |
 | 舊記錄 | 存全部、索引分層、**不自動注入**；模型主動 `memory.search`／`show` | 使用者要求舊記錄不得每回合浮出，但追問時要查得到（ADR-0011） |
@@ -170,3 +173,5 @@
 7. context 裁切未實作（`context_budget_tokens` 沒有消費者）：`memory.show` 與多次工具呼叫的總量目前只靠單次上限約束，一回合 8 次 `show` 可達約 200 KB。ADR-0011 的報告回合依賴這個裁切。
 8. `_frontends()` 是全域連線數，不是「這個 session 有沒有人聽」：前端重啟會換 session，舊 session 尚未回報的批次因此不會進 outbox。ADR-0015 的等待上限把這個窗口放大，但成因在既有判斷。
 9. 載荷預算不一致：`memory` 的 `PAYLOAD_BUDGET_BYTES` 由 `result_max_bytes` 推導，`websearch` 仍是寫死的 24576（MOD-0014）。把 `result_max_bytes` 調到 24576 以下時，`websearch` 會退回 gateway 的裁切。
+| 2026-11-27 | ADR-0019／0020／0021：使用者回報「中英文句子輪流換聲音」與「句與句之間停頓很長」。量到的事實：edge 每段音檔尾巴靜音 0.74–0.86 s、開頭 0.16–0.35 s（數位零），每句首音 0.5–1.2 s，而 OS 管線只剩 0.17 s，所以句界死寂 0.9–1.5 s。三個決策：合成與播放拆成兩個階段（`ready` 深度 1、clip 是 chunk 串流、插話靠 epoch、`idle` 由 `_StageQueues` 判斷、合成有 `tts_timeout_ms`）；聲音在回合層級決定一次（`voice_policy=zh`／`auto_turn`，取代 ADR-0009 與 REQ-VOICE-007）；頭尾靜音依 provider 宣告的上限修剪（只剪低於 −60 dBFS 的樣本、保留 40 ms guard）。合併相鄰句子的方案撤案（階段重疊之後買不到東西，卻讓切點變粗、400 字截斷賠整批）。需求 109→116（REQ-VOICE-020～026）、案例 365→376（T-AUD-91～101）；`conversation-state-machine.md` 的執行緒表、播放圖與常數同步，標為未實作。 |
+| 2026-11-27 | ADR-0019／0020／0021 實作：`reader`／`synth`／`play` 三條執行緒，clip 是「標頭 + chunk 串流」（`_StageQueues` 統一擁有 `speech`／`ready`／`idle`／`epoch`，插話靠 epoch）；聲音在回合層級決定（`voice_policy`、引擎收 `language`）；`audio/trim.py` 依 `padding_ms` 修剪頭尾靜音，實測一句 2.06 s → 1.15 s；切句移到 `audio/split.py`（`1.0`／`e.g.` 不再被切，`turn.end` 也會 flush）；`sanitize_with_truncation` 讓 400 字截斷變成看得見的 `truncated`。主機測試 464 通過（新增 T-AUD-91～101、11 個迴歸案例）。 |

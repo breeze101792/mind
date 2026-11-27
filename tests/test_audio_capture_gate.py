@@ -488,7 +488,9 @@ def test_the_hold_cap_speaks_once_and_warns_once_per_session(cfg, monkeypatch, c
         assert _wait_until(lambda: len(tts.synthesized) == 3), "the next item is released too"
         seen += capsys.readouterr().err
 
-        assert rig.players and len(rig.players[0].writes) == 2, "each item is spoken exactly once"
+        assert _wait_until(lambda: rig.players and len(rig.players[0].writes) == 2), (
+            "each item is spoken exactly once"
+        )
         assert seen.count("still capturing after") == 1, "one warning per session"
     finally:
         rig.close()

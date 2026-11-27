@@ -40,8 +40,19 @@ TABLE_SUBSTITUTE = "（表格省略）"
 
 
 def sanitize_for_speech(text: str, *, max_chars: int = MAX_SPEECH_CHARS) -> str:
+    return sanitize_with_truncation(text, max_chars=max_chars)[0]
+
+
+def sanitize_with_truncation(
+    text: str, *, max_chars: int = MAX_SPEECH_CHARS
+) -> tuple[str, bool]:
+    """The spoken text and whether the length cap dropped its tail.
+
+    REQ-VOICE-019: a truncated tail is a hole, not silence. The caller reports
+    it so the model learns it did not say the end of that sentence.
+    """
     if not text.strip():
-        return ""
+        return "", False
     cleaned = CODE_BLOCK.sub("", text)
     # ULIDs appear when the model cites a record; nobody says those aloud.
     cleaned = IDENTIFIER.sub("", cleaned)
@@ -70,7 +81,8 @@ def sanitize_for_speech(text: str, *, max_chars: int = MAX_SPEECH_CHARS) -> str:
         cut = spoken[:max_chars]
         boundary = max(cut.rfind("。"), cut.rfind("；"), cut.rfind("！"), cut.rfind("？"))
         spoken = cut[: boundary + 1] if boundary > max_chars // 2 else cut
-    return spoken.strip()
+        return spoken.strip(), True
+    return spoken.strip(), False
 
 
 _ONES = (

@@ -62,7 +62,8 @@ def test_rate_follows_speed(mp3, monkeypatch):
     assert seen["rate"] == "+20%"
 
 
-def test_chinese_text_uses_the_chinese_voice(mp3, monkeypatch):
+def test_the_language_picks_the_voice_and_the_text_does_not(mp3, monkeypatch):
+    """ADR-0020: the turn decides the voice; the adapter never inspects the text."""
     seen: dict[str, str] = {}
     tts = EdgeTTS(voice="en-US-GuyNeural", voice_zh="zh-CN-YunxiNeural")
 
@@ -71,11 +72,23 @@ def test_chinese_text_uses_the_chinese_voice(mp3, monkeypatch):
         path.write_bytes(mp3.read_bytes())
 
     monkeypatch.setattr(tts, "_download", fake_download)
-    tts.synthesize("我查一下建置紀錄")
+    tts.synthesize("我查一下建置紀錄", language="zh")
     assert seen["voice"] == "zh-CN-YunxiNeural"
 
+    # The same Chinese text under the other language must not switch voices.
+    tts.synthesize("我查一下建置紀錄", language="en")
+    assert seen["voice"] == "en-US-GuyNeural"
+
+    # No language means the adapter's own default, for one-off commands.
     tts.synthesize("I will check the logs")
     assert seen["voice"] == "en-US-GuyNeural"
+
+
+def test_the_adapter_declares_the_padding_it_may_add(mp3):
+    """ADR-0021: the trimmer needs a per-provider budget, not a fixed cut."""
+    tts = EdgeTTS(pad_lead_ms=150, pad_tail_ms=800)
+    assert tts.padding_ms == (150, 800)
+    assert EdgeTTS().padding_ms == (200, 900)
 
 
 def _failing_decoder(message: str) -> subprocess.Popen:

@@ -1,0 +1,21 @@
+# Words whose trailing period does not end a sentence (REQ-VOICE-026).
+# The splitter compares the dotted token before a period, lowercased and
+# without trailing dots: "e.g." -> "e.g", "Dr." -> "dr".
+# Edit this file to add a new abbreviation; no code change is needed.
+
+words = [
+  "e.g",
+  "i.e",
+  "vs",
+  "etc",
+  "dr",
+  "mr",
+  "mrs",
+  "ms",
+  "prof",
+  "fig",
+  "approx",
+  "u.s",
+  "a.m",
+  "p.m",
+]

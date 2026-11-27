@@ -15,7 +15,7 @@ class _FakeTTS:
     def __init__(self) -> None:
         self.spoken: list[tuple[str, int, float]] = []
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+    def synthesize(self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0):
         self.spoken.append((text, speaker, speed))
         return type("Spoken", (), {"samples": [0.0], "sample_rate": 16000, "duration_s": 0.0})()
 

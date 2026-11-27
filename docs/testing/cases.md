@@ -252,7 +252,7 @@
 | T-VOICE-03 | I | 朗讀含程式碼區塊與 URL 的回答 | 以替代句取代，未逐字念 |
 | T-VOICE-04 | S | 三種模式切換 | 核心只收到 `input.text(source=voice)`，無模式分支 |
 | T-VOICE-05 | I | 停用音訊層 | 文字功能全部可用 |
-| T-VOICE-06 | I | 純中文語句 | 明確回覆只支援英文語音，不回答內容 |
+| T-VOICE-06 | I | 純中文語句 | 以中文聲音念出並正常回答（`voice_policy=zh`）；不得回「只支援英文語音」，也不得對著錯的轉錄硬答 |
 | T-VOICE-07 | H | 語音 `ask`，10 s 不答 | deny，並念一句結果 |
 | T-AUD-01 | H | 端到端量測 | 同 T-VOICE-01 |
 | T-AUD-02 | H | 播放中插話 | 300 ms 內停止，切斷點已記 |
@@ -336,6 +336,17 @@
 | T-AUD-88 | U | `numbers_to_words` 邊界：0、0.0、`.5`、`5.`、`1,2,3`、`1,234.567`、`007.5`、999、1000、10^12、10^12−1、10^15、100 位數、百分比小數、全形數字 | 逐項念對且不拋錯；前導零與超過命名尺度的值逐位讀；百分比附 `percent` |
 | T-AUD-89 | U | 數字在行內程式碼與 URL 內 | code/URL 先被替換；兩者的數字不被逐字念出；句子中的一般數字照常念 |
 | T-AUD-90 | U | 5000 位數字（超過 Python 4300 位轉整數上限） | 不呼叫 `int()`，直接逐位讀；`numbers_to_words` 對任何長度都不拋錯（修正後通過） |
+| T-AUD-91 | U | 一個回合有 `ack`、兩句答案、同回合的 `job.report`；假引擎記錄每次收到的 voice | 四次呼叫都拿到同一個 voice；引擎介面沒有「依文字判斷」的路徑 |
+| T-AUD-92 | U | `voice_policy=auto_turn`：一回合第一段是英文 `ack`、答案是中文；另一回合只有 `progress`（`turn_id=None`） | 第一例整回合用英文聲音；`progress` 用 session 預設聲音 |
+| T-AUD-93 | U | 假引擎吐出「200 ms 靜音＋1 s 訊號＋900 ms 靜音」，`padding_ms=(200,900)` | 前後各保留 40 ms guard；總長約 1.08 s；訊號段逐樣本不變 |
+| T-AUD-94 | U | 假引擎整段只吐靜音 | 不寫入播放器、`ledger.record` 未呼叫、`mark_truncated` 一次、`ERR-AUD-008` 警告一次 |
+| T-AUD-95 | U | 兩句待播，假引擎每次合成 300 ms，假 sink 照即時消耗 | 第二句在第一句還在寫入時就開始合成；第一句第一個樣本不晚於單階段版本 |
+| T-AUD-96 | U | 第二句已合成到 `ready`，此時插話成立 | `ready` 的 clip 不播出；插話後才完成的 push 因 epoch 不符被丟棄 |
+| T-AUD-97 | U | 假引擎第一次拋錯、第二次卡住到 `tts_timeout_ms`、第三次正常 | 前兩次各丟該句並 `mark_truncated`；執行緒存活；第三次照常播出 |
+| T-AUD-98 | U | 句子已離開 `speech`、在合成器手上（`speech.empty()` 為真） | `truncated` 不送出；等該句播完才送；之後的插話仍拿得到切點 |
+| T-AUD-99 | U | 假引擎回傳固定波形，兩句背靠背 | 前一句最後非靜音樣本到後一句第一個非靜音樣本的間隔 ≤300 ms |
+| T-AUD-100 | U | `sanitize_for_speech` 的輸出超過 400 字 | 尾段以 `truncated` 回報；`heard_chars` 不越過截斷點 |
+| T-AUD-101 | U | 串流文字切成多段 delta：`版本 1.0 已安裝。`、`e.g. this one.`、以 `- ` 開頭的三行條列、句點剛好是某段 delta 的最後一個字 | `1.0` 與 `e.g.` 不切；每個條列行各成一個切點，不等 `assistant.end`；段尾的句點等下一段 delta 才成立（`assistant.end` 時立即成立） |
 | T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
 | T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
 | T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |
@@ -484,6 +495,7 @@
 | ERR-AUD-005 | T-AUD-16、T-AUD-22 |
 | ERR-AUD-006 | T-AUD-26、T-AUD-29 |
 | ERR-AUD-007 | T-AUD-25 |
+| ERR-AUD-008 | T-AUD-94、T-AUD-97 |
 
 ## 真實對話（LIVE，層 M，需真模型）
 

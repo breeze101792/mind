@@ -25,6 +25,9 @@ ALLOWED_ACTIONS = ("allow", "ask", "deny")
 TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 # `door` is the energy gate over our own echo; see `audio-pipeline.md`.
 BARGE_IN_MODES = ("half-duplex", "aec", "door")
+# ADR-0020: the voice is chosen once per turn; `zh` uses the Chinese voice for
+# everything, `auto_turn` decides from the turn's first non-blank text.
+VOICE_POLICIES = ("zh", "auto_turn")
 BARGE_IN_DEFAULT = "half-duplex"
 BARGE_IN_DOOR = "door"
 
@@ -85,6 +88,10 @@ SECTION_KEYS: dict[str, set[str]] = {
         "edge_voice_zh",
         "edge_rate",
         "edge_pitch",
+        "voice_policy",
+        "tts_timeout_ms",
+        "edge_pad_lead_ms",
+        "edge_pad_tail_ms",
         "trigger",
         "input_device",
         "output_device",
@@ -210,6 +217,10 @@ class AudioConfig:
     edge_voice_zh: str = "zh-CN-YunxiNeural"
     edge_rate: str = "+20%"
     edge_pitch: str = "+0Hz"
+    voice_policy: str = "zh"
+    tts_timeout_ms: int = 15000
+    edge_pad_lead_ms: int = 200
+    edge_pad_tail_ms: int = 900
     trigger: str = "continuous"
     input_device: str = ""
     output_device: str = ""
@@ -582,6 +593,10 @@ def load(path: Path | None = None) -> Config:
         edge_voice_zh=str(audio.get("edge_voice_zh", "zh-CN-YunxiNeural")),
         edge_rate=str(audio.get("edge_rate", "+20%")),
         edge_pitch=str(audio.get("edge_pitch", "+0Hz")),
+        voice_policy=str(audio.get("voice_policy", "zh")),
+        tts_timeout_ms=_int(audio.get("tts_timeout_ms", 15000), "audio.tts_timeout_ms"),
+        edge_pad_lead_ms=_int(audio.get("edge_pad_lead_ms", 200), "audio.edge_pad_lead_ms"),
+        edge_pad_tail_ms=_int(audio.get("edge_pad_tail_ms", 900), "audio.edge_pad_tail_ms"),
         trigger=str(audio.get("trigger", "continuous")),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),
@@ -600,6 +615,30 @@ def load(path: Path | None = None) -> Config:
         "ERR-CFG-004",
         "audio.speech_queue_max",
         "expected >= 1",
+    )
+    _require(
+        audio_cfg.voice_policy in VOICE_POLICIES,
+        "ERR-CFG-004",
+        "audio.voice_policy",
+        ", ".join(VOICE_POLICIES),
+    )
+    _require(
+        audio_cfg.tts_timeout_ms > 0,
+        "ERR-CFG-004",
+        "audio.tts_timeout_ms",
+        "expected > 0",
+    )
+    _require(
+        audio_cfg.edge_pad_lead_ms >= 0,
+        "ERR-CFG-004",
+        "audio.edge_pad_lead_ms",
+        "expected >= 0",
+    )
+    _require(
+        audio_cfg.edge_pad_tail_ms >= 0,
+        "ERR-CFG-004",
+        "audio.edge_pad_tail_ms",
+        "expected >= 0",
     )
 
     reports_cfg = ReportConfig(

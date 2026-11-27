@@ -141,7 +141,7 @@ class FakeTTS:
         self.rate = rate
         self.synthesized: list[str] = []
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+    def synthesize(self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0):
         self.synthesized.append(text)
         samples = _samples(self.seconds, rate=self.rate)
         return SimpleNamespace(samples=samples, sample_rate=self.rate, duration_s=len(samples) / self.rate)
@@ -163,10 +163,10 @@ class StreamingTTS:
         self.raised = False
         self.streamed: list[str] = []
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+    def synthesize(self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0):
         return SimpleNamespace(samples=[0.0], sample_rate=RATE, duration_s=0.0)
 
-    def stream(self, text: str, *, speed: float = 1.0):
+    def stream(self, text: str, *, language: str | None = None, speed: float = 1.0):
         self.streamed.append(text)
         try:
             for index, chunk in enumerate(self.chunks):
@@ -196,10 +196,10 @@ class BlockingTTS:
         self.finished = threading.Event()
         self.release = threading.Event()
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+    def synthesize(self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0):
         return SimpleNamespace(samples=[0.0], sample_rate=RATE, duration_s=0.0)
 
-    def stream(self, text: str, *, speed: float = 1.0):
+    def stream(self, text: str, *, language: str | None = None, speed: float = 1.0):
         try:
             for index, chunk in enumerate(self.chunks):
                 if index and self.hold is not None:
@@ -276,6 +276,7 @@ class SpeakRig:
         interrupt: threading.Event | None = None,
         capture_active: threading.Event | None = None,
         player_hook=None,
+        out=None,
     ) -> None:
         self.players: list[FakePlayer] = []
         self.speech: queue.Queue[SpeechItem] = queue.Queue()
@@ -308,7 +309,7 @@ class SpeakRig:
         tuning = replace(cfg, audio=replace(cfg.audio, playback_margin_ms=margin_ms))
         self.thread = threading.Thread(
             target=_speak_loop,
-            args=(tuning, self.speech, self.stop, self.idle, None),
+            args=(tuning, self.speech, self.stop, self.idle, out),
             kwargs={
                 "reference": reference,
                 "far_active": self.far,
@@ -536,7 +537,7 @@ def test_the_watcher_kills_the_player_while_the_speak_thread_synthesizes(cfg, mo
     in_block = threading.Event()
 
     class PacedTTS(StreamingTTS):
-        def stream(self, text: str, *, speed: float = 1.0):
+        def stream(self, text: str, *, language: str | None = None, speed: float = 1.0):
             self.streamed.append(text)
             try:
                 yield _samples(0.1, rate=PLAY_RATE)
@@ -845,7 +846,7 @@ def test_a_barge_in_during_an_ack_belongs_to_the_narrating_turn(cfg, monkeypatch
     chunk = _samples(0.1, rate=PLAY_RATE)
 
     class AckPacedTTS(StreamingTTS):
-        def stream(self, text: str, *, speed: float = 1.0):
+        def stream(self, text: str, *, language: str | None = None, speed: float = 1.0):
             self.streamed.append(text)
             try:
                 for index, piece in enumerate(self.chunks):
@@ -900,15 +901,14 @@ def test_a_repeated_interrupt_with_nothing_playing_is_inert():
     idle = threading.Event()
     gate = PlaybackGate(threading.Event(), margin_s=0.0)
     interrupt = CountingEvent()
+    stages = app._StageQueues(speech, idle)
 
     def pass_once() -> None:
         interrupt.set()
         _handle_interrupt(
-            stream=[None],
             speaker=None,
             gate=gate,
-            speech=speech,
-            idle=idle,
+            stages=stages,
             interrupt=interrupt,
             ledger=ledger,
             turn_id=None,
@@ -1334,7 +1334,7 @@ def test_a_narration_for_the_cut_turn_is_dropped_and_progress_still_speaks(capsy
 def test_a_sentence_that_breaks_the_sanitizer_does_not_kill_the_thread(cfg, monkeypatch):
     tts = FakeTTS(seconds=0.05)
     rig = _speak(cfg, monkeypatch, tts)
-    original = app.sanitize_for_speech
+    original = app.sanitize_with_truncation
     calls = {"n": 0}
 
     def flaky(text, **kwargs):
@@ -1343,7 +1343,7 @@ def test_a_sentence_that_breaks_the_sanitizer_does_not_kill_the_thread(cfg, monk
             raise IndexError("list index out of range")
         return original(text, **kwargs)
 
-    monkeypatch.setattr(app, "sanitize_for_speech", flaky)
+    monkeypatch.setattr(app, "sanitize_with_truncation", flaky)
     try:
         rig.speech.put(SpeechItem("t1", "first sentence", 14))
         rig.speech.put(SpeechItem("t1", "second sentence", 29))
@@ -1465,14 +1465,14 @@ def test_a_cut_turn_with_no_deltas_is_trusted_from_the_empty_prefix():
 def test_a_sanitizer_failure_after_playback_began_reports_the_hole_once(cfg, monkeypatch):
     tts = FakeTTS(seconds=0.05)
     rig = _speak(cfg, monkeypatch, tts)
-    original = app.sanitize_for_speech
+    original = app.sanitize_with_truncation
 
     def flaky(text, **kwargs):
         if text.startswith("bad"):
             raise ValueError("bad sentence")
         return original(text, **kwargs)
 
-    monkeypatch.setattr(app, "sanitize_for_speech", flaky)
+    monkeypatch.setattr(app, "sanitize_with_truncation", flaky)
     try:
         good = "One sentence."  # 13 characters
         rig.speech.put(SpeechItem("turn-bad", good, 13))
@@ -1506,7 +1506,7 @@ def test_a_sanitizer_failure_for_every_item_still_drains_and_keeps_the_thread(cf
     def always_fails(text, **kwargs):
         raise ValueError("bad sentence")
 
-    monkeypatch.setattr(app, "sanitize_for_speech", always_fails)
+    monkeypatch.setattr(app, "sanitize_with_truncation", always_fails)
     try:
         rig.speech.put(SpeechItem("turn-all-bad", "bad one", 7))
         rig.speech.put(SpeechItem("turn-all-bad", "bad two", 14))

@@ -1,6 +1,6 @@
 # 對話狀態機（權威圖）
 
-狀態：current（ADR-0017、ADR-0018 已納入；第 5 列的 50 ms 競態分支為防禦性、不可達）· 更新：2026-11-27 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
+狀態：current（ADR-0017、ADR-0018 已納入；第 5 列的 50 ms 競態分支為防禦性、不可達；ADR-0019／0020／0021 已納入並實作）· 更新：2026-11-27 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
 
 **維護規則（硬性）**：任何改動這一組狀態機、判定條件，或第 8 節的常數，必須在**同一個變更**裡更新這份文件；只改程式不改這張圖，視為未完成。`docs/README.md` 的索引列要在同一次變更裡一起改。
 
@@ -15,7 +15,8 @@ flowchart LR
   subgraph AUDIO["mind-audio session（獨立行程）"]
     CAP["capture thread<br/>唯一寫 socket"]
     READ["reader thread<br/>事件 → 顯示 / 待播佇列"]
-    SPEAK["speak thread<br/>TTS → aplay"]
+    SYN["synth thread（ADR-0019）<br/>sanitize → TTS → 修剪"]
+    SPEAK["play thread<br/>aplay 寫入 + 時間軸"]
     WATCH["watchdog thread<br/>開麥 / 靜音"]
   end
   subgraph DAEMON["mind daemon（獨立行程）"]
@@ -28,10 +29,14 @@ flowchart LR
   MCP[("MCP servers")]
   CAP -->|input.text · input.state<br/>turn.cancel · speech.report| CONN
   PUMP -->|turn.start/end · assistant.delta/end<br/>narration · job.report| READ
+  READ -->|SpeechItem| SYN
+  SYN -->|Clip| SPEAK
   WORK --> LLM
   WORK --> MCP
   NARR --> PUMP
 ```
+
+`synth` 執行緒與 `ready` 佇列是 ADR-0019：`reader` 交句子給 `synth`，`synth` 交 clip 給 `play`。三條執行緒都在 `_session()` 建立。
 
 四個執行緒共享的狀態（都在 `_session()` 建立）：
 
@@ -41,7 +46,8 @@ flowchart LR
 | `interrupt` | 立刻切掉目前答案 | `_commit_barge_in()`；只有 `_handle_interrupt()` 清除 |
 | `pause` | 試探性插話，播放器停止寫入 | 仲裁器決策 |
 | `capture_active` | 一個語句正在進行 | 擷取執行緒（`input.state` 的邊緣） |
-| `idle` | 沒有待播句子 | 播放側 |
+| `idle` | 沒有待播句子（ADR-0019 之後＝`speech` 空、`ready` 空、合成器手上無項目） | 播放側（`_StageQueues`） |
+| `epoch`（ADR-0019） | 插話成立時遞增；合成與播放各比對一次，擋掉清佇列之後才 push 的 clip | `_handle_interrupt()` |
 | `ledger` | 每回合已播到哪裡（`speech.report` 的來源） | 播放側寫、擷取側送 |
 | `arbiter` | 插話仲裁 | 擷取執行緒 |
 | `cut_turn`（ADR-0017，未實作） | 插話成立後要靜音的回合；`active_turn` 的值 | 擷取執行緒寫、reader 讀 |
@@ -175,31 +181,41 @@ stateDiagram-v2
 - **切斷後只抑制輸出，不抑制記帳**（第 10～12、21 列）：`shown`、`pending`、`consumed`、`first_delta` 照常更新與重設，`assistant.end` 的 prefix 檢查與 `ledger.resolve()` 照做，否則 `take_ready()` 會因 `trusted is False` 丟掉切點回報（REQ-VOICE-002）。成員是 `active_turn`（被取消的回合），不是正在播的 `playing_turn`；`turn_id` 為 `None` 時（沒有生成中的回合）沒有遲到事件可擋。
 - **測試台已補齊**：`ScriptedConnection` 可在中途推送事件（第 10～14、21 列），`PlaybackGate` 可注入時間（第 5 列）。五個 reader 級測試在移除修正後會失敗，確認不是空斷言。
 
-## 4. 播放執行緒
+## 4. 播放：合成與寫入是兩個階段（ADR-0019）
 
 ```mermaid
 flowchart TD
-  GET["speech.get（50 ms）"] --> TO{"取到句子？"}
-  TO -->|否且 interrupt| INT["_handle_interrupt()"]
-  TO -->|否| GET
-  TO -->|是| CAN{"interrupt？"}
-  CAN -->|是| INT
-  CAN -->|否| IDLE["idle.clear()"]
-  IDLE --> CAP{"使用者在講話？"}
-  CAP -->|是| WAIT["等你講完<br/>每 50 ms 檢查"]
-  WAIT --> WC{"放開 / interrupt / >120 s"}
-  WC -->|interrupt| DROP["stop_playback()<br/>丟掉手上這句"]
-  WC -->|超過 120 s| WARN["警告一次，照播"]
-  WC -->|放開| BEGIN
-  CAP -->|否| BEGIN["ledger.begin()"]
-  WARN --> BEGIN
-  BEGIN --> TTS["TTS 串流 → gate.mark<br/>→ aplay 20 ms 切片"]
-  TTS --> END{"播完？"}
-  END -->|是| REC["ledger.record（切點）"]
-  END -->|被切| INT
+  subgraph SYN["synth thread"]
+    GET["speech.get（50 ms）"] --> TO{"取到句子？"}
+    TO -->|否且 interrupt| INT
+    TO -->|否| GET
+    TO -->|是| CAN{"interrupt？"}
+    CAN -->|是| INT
+    CAN -->|否| IDLE["idle.clear()"]
+    IDLE --> CAP{"使用者在講話？"}
+    CAP -->|是| WAIT["等你講完<br/>每 50 ms 檢查"]
+    WAIT --> WC{"放開 / interrupt / >120 s"}
+    WC -->|interrupt| DROP["丟掉手上這句<br/>（播放側處理 interrupt）"]
+    WC -->|超過 120 s| WARN["警告一次，照合成"]
+    WC -->|放開| SAN["sanitize → TTS 串流 → 修剪"]
+    CAP -->|否| SAN
+    WARN --> SAN
+    SAN --> PUSH["push Clip<br/>（epoch 不符即丟）"]
+  end
+  subgraph PLAY["play thread"]
+    TAKE["ready.get"] --> EP{"epoch 相符？"}
+    EP -->|否| TAKE
+    EP -->|是| CH["逐 chunk：reference.push<br/>→ gate.mark → 20 ms 切片寫入"]
+    CH --> REC["ledger.record（切點）"]
+    CH -->|被切| INT
+  end
+  PUSH --> TAKE
 ```
 
-- `_handle_interrupt()` 是唯一清除 `interrupt` 的地方：abort player → `gate.release()` → 清參考 → 清佇列 → `idle.set()` → 記切點（`speech.report{reason=barge_in}`）→ 清旗標 → 關 TTS 產生器（另開執行緒）。
+- `_handle_interrupt()` 是唯一清除 `interrupt` 的地方：`epoch += 1` → abort player → `gate.release()` → 清參考 → 清 `speech` 與 `ready` → `idle.set()` → 記切點（`speech.report{reason=barge_in}`）→ 清旗標。TTS 產生器由合成執行緒自己關閉：它擁有那個產生器，跨執行緒關閉會拋 `generator already executing`。
+- 合成器不讀 `pause`（暫停只停寫入，不停合成），也不得拋例外（`ERR-AUD-008`）；每次合成有 `tts_timeout_ms` 截止時間。
+- `gate.mark`、`reference.push`、`ledger.record`、`players.open` **只在 play thread**：參考時間軸要落後一個「已寫入」的樣本，提前就是讓 AEC 判錯幀。
+- `ledger.begin(turn_id)` 也在 play thread，取到 clip 之後：`begin()` 會清掉上一個回合的殘留切點（`app.py:1112`），提前到合成側等於在上一回合的尾巴還在響時就把它刪掉。
 - 開麥時刻 = 播放時間軸終點 + `playback_margin_ms`；`gate.tick()` 只在該邊緣回一次 `true`，並在沒有活動回合、沒有待播句子時印 `listening - your turn`。
 - 被扣住的句子是區域變數，插話時 `_handle_interrupt()` 清不到它，所以等待迴圈自己丟棄它。
 
@@ -260,6 +276,9 @@ sequenceDiagram
 | 暫停後何時改用 vad | `audio/app.py` `_session()`（`pause.is_set()`） |
 | 丟棄辨識結果 | `audio/app.py` `_session()`（`decision == "resume"` → `pipeline.discard()`） |
 | 開始播一句之前等不等 | `audio/app.py` `_speak_loop()`（取句後、合成前） |
+| 一句用哪個聲音（ADR-0020） | `audio/app.py` `_read_events()` 的 `language_for()`（每回合一次，含 `ack`；`progress` 用 session 預設） |
+| 頭尾靜音剪多少（ADR-0021） | `audio/trim.py`＋各引擎的 `padding_ms`；套在合成階段，順序在 `reference.push` 之前 |
+| 合成與播放的交界（ADR-0019） | `audio/app.py` `_StageQueues`、`Clip`、`_synth_loop()`、`_synth_worker()` |
 | 切斷點與回報 | `audio/app.py` `PlaybackLedger`、`_handle_interrupt()`、`_emit_reports()` |
 | 你正在講話的訊號 | `audio/app.py` `_sync_capture_state()` → `daemon/server.py` `_dispatch` → `agent.note_input_state()` |
 | 收養批次 | `core/agent.py` `handle_input()` |
@@ -281,6 +300,9 @@ sequenceDiagram
 | pre-roll／tail | 500／600 ms | `mind.toml` | 定稿時前後補的樣本 |
 | 播放 margin | 200 ms | `mind.toml` `audio.playback_margin_ms` | 開麥時刻 |
 | watchdog／取句週期 | 50 ms | `app.py` | 開麥、插話、播放閘門的反應粒度 |
+| `ready` 深度（ADR-0019） | 1 | `app.py` `READY_DEPTH` | 合成超前的上限；滿了是反壓，不是截斷 |
+| 合成截止（ADR-0019） | 15000 ms | `mind.toml` `audio.tts_timeout_ms` | 卡住的 TTS 不得讓播放無聲停住 |
+| 靜音門檻／餘裕（ADR-0021） | 0.001（約 −60 dBFS）／40 ms | `audio/trim.py` `TRIM_SILENCE_RMS`、`TRIM_GUARD_MS` | 只剪真正的靜音，不切起音 |
 | 播放閘門上限 | 120 s | `app.py` `CAPTURE_HOLD_MAX_S` | 擷取狀態卡住時的防呆 |
 | 報告合併／等待上限 | 1500／60000 ms | `mind.toml` `narration.report_coalesce_ms`、`report_hold_max_ms` | 報告要不要併入下一句 |
 

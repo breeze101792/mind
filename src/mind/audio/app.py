@@ -25,7 +25,9 @@ from .aec import DoorGate, EchoCanceller, EchoGate, ReferenceBuffer, apply_to_ch
 from .devices import Speaker, microphone_frames, play, wav_frames
 from .display import terminal
 from .pipeline import Utterance, VoicePipeline
-from .sanitize import sanitize_for_speech
+from .sanitize import sanitize_with_truncation
+from .split import sentence_end
+from .trim import NO_PADDING, SilenceTrimmer
 from .supervisor import ManagedEngine, Supervisor
 from .tts_edge import CONVERT_RATE
 from .vad import EnergyVad
@@ -152,7 +154,9 @@ def _asr(cfg):
 def _say(cfg, args) -> int:
     from .wavfile import duration_s, write_wav
 
-    spoken = _tts(cfg).synthesize(args.text, speed=args.speed)
+    spoken = _tts(cfg).synthesize(
+        args.text, language=_language_for(cfg.audio.voice_policy, args.text), speed=args.speed
+    )
     write_wav(args.out, spoken.samples, spoken.sample_rate)
     print(
         f"wrote {args.out} · {duration_s(spoken.samples, spoken.sample_rate):.2f}s "
@@ -246,7 +250,12 @@ def _compare(cfg, out: Path, engine_list: str) -> int:
         for number, sentence in enumerate(COMPARE_SENTENCES, start=1):
             started = time.monotonic()
             try:
-                spoken = engine.synthesize(sentence, speaker=cfg.audio.tts_speaker, speed=cfg.audio.tts_speed)
+                spoken = engine.synthesize(
+                    sentence,
+                    language=_language_for(cfg.audio.voice_policy, sentence),
+                    speaker=cfg.audio.tts_speaker,
+                    speed=cfg.audio.tts_speed,
+                )
             except Exception as exc:
                 print(f"{name} {number}: failed ({exc})", file=sys.stderr)
                 continue
@@ -281,7 +290,13 @@ def _calibrate(cfg, *, yes: bool, dry_run: bool, steps: list[str]) -> int:
         if step == cal.STEP_NOISE:
             result = cal.measure_noise()
         elif step == cal.STEP_ECHO:
-            result = cal.measure_echo(cal.build_stimulus(_tts(cfg), out_dir))
+            result = cal.measure_echo(
+                cal.build_stimulus(
+                    _tts(cfg),
+                    out_dir,
+                    language=_language_for(cfg.audio.voice_policy, cal.STIMULUS_SENTENCE),
+                )
+            )
         else:
             result = cal.measure_buffer(
                 lambda: Speaker(cal.PLAYBACK_RATE, device=cfg.audio.output_device)
@@ -446,7 +461,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     idle.set()
     reader = threading.Thread(
         target=_read_events,
-        args=(connection, speech, stop, finished, ledger, active_turn, cut_turn),
+        args=(connection, speech, stop, finished, ledger, active_turn, cut_turn, cfg.audio.voice_policy),
         daemon=True,
     )
     reader.start()
@@ -809,6 +824,15 @@ BARGE_IN_SPEECH_MS = 200
 BARGE_IN_COMMIT_MS = 500
 BARGE_IN_GRACE_MS = 1500
 SPEECH_GET_TIMEOUT_S = 0.05
+# ADR-0019: one ready clip, two chunks inside it. A full clip queue is
+# backpressure, never truncation; a full ready queue is how far synthesis
+# may run ahead of playback.
+READY_DEPTH = 1
+CHUNK_QUEUE_DEPTH = 2
+# ADR-0020: narration with no turn (`progress`) and `voice_policy=zh`.
+DEFAULT_LANGUAGE = "zh"
+VOICE_POLICY_ZH = "zh"
+VOICE_POLICY_AUTO = "auto_turn"
 WATCHDOG_TICK_S = 0.05
 DRAIN_TIMEOUT_S = 90.0
 DRAIN_POLL_S = 0.1
@@ -827,6 +851,7 @@ TRACKED_TURNS_MAX = 16
 SOCKET_ID = "audio"
 ERR_AUD_003 = "ERR-AUD-003"
 ERR_AUD_007 = "ERR-AUD-007"
+ERR_AUD_008 = "ERR-AUD-008"
 DEBUG = bool(os.environ.get("MIND_AUDIO_DEBUG"))
 CUE_STARTING = "starting voice engine..."
 CUE_READY = "listening - talk now (Ctrl-C to quit)"
@@ -1042,11 +1067,14 @@ class SpeechItem:
     `cum_chars` is the count at the end of this item, or None for narration,
     which is not part of any `display_text` and never advances the cut point.
     `turn_id` still names the owning turn: a cut during narration belongs to it.
+    `language` is resolved once per turn (ADR-0020); None lets the engine use
+    its default, which is only right for one-off commands such as `say`.
     """
 
     turn_id: str | None
     text: str
     cum_chars: int | None
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1125,17 +1153,21 @@ class PlaybackLedger:
                 self._turns[turn_id] = state
             self._turn(turn_id)
 
-    def mark_truncated(self, item: SpeechItem) -> None:
-        """This item was dropped by the queue cap: playback has a hole here.
+    def mark_truncated(self, item: SpeechItem, *, heard_chars: int | None = None) -> None:
+        """This item was not spoken in full: playback has a hole here.
 
-        The clamp is where the dropped sentence would have *started*, not where
-        it would have ended: reporting its end would claim the user heard the
-        sentence nobody spoke.
+        The clamp is where the unheard part starts. For a dropped sentence that
+        is its start, not its end: reporting the end would claim the user heard
+        what nobody spoke. A sentence cut by the length cap passes the number of
+        characters that were actually spoken, so the part before the cut still
+        counts as heard (REQ-VOICE-019).
         """
         if not item.turn_id:
             return
         if item.cum_chars is not None:
             start = max(0, item.cum_chars - len(item.text))
+            if heard_chars is not None:
+                start = min(item.cum_chars, max(start, heard_chars))
             with self._lock:
                 state = self._turn(item.turn_id)
                 state.first_dropped = start if state.first_dropped is None else min(state.first_dropped, start)
@@ -1297,18 +1329,11 @@ class PlaybackLedger:
             self._pending = [report for report in self._pending if report.turn_id != oldest]
 
 
-def _sentence_end(text: str) -> int | None:
-    """Split at sentence ends only, never at commas.
-
-    Every fragment costs a fresh synthesis round trip, and the first packet of
-    each takes about a second; splitting a sentence at its commas would add
-    more waiting than it removes. Speech starts when the first sentence is
-    complete.
-    """
-    for index, char in enumerate(text):
-        if char in "。！？.!?\n":
-            return index
-    return None
+def _language_for(policy: str, text: str) -> str:
+    """ADR-0020: the turn's language, decided from its first non-blank text."""
+    if policy == VOICE_POLICY_ZH:
+        return "zh"
+    return "zh" if any("\u4e00" <= char <= "\u9fff" for char in text) else "en"
 
 
 def _read_events(
@@ -1319,6 +1344,7 @@ def _read_events(
     ledger: PlaybackLedger,
     active_turn: list[str | None] | None = None,
     cut_turn: list[str | None] | None = None,
+    policy: str = DEFAULT_LANGUAGE,
 ) -> None:
     buffer = b""
     turn_id: str | None = None
@@ -1327,6 +1353,22 @@ def _read_events(
     shown = ""
     first_delta = False
     warned_truncation = False
+    turn_languages: dict[str, str] = {}
+
+    def language_for(named_turn: str | None, text: str) -> str:
+        """One voice per turn, chosen by the first non-blank text (ADR-0020)."""
+        if policy != VOICE_POLICY_AUTO or not named_turn:
+            return DEFAULT_LANGUAGE
+        known = turn_languages.get(named_turn)
+        if known is not None:
+            return known
+        if not text.strip():
+            return DEFAULT_LANGUAGE
+        chosen = _language_for(policy, text)
+        turn_languages[named_turn] = chosen
+        while len(turn_languages) > TRACKED_TURNS_MAX:
+            turn_languages.pop(next(iter(turn_languages)))
+        return chosen
 
     def muted(turn: str | None) -> bool:
         return bool(cut_turn and cut_turn[0] and turn == cut_turn[0])
@@ -1348,6 +1390,19 @@ def _read_events(
             if not warned_truncation:
                 _warn(f"speech queue is full ({speech.maxsize} sentences): dropping new sentences")
                 warned_truncation = True
+
+    def flush_pending(named_turn: str | None) -> None:
+        """Speak what is left of the answer; the turn is over, so a period ends it."""
+        nonlocal pending, consumed, first_delta
+        rest, pending, first_delta = pending, "", False
+        while (boundary := sentence_end(rest, final=True)) is not None:
+            piece, rest = rest[: boundary + 1], rest[boundary + 1 :]
+            consumed += len(piece)
+            if piece.strip():
+                enqueue(SpeechItem(named_turn, piece, consumed, language_for(named_turn, piece)))
+        if rest.strip():
+            consumed += len(rest)
+            enqueue(SpeechItem(named_turn, rest, consumed, language_for(named_turn, rest)))
 
     while not stop.is_set():
         try:
@@ -1374,6 +1429,12 @@ def _read_events(
                 if active_turn is not None:
                     active_turn[0] = turn_id
             elif kind == "turn.end":
+                # A turn can end without `assistant.end` (a cancelled or
+                # suspended answer). The deferred tail must not be lost: this is
+                # the last chance to speak it.
+                if pending.strip() and not muted(event.get("turn_id") or turn_id):
+                    terminal.end(pending)
+                flush_pending(event.get("turn_id") or turn_id)
                 if cut_turn is not None and event.get("turn_id") == cut_turn[0]:
                     cut_turn[0] = None
                 if active_turn is not None:
@@ -1388,7 +1449,7 @@ def _read_events(
                     if event.get("speakable", False):
                         # Narration is not part of any display_text: it never
                         # advances the cut point, so it carries no count.
-                        enqueue(SpeechItem(event.get("turn_id"), text, None))
+                        enqueue(SpeechItem(event.get("turn_id"), text, None, language_for(event.get("turn_id"), text)))
             elif kind == "assistant.delta":
                 # Speak sentence by sentence while the model is still writing:
                 # waiting for the full answer is what made a reply feel slow.
@@ -1402,28 +1463,28 @@ def _read_events(
                     terminal.chunk(text)
                 shown += text
                 pending += text
-                while (boundary := _sentence_end(pending)) is not None:
+                while (boundary := sentence_end(pending)) is not None:
                     sentence, pending = pending[: boundary + 1], pending[boundary + 1 :]
                     consumed += len(sentence)
                     if sentence.strip() and not muted(delta_turn):
-                        enqueue(SpeechItem(delta_turn, sentence, consumed))
+                        enqueue(SpeechItem(delta_turn, sentence, consumed, language_for(delta_turn, sentence)))
             elif kind == "assistant.end":
                 # The report turn prints its text through job.report instead, so
                 # the answer is not shown twice.
                 had_line = first_delta
-                rest, pending, first_delta = pending, "", False
-                consumed += len(rest)
                 ended_turn = event.get("turn_id") or turn_id
                 if not muted(ended_turn):
-                    if rest.strip():
-                        terminal.end(rest)
-                        enqueue(SpeechItem(ended_turn, rest, consumed))
-                    elif not rest:
+                    if pending.strip():
+                        terminal.end(pending)
+                    elif not pending:
                         terminal.end()
-                elif had_line:
-                    # The answer line is open; close it without printing the tail
-                    # that the user never heard.
-                    terminal.end()
+                    flush_pending(ended_turn)
+                else:
+                    pending, first_delta = "", False
+                    if had_line:
+                        # The answer line is open; close it without printing the
+                        # tail that the user never heard.
+                        terminal.end()
                 display_text = event.get("display_text") or ""
                 if not ended_turn:
                     continue
@@ -1441,7 +1502,8 @@ def _read_events(
                     terminal.line(f"mind › {text}")
                     # A report turn's text arrives only here, in one piece, and
                     # it is that turn's whole display_text.
-                    enqueue(SpeechItem(event.get("turn_id") or turn_id, text, len(text)))
+                    report_turn = event.get("turn_id") or turn_id
+                    enqueue(SpeechItem(report_turn, text, len(text), language_for(report_turn, text)))
 
 
 def _close_stream(stream: list[Iterator[list[float]] | None]) -> None:
@@ -1585,11 +1647,9 @@ def _write(
 
 def _handle_interrupt(
     *,
-    stream: list[Iterator[list[float]] | None],
     speaker: Speaker | None,
     gate: PlaybackGate | None,
-    speech: "queue.Queue[SpeechItem]",
-    idle: threading.Event,
+    stages: "_StageQueues",
     interrupt: threading.Event,
     ledger: PlaybackLedger,
     reference: ReferenceBuffer | None = None,
@@ -1600,19 +1660,23 @@ def _handle_interrupt(
 ) -> None:
     """Stop playback now. The only place that clears `interrupt`.
 
-    The order is load-bearing. Killing `aplay` is what silences the room, so it
-    comes first; the gate, the queue and `idle` follow, because they are what
-    reopens the microphone and tells the user it is their turn; the report
-    comes next, while the cut point is still the current one. Only then is the
-    flag cleared, and only then is the generator closed — and off this thread,
-    because `tts_edge.stream` can spend twelve seconds in teardown. A path that
-    clears the flag anywhere else loses the evidence and the cut point never
-    reaches the core.
+    The order is load-bearing. The epoch moves first: queue clearing has a race
+    (the synthesizer can push the clip in its hand just after the clear), and
+    the epoch is what makes "anything synthesized from now on" stale. Killing
+    `aplay` is what silences the room, so it comes next; the gate, the queues
+    and `idle` follow, because they are what reopens the microphone and tells
+    the user it is their turn; the report comes next, while the cut point is
+    still the current one. Only then is the flag cleared.
+
+    The TTS generator is not closed here: it belongs to the synthesizer thread
+    now, and closing a generator another thread is iterating raises. That thread
+    sees `interrupt` and the epoch, and closes it in its own thread.
 
     `speaker` is whatever `_SpeakerSlot.take()` returned, so None means the mute
     watchdog already killed it: there is nothing left to abort.
     """
     audio_cut = muted_mid_clip or (gate is not None and gate.active)
+    stages.commit()
     if speaker is not None:
         try:
             speaker.abort()
@@ -1625,12 +1689,7 @@ def _handle_interrupt(
     # Playback is over here too, so the canceller must not carry the cut clip's
     # tail into the next answer.
     _idle_canceller(aec)
-    while True:
-        try:
-            speech.get_nowait()
-        except queue.Empty:
-            break
-    idle.set()
+    stages.drain()
     if audio_cut and turn_id:
         # What the user actually heard is settled here; the capture thread,
         # which owns the socket, sends it on its next frame.
@@ -1640,7 +1699,459 @@ def _handle_interrupt(
         # would never start writing.
         pause.clear()
     interrupt.clear()
-    _close_stream_async(stream)
+
+
+@dataclass
+class Clip:
+    """One item being synthesized: a header plus the chunks as they arrive.
+
+    The header is immutable. The chunks are what lets playback start on the
+    first one instead of waiting for the whole sentence, while the trimmer still
+    gets to see the end of the stream before it releases the tail.
+    """
+
+    item: SpeechItem
+    text: str
+    rate: int
+    epoch: int
+    chunks: "queue.Queue[list[float] | None]"
+    aborted: threading.Event = field(default_factory=threading.Event)
+    done: threading.Event = field(default_factory=threading.Event)
+    produced: int = 0
+    failed: bool = False
+    last_progress: float = 0.0
+
+
+class _StageQueues:
+    """The two queues and the one fact two threads share: what is still owed.
+
+    `idle` used to mean "the speech queue is empty". With synthesis and playback
+    in separate threads that is no longer the same thing as "this answer is
+    done": an item can sit in the synthesizer's hand with both queues empty, and
+    a `truncated` report sent then costs the turn its cut point. The debt below
+    is counted per epoch, so a barge-in can forget everything at once and a
+    stale `finish()` from a cut clip cannot decrement a newer item.
+    """
+
+    def __init__(self, speech: "queue.Queue[SpeechItem]", idle: threading.Event) -> None:
+        self.speech = speech
+        self.ready: "queue.Queue[Clip]" = queue.Queue(maxsize=READY_DEPTH)
+        self.idle = idle
+        self._lock = threading.Lock()
+        self._owed: dict[int, int] = {}
+        self._epoch = 0
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    def commit(self) -> None:
+        """A barge-in: anything synthesized from now on belongs to a dead turn."""
+        with self._lock:
+            self._epoch += 1
+
+    def take(self, timeout: float) -> tuple[SpeechItem, int]:
+        """Pop one sentence and count it owed in the same breath.
+
+        Counting after a bare `get()` left a window where the player could see
+        `owed == 0` with both queues empty and set `idle` while the synthesizer
+        was already holding the item. Raises `queue.Empty` like `Queue.get`.
+        """
+        with self._lock:
+            try:
+                item = self.speech.get_nowait()
+            except queue.Empty:
+                item = None
+            if item is not None:
+                self._owed[self._epoch] = self._owed.get(self._epoch, 0) + 1
+                self.idle.clear()
+                return item, self._epoch
+        item = self.speech.get(timeout=timeout)
+        # Stamped at dequeue, not at enqueue: `drain()` empties the queue, so an
+        # item still here belongs to the epoch it is read in. The one window
+        # where a pre-cut item survives `drain()` is inside `_handle_interrupt()`
+        # between `commit()` and `drain()`; `interrupt` is still set throughout,
+        # and the caller drops whatever comes out of `take()` while it is.
+        with self._lock:
+            key = self._epoch
+            self._owed[key] = self._owed.get(key, 0) + 1
+            self.idle.clear()
+            return item, key
+
+    def finish(self, epoch: int | None = None) -> None:
+        """One owed item is done, played or dropped. Unknown epochs are ignored."""
+        with self._lock:
+            key = self._epoch if epoch is None else epoch
+            if key in self._owed:
+                self._owed[key] -= 1
+                if self._owed[key] <= 0:
+                    del self._owed[key]
+            owed = sum(self._owed.values())
+            if owed == 0 and self.speech.empty() and self.ready.empty():
+                # Inside the lock: a `take()` that ran between the decision and
+                # the set() would leave the flag true with an item on the way.
+                self.idle.set()
+
+    def drain(self) -> None:
+        """Interrupt: nothing is owed any more; the epoch already moved.
+
+        Both queues are emptied and the debt is forgotten with them. The
+        synthesizer may still hold an item and the player a clip; their later
+        `finish()` calls name an older epoch and change nothing.
+        """
+        while True:
+            try:
+                clip = self.ready.get_nowait()
+            except queue.Empty:
+                break
+            # Nobody will read its chunks now; tell the worker to stop.
+            clip.aborted.set()
+        while True:
+            try:
+                self.speech.get_nowait()
+            except queue.Empty:
+                break
+        with self._lock:
+            self._owed.clear()
+            self.idle.set()
+
+
+def _put_chunk(
+    clip: Clip,
+    samples: list[float],
+    *,
+    stages: _StageQueues,
+    stop: threading.Event,
+    interrupt: threading.Event,
+) -> bool:
+    """Hand one chunk to the player; False means the clip is stale or stopping."""
+    while not stop.is_set() and not clip.aborted.is_set():
+        if interrupt.is_set() or stages.epoch != clip.epoch:
+            return False
+        try:
+            clip.chunks.put(samples, timeout=SPEECH_GET_TIMEOUT_S)
+            clip.produced += len(samples)
+            clip.last_progress = time.monotonic()
+            return True
+        except queue.Full:
+            # The player is behind, not the service: holding a chunk counts as
+            # progress, or a paused player would look like a stalled engine.
+            clip.last_progress = time.monotonic()
+            continue
+    return False
+
+
+def _close_own_stream(
+    slot: list[Iterator[list[float]] | None],
+    clip: Clip,
+    interrupt: threading.Event,
+    stages: _StageQueues,
+) -> None:
+    """Close the generator in the thread that owns it, or hand it off.
+
+    `tts_edge` must not be closed from another thread while it is iterating,
+    and its teardown can take twelve seconds. A cut clip's generator is handed
+    to its own thread so the next sentence never waits for it.
+    """
+    if slot[0] is None:
+        return
+    if clip.aborted.is_set() or interrupt.is_set() or stages.epoch != clip.epoch:
+        _close_stream_async(slot)
+        return
+    try:
+        slot[0].close()
+        slot[0] = None
+    except BaseException as exc:  # noqa: BLE001 - a teardown must not escape its thread
+        _warn(f"closing the tts stream raised {type(exc).__name__}: {exc}")
+        _close_stream_async(slot)
+
+
+def _trim_into(
+    clip: Clip,
+    trimmer: SilenceTrimmer,
+    chunks,
+    *,
+    stages: _StageQueues,
+    stop: threading.Event,
+    interrupt: threading.Event,
+) -> None:
+    for chunk in chunks:
+        if clip.aborted.is_set() or interrupt.is_set() or stages.epoch != clip.epoch:
+            return
+        trimmed = trimmer.feed(chunk)
+        if trimmed and not _put_chunk(clip, trimmed, stages=stages, stop=stop, interrupt=interrupt):
+            return
+
+
+def _put_end_marker(
+    clip: Clip,
+    stop: threading.Event,
+    interrupt: threading.Event,
+    stages: _StageQueues,
+) -> None:
+    """The end marker must not be lost to a full queue, or the player waits forever.
+
+    The queue is full exactly when the player is behind, which is also when the
+    stream ends; a single `put` with a timeout would drop the marker and leave
+    the player looping on an empty queue with nothing to tell it the clip is
+    over. A stale clip has nobody to tell: it is abandoned instead of waiting
+    for a reader that `drain()` already threw away.
+    """
+    while not stop.is_set() and not clip.aborted.is_set():
+        if interrupt.is_set() or stages.epoch != clip.epoch:
+            clip.aborted.set()
+            return
+        try:
+            clip.chunks.put(None, timeout=SPEECH_GET_TIMEOUT_S)
+            return
+        except queue.Full:
+            continue
+
+
+def _finish_clip(
+    clip: Clip,
+    trimmer: SilenceTrimmer,
+    ledger: PlaybackLedger,
+    *,
+    stages: _StageQueues,
+    stop: threading.Event,
+    interrupt: threading.Event,
+) -> None:
+    tail = trimmer.finish()
+    if tail:
+        _put_chunk(clip, tail, stages=stages, stop=stop, interrupt=interrupt)
+    if clip.produced == 0 and not clip.aborted.is_set():
+        # All silence, or a failed synthesis: the item was never spoken.
+        ledger.mark_truncated(clip.item)
+        if not clip.failed:
+            clip.failed = True
+            _warn(f"{ERR_AUD_008} nothing speakable in {len(clip.text)} characters")
+    _put_end_marker(clip, stop, interrupt, stages)
+    clip.done.set()
+
+
+def _synth_worker(
+    cfg,
+    tts,
+    clip: Clip,
+    stages: _StageQueues,
+    ledger: PlaybackLedger,
+    stop: threading.Event,
+    interrupt: threading.Event,
+) -> None:
+    """Stream one item into its clip. The supervisor owns the deadline."""
+    lead_ms, tail_ms = getattr(tts, "padding_ms", NO_PADDING)
+    trimmer = SilenceTrimmer(rate=clip.rate, lead_ms=lead_ms, tail_ms=tail_ms)
+    slot: list[Iterator[list[float]] | None] = [None]
+    try:
+        slot[0] = tts.stream(clip.text, language=clip.item.language, speed=cfg.audio.tts_speed)
+        _trim_into(clip, trimmer, slot[0], stages=stages, stop=stop, interrupt=interrupt)
+        if not clip.aborted.is_set() and not interrupt.is_set() and stages.epoch == clip.epoch:
+            _finish_clip(clip, trimmer, ledger, stages=stages, stop=stop, interrupt=interrupt)
+            return
+    except Exception as exc:  # noqa: BLE001 - one bad sentence must not end the voice
+        clip.failed = True
+        # Even a partial clip is a hole: the sentence was not spoken in full,
+        # so the model must not be told it was.
+        ledger.mark_truncated(clip.item)
+        _warn(f"{ERR_AUD_008} synthesis failed: {type(exc).__name__}: {exc}")
+    finally:
+        _close_own_stream(slot, clip, interrupt, stages)
+    # A cut clip still needs its end marker, or the player waits forever.
+    _put_end_marker(clip, stop, interrupt, stages)
+    clip.done.set()
+
+
+def _offer_clip(
+    stages: _StageQueues,
+    clip: Clip,
+    *,
+    stop: threading.Event,
+    interrupt: threading.Event,
+) -> bool:
+    while not stop.is_set():
+        if interrupt.is_set() or stages.epoch != clip.epoch:
+            return False
+        try:
+            stages.ready.put(clip, timeout=SPEECH_GET_TIMEOUT_S)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def _hold_while_capturing(
+    capture_active: threading.Event | None,
+    interrupt: threading.Event,
+    stop: threading.Event,
+    warned: list[bool],
+) -> bool:
+    """ADR-0015: do not start a sentence while the user is speaking.
+
+    Returns False when the hold was abandoned because of an interrupt or stop.
+    `warned` is the session's one-shot flag: a stuck capture state is warned
+    about once, and the next hold starts its own clock without warning again.
+    """
+    if capture_active is None or not capture_active.is_set():
+        warned[0] = False
+        return True
+    held_at = time.monotonic()
+    while capture_active.is_set() and not interrupt.is_set() and not stop.is_set():
+        if time.monotonic() - held_at >= CAPTURE_HOLD_MAX_S:
+            # The capture side may have lost the edge. Silence is the cheaper
+            # failure here only up to a point, so speak anyway.
+            if not warned[0]:
+                _warn(f"still capturing after {CAPTURE_HOLD_MAX_S:.0f}s; speaking anyway")
+                warned[0] = True
+            return True
+        time.sleep(WATCHDOG_TICK_S)
+    if not capture_active.is_set():
+        # Recovered: a later stuck episode deserves its own warning.
+        warned[0] = False
+    return not interrupt.is_set() and not stop.is_set()
+
+
+def _synthesize_whole(
+    cfg,
+    tts,
+    item: SpeechItem,
+    speakable: str,
+    epoch: int,
+    stages: _StageQueues,
+    ledger: PlaybackLedger,
+    stop: threading.Event,
+    interrupt: threading.Event,
+) -> bool:
+    """Non-streaming engines: the clip's rate is only known after the call."""
+    try:
+        spoken = tts.synthesize(
+            speakable,
+            language=item.language,
+            speaker=cfg.audio.tts_speaker,
+            speed=cfg.audio.tts_speed,
+        )
+    except Exception as exc:  # noqa: BLE001 - one bad sentence must not end the voice
+        _warn(f"{ERR_AUD_008} synthesis failed: {type(exc).__name__}: {exc}")
+        ledger.mark_truncated(item)
+        stages.finish(epoch)
+        return False
+    clip = Clip(
+        item=item,
+        text=speakable,
+        rate=spoken.sample_rate,
+        epoch=epoch,
+        chunks=queue.Queue(maxsize=CHUNK_QUEUE_DEPTH),
+    )
+    if not _offer_clip(stages, clip, stop=stop, interrupt=interrupt):
+        stages.finish(epoch)
+        return False
+    lead_ms, tail_ms = getattr(tts, "padding_ms", NO_PADDING)
+    trimmer = SilenceTrimmer(rate=clip.rate, lead_ms=lead_ms, tail_ms=tail_ms)
+    _trim_into(clip, trimmer, [list(spoken.samples)], stages=stages, stop=stop, interrupt=interrupt)
+    if clip.aborted.is_set() or interrupt.is_set() or stages.epoch != clip.epoch:
+        _put_end_marker(clip, stop, interrupt, stages)
+        return True
+    _finish_clip(clip, trimmer, ledger, stages=stages, stop=stop, interrupt=interrupt)
+    return True
+
+
+def _synth_loop(
+    cfg,
+    stages: _StageQueues,
+    stop: threading.Event,
+    interrupt: threading.Event,
+    capture_active: threading.Event | None,
+    ledger: PlaybackLedger,
+) -> None:
+    """Everything that happens before the player: sanitize, hold, synthesize."""
+    tts = _tts(cfg)
+    started_at = time.monotonic()
+    # Kokoro builds its engine on the first call (~1.5 s). Do that now, while the
+    # user is still talking, instead of when the first reply is ready.
+    # Warm the languages the session may speak (ADR-0020): Kokoro builds one
+    # engine per language, and a cold engine costs ~1.5 s on the first reply.
+    for warm_language in dict.fromkeys((DEFAULT_LANGUAGE, _language_for(cfg.audio.voice_policy, ""))):
+        try:
+            tts.synthesize("ok", language=warm_language)
+        except Exception as exc:  # noqa: BLE001 - a warmup failure must not stop the voice
+            _warn(f"warmup failed for {warm_language!r}: {type(exc).__name__}: {exc}")
+    _dbg(f"tts warmed up in {time.monotonic()-started_at:.2f}s")
+    deadline_s = cfg.audio.tts_timeout_ms / 1000
+    hold_warned = [False]
+
+    while not stop.is_set():
+        try:
+            item, epoch = stages.take(SPEECH_GET_TIMEOUT_S)
+        except queue.Empty:
+            continue
+        if interrupt.is_set() or epoch != stages.epoch:
+            # A barge-in crossed the take: this item belongs to the cut turn.
+            stages.finish(epoch)
+            continue
+        try:
+            speakable, truncated = sanitize_with_truncation(item.text)
+        except Exception as exc:  # noqa: BLE001 - one bad sentence must not end the voice
+            _warn(f"could not sanitize a sentence; dropped: {type(exc).__name__}: {exc}")
+            ledger.mark_truncated(item)
+            stages.finish(epoch)
+            continue
+        if not speakable:
+            stages.finish(epoch)
+            continue
+        if truncated:
+            # The cap dropped the tail of this sentence: report the hole where
+            # it was cut, so the model does not believe it said all of it
+            # (REQ-VOICE-019) and the part it did say still counts as heard.
+            # Sanitizing is not length-preserving (numbers are spelled out,
+            # links and code are substituted), so no offset inside the sanitized
+            # string maps back onto display_text. Report the sentence start: it
+            # is always at or before the cut, which is the safe direction.
+            ledger.mark_truncated(item)
+        if not _hold_while_capturing(capture_active, interrupt, stop, hold_warned):
+            stages.finish(epoch)
+            continue
+        if not hasattr(tts, "stream"):
+            # A non-streaming engine cannot start before the whole clip exists,
+            # and its sample rate is only known after the call. Keep the old
+            # shape: synthesize here, then hand the player a finished clip.
+            if not _synthesize_whole(
+                cfg, tts, item, speakable, epoch, stages, ledger, stop, interrupt
+            ):
+                continue
+            continue
+        clip = Clip(
+            item=item,
+            text=speakable,
+            rate=getattr(tts, "stream_rate", CONVERT_RATE),
+            epoch=epoch,
+            chunks=queue.Queue(maxsize=CHUNK_QUEUE_DEPTH),
+        )
+        if not _offer_clip(stages, clip, stop=stop, interrupt=interrupt):
+            stages.finish(epoch)
+            continue
+        _dbg(f"speak queued: {item.text[:48]!r}")
+        worker = threading.Thread(
+            target=_synth_worker,
+            args=(cfg, tts, clip, stages, ledger, stop, interrupt),
+            name="tts-clip",
+            daemon=True,
+        )
+        clip.last_progress = time.monotonic()
+        worker.start()
+        # The deadline measures the service, not the sink. Waiting on `done`
+        # with the full timeout would fire on a healthy clip whenever playback
+        # is paused behind a full chunk queue (the pause path, a slow player).
+        while not clip.done.wait(timeout=SPEECH_GET_TIMEOUT_S):
+            if stop.is_set():
+                break
+            if time.monotonic() - clip.last_progress < deadline_s:
+                continue
+            # A stalled service must not hold the microphone shut for the rest
+            # of the session (REQ-SYS-010): abandon this clip, keep the stage.
+            clip.aborted.set()
+            _warn(f"{ERR_AUD_008} synthesis stalled for {cfg.audio.tts_timeout_ms} ms; sentence dropped")
+            ledger.mark_truncated(item)
+            break
 
 
 def _speak_loop(
@@ -1661,15 +2172,8 @@ def _speak_loop(
 ) -> None:
     from .wavfile import write_wav
 
-    started_at = time.monotonic()
-    tts = _tts(cfg)
-    # Kokoro builds its engine on the first call (~1.5 s). Do that now, while the
-    # user is still talking, instead of when the first reply is ready.
-    tts.synthesize("ok")
-    _dbg(f"tts warmed up in {time.monotonic()-started_at:.2f}s")
     index = 0
     players = _SpeakerSlot()
-    warned_capture_hold = False
     gate = (
         PlaybackGate(far_active, margin_s=cfg.audio.playback_margin_ms / 1000)
         if far_active is not None
@@ -1677,17 +2181,21 @@ def _speak_loop(
     )
     cancel = interrupt if interrupt is not None else threading.Event()
     ledger = ledger if ledger is not None else PlaybackLedger()
-    stream: list[Iterator[list[float]] | None] = [None]
+    stages = _StageQueues(speech, idle)
     playing_turn: str | None = None
+    threading.Thread(
+        target=_synth_loop,
+        args=(cfg, stages, stop, cancel, capture_active, ledger),
+        name="tts-synth",
+        daemon=True,
+    ).start()
 
     def stop_playback() -> None:
         """The single interrupt entry point; it also owns clearing the flag."""
         _handle_interrupt(
-            stream=stream,
             speaker=players.take(),
             gate=gate,
-            speech=speech,
-            idle=idle,
+            stages=stages,
             interrupt=cancel,
             ledger=ledger,
             reference=reference,
@@ -1710,12 +2218,12 @@ def _speak_loop(
                     gate.resume()
                     held = False
             if cancel.is_set() and players.mute(playing=gate is not None and gate.active):
-                # The speak thread can sit inside the synthesizer for the first
-                # chunk of the next sentence while the previous one is still
-                # playing from the player's buffer. Silence is needed now, not
-                # when that call returns. Muting is all this does: the flag, the
-                # queue and the ledger stay with `_handle_interrupt`.
-                _dbg("barge-in: muted the player while the speak thread was busy")
+                # The player can sit with the previous sentence still playing
+                # while the synthesizer is busy with the next one. Silence is
+                # needed now, not when that call returns. Muting is all this
+                # does: the flag, the queues and the ledger stay with
+                # `_handle_interrupt`.
+                _dbg("barge-in: muted the player while the synthesizer was busy")
             if gate is not None and gate.tick() and out is None:
                 if reference is not None:
                     # Playback drained: nothing in the buffer is still ahead of
@@ -1734,165 +2242,99 @@ def _speak_loop(
     threading.Thread(target=watch_playback, daemon=True).start()
     while not stop.is_set():
         try:
-            item = speech.get(timeout=SPEECH_GET_TIMEOUT_S)
+            clip = stages.ready.get(timeout=SPEECH_GET_TIMEOUT_S)
         except queue.Empty:
             # The most common barge-in lands while the last sentence is still in
-            # the player and the queue is already empty: the timeout branch has
-            # to act, not just loop.
+            # the player and the queues are already empty: the timeout branch
+            # has to act, not just loop.
             if cancel.is_set():
                 stop_playback()
             continue
-        if cancel.is_set():
-            stop_playback()
+        if cancel.is_set() or clip.epoch != stages.epoch:
+            stages.finish(clip.epoch)
             continue
-        _dbg(f"speak queued: {item.text[:48]!r}")
-        try:
-            speakable = sanitize_for_speech(item.text)
-        except Exception as exc:  # noqa: BLE001 - one bad sentence must not end the voice
-            # A sanitizer bug used to kill this thread and with it all audio.
-            # Drop the sentence, report the hole, and keep the session alive.
-            _warn(f"could not sanitize a sentence; dropped: {type(exc).__name__}: {exc}")
-            ledger.mark_truncated(item)
-            if speech.empty():
-                idle.set()
-            continue
-        if not speakable:
-            idle.set()
-            continue
-        idle.clear()
-        # Never start a new sentence while the user is speaking: it would cut
-        # the half-sentence the VAD is listening to (ADR-0015). An item that is
-        # already playing is a barge-in and is not held.
-        if capture_active is not None and capture_active.is_set():
-            held_at = time.monotonic()
-            while capture_active.is_set() and not cancel.is_set() and not stop.is_set():
-                if time.monotonic() - held_at >= CAPTURE_HOLD_MAX_S:
-                    # The capture side may have lost the edge. Silence is the
-                    # cheaper failure here only up to a point, so speak anyway.
-                    if not warned_capture_hold:
-                        _warn(f"still capturing after {CAPTURE_HOLD_MAX_S:.0f}s; speaking anyway")
-                        warned_capture_hold = True
-                    break
-                time.sleep(WATCHDOG_TICK_S)
-            if not capture_active.is_set():
-                # Recovered: a later stuck episode deserves its own warning.
-                warned_capture_hold = False
-            if cancel.is_set():
-                # This item is out of the queue already, so `_handle_interrupt()`
-                # cannot reach it; dropping it here keeps a stale sentence from
-                # playing after the interruption.
-                stop_playback()
-                if speech.empty():
-                    idle.set()
-                continue
-            if stop.is_set():
-                break
-        queued_at = time.monotonic()
-        ended_at: float | None = None
-        # Only a display sentence defines a cut point, but every item names the
-        # turn that owns it: a barge-in during narration is that turn's cut, not
-        # the previous one's. It becomes "the sentence being cut" once it reaches
-        # the player, not while it is still being synthesized: the audio a
-        # barge-in cuts is whatever was already written.
+        item = clip.item
         if item.turn_id is not None:
             # The ledger must know the turn before a cut can be reported for it.
+            # Not earlier: `begin()` clears the previous turn's lingering cut
+            # point, and that turn may still be audible.
             ledger.begin(item.turn_id)
-        if hasattr(tts, "stream") and out is None:
-            # Engines that can stream start playing after the first chunk; the
-            # gate is marked per chunk so the microphone stays closed for the
-            # whole clip without waiting for it to finish downloading.
-            written = 0
-            gate_reported = False
-            failed_player: Speaker | None = None
-            was_playing = gate is not None and gate.active
-            stream[0] = tts.stream(speakable, speed=cfg.audio.tts_speed)
-            for chunk in stream[0]:
+            playing_turn = item.turn_id
+        gate_reported = False
+        failed_player: Speaker | None = None
+        was_playing = gate is not None and gate.active
+        ended_at: float | None = None
+        written = 0
+        spoken: list[float] = []
+        player = players.open(clip.rate, cfg.audio.output_device) if out is None else None
+        while True:
+            try:
+                chunk = clip.chunks.get(timeout=SPEECH_GET_TIMEOUT_S)
+            except queue.Empty:
                 if cancel.is_set():
+                    # A barge-in landed while the synthesizer was between
+                    # chunks: this clip is cut, and `stop_playback()` cleared the
+                    # flag, so the clip itself has to remember.
+                    stop_playback()
+                    clip.aborted.set()
                     break
-                player = players.open(CONVERT_RATE, cfg.audio.output_device)
-                if reference is not None and not reference.push(chunk, CONVERT_RATE) and aec_fault is not None:
-                    aec_fault.set()
-                if gate is not None:
-                    # Mark before writing: a blocking write would otherwise push
-                    # the estimate past the real end of the clip.
-                    ended_at = gate.mark(len(chunk) / CONVERT_RATE)
-                    if not gate_reported:
-                        # The device is already speaking when a second clip is
-                        # queued behind the first; saying "playback starts" there
-                        # was wrong and made the log look scrambled.
-                        _dbg(f"audio queued (device playing={was_playing})")
-                        gate_reported = True
-                if item.turn_id is not None:
-                    playing_turn = item.turn_id
-                count = _write(player, chunk, cancel, pause)
-                written += count
-                if count < len(chunk):
-                    # The watchdog muted the player, or the player died. Only the
-                    # first case is a barge-in; neither one is playing.
-                    failed_player = None if cancel.is_set() else player
+                # The producer sets `done` once it has pushed everything it has,
+                # marker included; an empty queue after that is the end of the
+                # clip, not a reason to wait for a marker that was never queued.
+                if stop.is_set() or clip.aborted.is_set() or (clip.done.is_set() and clip.chunks.empty()):
                     break
-            synth_s = time.monotonic() - queued_at
-            _dbg(
-                f"tts streamed {synth_s:.2f}s for {written / CONVERT_RATE:.2f}s audio"
-                + (f", queue ends in {gate.pending_s:.2f}s" if gate is not None else "")
-            )
-            if cancel.is_set():
-                # The interrupt path owns the generator now: it closes it off
-                # this thread, because the teardown can block for seconds.
-                stop_playback()
                 continue
-            _close_stream(stream)
-            if failed_player is not None:
-                # ERR-AUD-003: do not claim the sentence was heard, do not replay
-                # it, and do not hand the dead player to the next sentence.
-                _warn(ERR_AUD_003 + " the player stopped accepting audio; the rest of the sentence was dropped")
-                players.discard(failed_player)
-            elif ended_at is not None and item.cum_chars is not None:
-                ledger.record(item.turn_id, cum_chars=item.cum_chars, end_monotonic=ended_at)
-            if speech.empty():
-                idle.set()
-            continue
-        spoken = tts.synthesize(speakable, speaker=cfg.audio.tts_speaker, speed=cfg.audio.tts_speed)
-        synth_s = time.monotonic() - queued_at
-        _dbg(f"tts synth={synth_s:.2f}s audio={spoken.duration_s:.2f}s")
-        if out is not None:
-            path = out.with_name(f"{out.stem}-{index}{out.suffix or '.wav'}")
-            write_wav(path, spoken.samples, spoken.sample_rate)
-            terminal.line(f"spoke -> {path}", err=True)
-            index += 1
-        else:
-            player = players.open(spoken.sample_rate, cfg.audio.output_device)
-            if (
-                reference is not None
-                and not reference.push(spoken.samples, spoken.sample_rate)
-                and aec_fault is not None
-            ):
+            if chunk is None:
+                break
+            if cancel.is_set():
+                clip.aborted.set()
+                break
+            # A barge-in moves the epoch; this clip is stale from that moment,
+            # even though it is already in the player's hand.
+            if clip.epoch != stages.epoch or clip.aborted.is_set():
+                clip.aborted.set()
+                break
+            if out is not None:
+                spoken.extend(chunk)
+                written += len(chunk)
+                continue
+            if reference is not None and not reference.push(chunk, clip.rate) and aec_fault is not None:
                 aec_fault.set()
             if gate is not None:
-                # Before the write: this one blocks for the whole clip.
-                ended_at = gate.mark(spoken.duration_s)
-                _dbg(
-                    f"audio queued {spoken.duration_s:.2f}s "
-                    f"(device playing={gate.active}, queue ends in {gate.pending_s:.2f}s)"
-                )
-            if item.turn_id is not None:
-                playing_turn = item.turn_id
-            written = _write(player, spoken.samples, cancel, pause)
-            if written < len(spoken.samples):
-                if cancel.is_set():
-                    stop_playback()
-                else:
-                    # ERR-AUD-003: the same dead player must not be reused, and
-                    # `idle` still has to be set below, or the frontend waits on
-                    # a sentence that will never play.
-                    _warn(ERR_AUD_003 + " the player stopped accepting audio; the sentence was dropped")
-                    players.discard(player)
-            elif ended_at is not None and item.cum_chars is not None:
-                ledger.record(item.turn_id, cum_chars=item.cum_chars, end_monotonic=ended_at)
-        if speech.empty():
-            idle.set()
+                # Mark before writing: a blocking write would otherwise push the
+                # estimate past the real end of the clip.
+                ended_at = gate.mark(len(chunk) / clip.rate)
+                if not gate_reported:
+                    _dbg(f"audio queued (device playing={was_playing})")
+                    gate_reported = True
+            count = _write(player, chunk, cancel, pause)
+            written += count
+            if count < len(chunk):
+                # The watchdog muted the player, or the player died. Only the
+                # first case is a barge-in; neither one is playing. Telling the
+                # worker stops it filling a queue nobody will drain.
+                failed_player = None if cancel.is_set() else player
+                clip.aborted.set()
+                break
+        if out is not None and spoken and not clip.aborted.is_set() and clip.epoch == stages.epoch:
+            path = out.with_name(f"{out.stem}-{index}{out.suffix or '.wav'}")
+            write_wav(path, spoken, clip.rate)
+            terminal.line(f"spoke -> {path}", err=True)
+            index += 1
+        if cancel.is_set():
+            stop_playback()
+            stages.finish(clip.epoch)
+            continue
+        if failed_player is not None:
+            # ERR-AUD-003: do not claim the sentence was heard, do not replay
+            # it, and do not hand the dead player to the next sentence.
+            _warn(ERR_AUD_003 + " the player stopped accepting audio; the rest of the sentence was dropped")
+            players.discard(failed_player)
+        elif ended_at is not None and item.cum_chars is not None and written:
+            ledger.record(item.turn_id, cum_chars=item.cum_chars, end_monotonic=ended_at)
+        _dbg(f"tts streamed {written / clip.rate:.2f}s audio for {item.text[:32]!r}")
+        stages.finish(clip.epoch)
     players.close()
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

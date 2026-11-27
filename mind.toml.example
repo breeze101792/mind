@@ -93,6 +93,11 @@ edge_voice = "en-US-GuyNeural"
 edge_voice_zh = "zh-CN-YunxiNeural"
 edge_rate = "+20%"
 edge_pitch = "+0Hz"
+voice_policy = "zh"              # zh = one Chinese voice for everything (ADR-0020)
+                                 # auto_turn = decide from the turn's first text, once
+tts_timeout_ms = 15000           # per-clip synthesis deadline; a stalled service is dropped
+edge_pad_lead_ms = 200           # measured silence before the first word, per voice and rate
+edge_pad_tail_ms = 900           # measured silence after the last word; only real silence is cut
 
 # Second engine, off by default. Start a GPT-SoVITS api_v2 server first, then
 # set tts_engine = "gpt_sovits".

@@ -30,6 +30,8 @@ class Spoken:
 
 class GptSovitsTTS:
     name = "gpt_sovits"
+    # Not measured; trimming an unmeasured engine can cut a word (ADR-0021).
+    padding_ms = (0, 0)
 
     def __init__(
         self,
@@ -56,10 +58,13 @@ class GptSovitsTTS:
         """No model lives here; the server is warmed by its own startup."""
         return None
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Spoken:
+    def synthesize(
+        self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0
+    ) -> Spoken:
+        text_lang = language if language in ("zh", "en") else self._text_lang
         payload = {
             "text": text,
-            "text_lang": self._text_lang,
+            "text_lang": text_lang,
             "ref_audio_path": self._ref_audio,
             "prompt_text": self._prompt_text,
             "prompt_lang": self._prompt_lang,

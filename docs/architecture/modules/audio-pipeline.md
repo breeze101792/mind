@@ -23,11 +23,28 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
                                                     │
                                              input.text(source=voice) ──► 核心
 
-核心 ──► assistant.delta / narration ──► 逐句切分 ──► TTS 串流合成
-         ──► 20 ms 切片寫入 aplay（可中斷）──► 播放
-         ──► 參考緩衝（重採樣到擷取率，AEC 用）
-         ──► speech.report（已播完的字元數）
+核心 ──► assistant.delta / narration ──► reader：逐句切分 ──► speech 佇列（句）
+                                     ──► 合成階段：sanitize → TTS 串流 → 頭尾修剪
+                                     ──► ready 佇列（clip，深度 1）
+                                     ──► 播放階段：20 ms 切片寫入 aplay（可中斷）
+                                     ──► 參考緩衝（重採樣到擷取率，AEC 用）
+                                     ──► speech.report（已播完的字元數）
 ```
+
+`reader`、`合成`、`播放` 是三條執行緒（ADR-0019）；`speech` 裝的是句子，`ready` 裝的是「標頭 + chunk 串流」的 clip。合成與播放重疊，所以某一句在響的時候，下一句已經在合成。
+
+## 切句（`reader`）
+
+| 規則 | 內容 |
+| --- | --- |
+| 切點 | `。！？!?` 與 `\n` |
+| 句點 | 只有不屬於小數（`1.0`）、版本號或縮寫（`e.g.`）時才算句尾 |
+| 條列 | `\n` 本身就是切點：三行 bullet 就是三句，不得等到 `assistant.end` 才出聲 |
+| 段尾句點 | 只有前一個 token 是數字（`1.` 可能還是 `1.0`）或縮寫時才視為未定，等下一段 delta 或 `assistant.end`；其餘立即成立。最壞多等一個 delta 間隔 |
+| 縮寫清單 | `src/mind/data/abbreviations.toml`；改清單不必改程式 |
+| `cum_chars` | 在切句時算出並附在 `SpeechItem` 上；延後切句不改變它的語意（值仍是該段結尾在自己回合 `display_text` 的累計字元數） |
+
+已修（2026-11-27）：原本 `_sentence_end` 把 `\n` 與每一個 `.` 都當句尾，所以「版本 1.0 已經安裝」被切成「版本 1.」與「0 已經安裝」。實作移到 `audio/split.py` 的 `sentence_end(text, *, final)`，`\n` 保留為切點。
 
 ## PROVIDES（協定訊息）
 
@@ -84,6 +101,12 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 11. `input.state` 只送邊緣值；對應的 `input.text`（若有）必先於 `capturing=false` 送出。順序由「擷取執行緒是唯一寫 socket 者」與「狀態在本幀所有 `continue` 之前比對」保證。
 12. `door` 的門檻只管起音：`pause` 成立之後，計數與餵入都改用 `vad_threshold`，不再等任何尾巴；緩衝裡約 0.2 s 的助理聲音會一起被計入與辨識（ADR-0016）。
 13. 插話成立後，已切回合的任何輸出不得再進待播佇列；記帳（`shown`、`ledger.resolve()`）不得因此停止，切點回報必須照送（ADR-0017、REQ-VOICE-002）。
+14. **合成與播放不互相阻塞**：第 N 句在寫入播放器時，第 N+1 句可以在合成。`ready` 深度固定為 1（`READY_DEPTH`，程式常數）；`gate.mark`、`reference.push`、`ledger.record`、`players.open` 只在播放階段（ADR-0019、REQ-VOICE-022）。
+15. **修剪在參考與時間軸之前**：播放階段看到的樣本一律是修剪過的；`trim → reference.push → gate.mark → write` 用的是同一份樣本序列。整段被判為靜音的 clip 不寫入、不記錄切點（ADR-0021、REQ-VOICE-021）。
+16. **插話靠 epoch，不靠清佇列**：`_commit_barge_in()` 遞增 epoch；合成側 push 前、播放側 take 後各比對一次。清佇列擋不住「清空之後合成器才把手上那個 clip 推進去」。
+17. **「播放排空」是三個條件同時成立**：`speech` 空、`ready` 空、合成器手上沒有 item。`truncated` 回報只在此時送出（REQ-VOICE-024）。今天的 `idle.set()` 只看 `speech.empty()`，拆成兩階段之後會提早為真。
+18. **聲音是回合的屬性**，在該回合第一次合成前決定一次；引擎不得自行看文字換聲音（ADR-0020、REQ-VOICE-020）。
+19. **每一次合成有截止時間**（`tts_timeout_ms`）；逾時或例外只丟該句、`mark_truncated()`、`ERR-AUD-008`，不得終止合成或播放執行緒（REQ-VOICE-023）。
 
 ## 資源與延遲預算（CPU 參考機）
 
@@ -93,24 +116,54 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | ASR 定稿 | 150–400 ms |
 | LLM 首字 | ≤ 1000 ms |
 | TTS 首音 | 300–700 ms |
+| 句界死寂（前一末字到下一首字） | ≤300 ms（ADR-0019／0021 之後；今天 0.9–1.5 s，REQ-VOICE-025） |
 | **端到端** | **1.2–2.0 s**；實測 ≥2.0 s 不算失敗，但 2.0 s 是規格上限 |
 
 常駐記憶體估算：ASR 串流＋定稿約 700 MB、TTS 約 500 MB、音訊緩衝 <50 MB。
+
+## 合成與播放：兩個階段（ADR-0019）
+
+播放執行緒原本同時做合成與寫入，兩者之間沒有緩衝。寫入是照裝置節奏阻塞的（`devices.py:130`），管線又只有約 0.17 s（4 KiB + 150 ms），所以每一次合成往返都落在句界上，聽起來就是 0.9–1.5 s 的死寂。
+
+| 階段 | 執行緒 | 擁有 |
+| --- | --- | --- |
+| 切句 | `reader` | `assistant.delta` → `SpeechItem(turn_id, text, cum_chars)`；`cum_chars` 在切句時就算好（`app.py:1405`） |
+| 合成 | `synth` | `speech.get()`、ADR-0015 的擷取閘門、`sanitize_for_speech()`、TTS 串流、頭尾修剪、逾時 |
+| 播放 | `play` | `reference.push` → `gate.mark` → `players.open` → `Speaker.write` → `ledger.record` |
+
+`ready` 的元素是 `Clip`：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `rate` | 引擎回報的取樣率；`_SpeakerSlot.open()` 會因率改變重開播放器（`app.py:1504`），所以率必須跟著 clip 走 |
+| `item` | 產生它的 `SpeechItem`（`turn_id`、`text`、`cum_chars`） |
+| `epoch` | 產生時的 epoch；與目前值不符即在 push 前／take 後丟棄 |
+| `chunks` | `queue.Queue`（深度 2），元素是修剪過的樣本或 `None`（結束） |
+
+為什麼是 chunk 串流而不是整段樣本：尾巴修剪要等串流結束才敢丟尾段靜音（ADR-0021），整段緩衝會把首音從第一個 chunk（Edge 約 0.74 s）推遲到整句合成完（0.9–1.4 s）。chunk 佇列滿了是反壓，不是 `truncated`：合成器等，播放器落後多少它就等多少。
+
+**`idle` 換擁有者。** 它現在的意思是「待播佇列空」（`app.py` 的 `speech.empty()`），拆開之後會提早為真；`_emit_reports()` 用它當 `drained`，提前為真的代價是 `truncated` 報告在答案還沒播完時送出，而 `take_ready()` 一個回合只清一次 —— 該回合之後的插話就再也拿不到切點。因此 `_StageQueues` 這個物件同時擁有 `speech`、`ready`、`idle` 與 `epoch`，`idle` 的判斷是「三者皆空」，仍然只有一個鎖。
+
+**合成器的兩條生存規則**：任何例外都不得逸出（今天的逸出會殺掉唯一的 speak thread，響亮地失敗；拆開之後會讓播放器無聲地等一個永遠不來的 clip）；每次合成都有截止時間（`tts_timeout_ms`，預設 15000）。`tts_edge.stream()` 目前完全沒有逾時 —— 只有 `synthesize()` 有（`tts_edge.py:48`）—— 卡住的 websocket 會讓播放無聲停住，同時違反 REQ-SYS-010。
 
 ## 播放：可搶佔的寫入
 
 `Speaker.write()` 現在是一次阻塞寫入，寫完才返回；插話旗標只在**下一次取出佇列項目**時才被看到，所以合成中的那一句一定講完。要達到 INVARIANT 3，寫入本身必須可中斷，而且**必須有人在佇列空了的時候仍然處理插話**。
 
+本節描述的是單執行緒的現況（`speak` 一個執行緒）。ADR-0019 之後「合成中的那一句」變成「`ready` 裡的 clip」，靜音、300 ms 預算、單一清除者都不變。
+
 | 決定 | 內容 |
 | --- | --- |
 | 切片 | `Speaker.write(samples, *, cancel)` 以 `WRITE_SLICE_SAMPLES = rate × 20 ms` 為單位寫入，每片之前檢查 `cancel`；返回實際寫入的樣本數 |
 | 停止 | 偵測到取消 → `speaker.abort()`（kill `aplay`）。`aplay` 的行程內緩衝隨行程消失，這是「立即靜音」的來源，不是靠把佇列排空 |
-| 取佇列 | 逾時從 500 ms 降到 50 ms。逾時分支不是 `continue`，而是呼叫 `_handle_interrupt()`：最常見的插話發生在最後一句還在前述 1.8 s 緩衝裡播放、佇列已空的時候 |
+| 取佇列 | 逾時從 500 ms 降到 50 ms。逾時分支不是 `continue`，而是呼叫 `_handle_interrupt()`：最常見的插話發生在最後一句還在前述 0.17 s 緩衝裡播放、佇列已空的時候 |
 | 單一處理點 | `_handle_interrupt()` 是唯一會 abort、`gate.release()`、清空佇列、`idle.set()`、清除 `interrupt`、送 `speech.report` 的地方。三個入口共用它：取到項目時、取佇列逾時時、`write()` 提前返回時 |
 | 合成器 | 關閉 `tts.stream()` 產生器要包 `try/except`：`tts_edge.stream` 的 `finally` 會 `wait(timeout=10)`，打斷時可以拋 `TimeoutExpired` 並殺掉整個 speak thread |
 | 不重播 | 被切斷的句子不重新排入佇列，也不重講；模型靠切點知道停在哪 |
 
-順序固定為：`speaker.abort()` → `gate.release()` → 清空參考緩衝 → 清空待播句 → `idle.set()` → 帳本 `request()`（凍結切點）→ 清除 `interrupt` → **最後**才非同步關閉 TTS 產生器。
+順序固定為：`epoch += 1` → `speaker.abort()` → `gate.release()` → 清空參考緩衝 → 清空 `speech` 與 `ready` → `idle.set()` → 帳本 `request()`（凍結切點）→ 清除 `interrupt`。TTS 產生器由合成執行緒自己關閉（它擁有那個產生器；跨執行緒關閉會拋 `generator already executing`），被切斷的那一個改用另一個執行緒收尾，免得 12 秒的 teardown 擋住下一句。
+
+`epoch` 放第一個：清佇列有競態（合成器手上那個 clip 在清空之後才 push），epoch 才是「這一刻之後合成的東西一律不算數」的判準（ADR-0019）。
 
 關閉產生器一定要放最後：`tts_edge.stream` 的 `finally` 會 `wait(timeout=10)` 與 `join(timeout=2)`，最壞阻塞 12 秒。放在前面會讓麥克風、開麥提示與切點回報全部延後同樣的時間——聲音已經被看門狗靜音，但使用者這段時間說什麼都收不到。關閉動作丟到獨立執行緒，失敗只記 log。
 
@@ -119,6 +172,34 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 **成立之後，該回合的其餘輸出全部靜音（ADR-0017）。** `_handle_interrupt()` 只清一次待播佇列；`turn.cancel` 之後 daemon 還要最多 1 秒才關掉舊串流，期間的 `assistant.delta`、`assistant.end` 的尾句與同回合的 `narration`（帶 `turn_id` 的 `ack`）會再被排入，然後在播放閘門放開時播出來。因此 `_commit_barge_in()` 要在 `interrupt.set()` 之前記下 `active_turn`（`turn.cancel` 送的 id）；`_read_events()` 對它只做記帳：不顯示、不進佇列，但 `shown`／`pending`／`consumed`／`first_delta` 照常更新與重設，`assistant.end` 的 prefix 檢查與 `ledger.resolve()` 照做，否則 `take_ready()` 會因為 `trusted is False` 把切點回報丟掉。該回合的 `turn.end` 到達時清除；若 `turn.end` 已經先到（切的是最後一句的音訊），這格留著無害，id 唯一，下一次插話會覆蓋。
 
 300 ms 的預算分配：最多 50 ms 偵測 + 20 ms 切片 + `aplay` 終止（實測 < 100 ms）+ 排程抖動。超過就是 bug，不是調校問題。
+
+## 頭尾靜音修剪（ADR-0021）
+
+每一段合成音檔都自帶頭尾靜音，尾巴特別長。實測（2026-11-27，edge，`+20%`，解成 24 kHz 後逐格量 RMS）：
+
+| 引擎／聲音 | 開頭靜音 | 尾巴靜音 |
+| --- | --- | --- |
+| `zh-CN-YunxiNeural` | 0.16–0.35 s | 0.74–0.86 s |
+| `en-US-GuyNeural` | 0.16–0.20 s | 0.86–0.88 s |
+
+尾巴是數位零（RMS = 0.0000），是服務墊的。一句 0.93 s 的話因此要 2.06 s 才播完；兩句分開請求的靜音總量（2.05 s）比語音（2.19 s）還多。
+
+| 決定 | 內容 |
+| --- | --- |
+| 誰宣告 | 每個引擎的 `padding_ms = (lead_ms, tail_ms)`：宣告「這個引擎可能墊多少」，讓修剪器知道要等多久、要留多少尾巴 |
+| 誰修剪 | `audio/trim.py` 一份，套在合成階段；三個引擎不各寫一份 |
+| 剪多少 | 只移除低於 `TRIM_SILENCE_RMS`（0.001，約 −60 dBFS）的樣本；`lead_ms` 是等待語音的保留窗（不是移除上限），頭部靜音一律不播；前後各保留 `TRIM_GUARD_MS`（40 ms） |
+| 串流 | 頭部：等到第一個非靜音樣本才推，等待時只留最後 `lead_ms` 的樣本（記憶體有界）；身體：語音立刻推出，只把尾段的連續靜音留在手上（最多 `tail_ms`），遇到下一個語音就一起推出（那是句內停頓，不是墊的空白）；串流結束時丟掉手上那段靜音、只留 `TRIM_GUARD_MS` |
+| 整段靜音 | 視為合成失敗：不推 chunk、不 `ledger.record`、`mark_truncated()`、`ERR-AUD-008`。否則 `gate.mark(0.0)` 會讓切點立刻前進到使用者沒聽到的位置 |
+| 參數來源 | `[audio] edge_pad_lead_ms`／`edge_pad_tail_ms`；`kokoro`／`gpt_sovits` 未量測前是 `(0, 0)`，不剪 |
+
+`tts_silence_scale`（Kokoro 的句內停頓）是韻律，不是靜音；兩者不互相取代。
+
+**為什麼不剪固定長度**：服務改一次行為，固定值就切字。用門檻找真正的靜音邊界，宣告值只決定「等多久」與「留多少尾巴」。
+
+實測（2026-11-27，`zh-CN-YunxiNeural`，+20%，「我先查一下建置紀錄。」）：原始 2.06 s → 修剪後 1.15 s，一句省 0.91 s。
+
+**副作用要量**：尾巴那 0.8 s 原本是吸收合成抖動的紅利，剪掉之後 `aplay` 管線只剩約 0.17 s。若句界出現斷音，照 `audio-pipeline.md` 播放章的先例把 OS 管線放到 8 KiB 再量，並回頭確認 T-AUD-02 的 300 ms。
 
 ## 說話中不開播（ADR-0015）
 
@@ -237,14 +318,16 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 情況 | `reason` | 行為 |
 | --- | --- | --- |
 | 插話 | `barge_in` | 由 `_handle_interrupt()` 處理：先送 `turn.cancel`（若回合仍在執行），再送 `speech.report` |
-| 佇列滿而丟棄新句 | `truncated` | capture thread 在該回合的播放排空後送；`heard_chars` 自然停在最後排入且已播完的句子 |
+| 佇列滿而丟棄新句 | `truncated` | capture thread 在該回合的**播放排空**後送；`heard_chars` 自然停在最後排入且已播完的句子 |
 | 正常播完 | `complete` | 可省略；省略即代表 `heard_chars == len(display_text)` |
+
+「播放排空」是三個條件同時成立：`speech` 空、`ready` 空、合成器手上沒有 item（REQ-VOICE-024）。只看 `speech.empty()` 在兩階段之後會提早為真：句子可能已經離開 `speech`，還在合成的路上。
 
 關鍵差異：把「寫進播放器」當成「聽到了」會高估最多 1.9 秒（兩句），而這正是模型最會誤判的地方——它會以為自己講過一句使用者從沒聽到的話，於是永不重講。用預計播完時刻就沒有這個偏差。
 
 **delta 掉了怎麼辦。** `assistant.delta` 是 bus 上唯一可丟棄的事件（訂閱佇列滿 256 筆時丟頭）。前端在收到 `assistant.end` 時比對：自己拼出的文字必須是 `display_text` 的前綴。不是前綴就代表位移不可信，該回合**不送** `speech.report`——回退到今天的行為（下一回合看到完整 `spoken_text`）。寧可沒有切點，也不要錯的切點。
 
-**已知誤差。** `heard_chars` 是字元位移，不是「唸出來的字數」：`sanitize_for_speech` 整段省略的程式碼區塊、以及被 400 字截斷的尾段，都會被算成聽到而其實沒出聲。上限是一句，且那兩類內容本來就會用替代句說明。
+**已知誤差。** `heard_chars` 是字元位移，不是「唸出來的字數」：`sanitize_for_speech` 整段省略的程式碼區塊仍會被算成聽到（上限一句，且那類內容本來就會用替代句說明）。**400 字截斷不算在內**：截斷時合成階段會 `mark_truncated()`，洞口夾在該句起點，因此那一段一律不算聽到（REQ-VOICE-019）。不夾在「截斷點」是因為 sanitize 不保值——數字會展開、連結與程式碼會替換——sanitized 字串裡的位移無法映回 `display_text`；夾在句首是唯一不會高估的方向。
 
 ## 待播佇列上限
 
@@ -259,6 +342,8 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 不受影響 | 正在播的那一句（已經取出佇列），以及 `narration` 的 ack（通常只有一句、且在回答之前） |
 
 最容易被截斷的是報告回合：合併報告加來源子句是全系統最長的一段，而且只有一個 `job.report` 項目。因此佇列上限的判定必須對 `job.report` 也成立，且截斷回報的 `turn_id` 要是該報告回合。
+
+`ready` 不是這條上限的一部分：它的深度固定 1（`READY_DEPTH`），滿了是反壓，不是截斷，不記洞、不警告。把兩個佇列混成一個上限，會讓每次播放器落後都產生一個假的 `truncated`。
 
 ## AEC 參考訊號
 
@@ -333,10 +418,16 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | --- | --- | --- |
 | `[audio] playback_margin_ms` | 200 | 時間軸終點之後多等多久才開麥；播放相關的唯一時間可調項 |
 | `[audio] speech_queue_max` | 8 | 待播句子上限（句）；超過丟棄新句並回報 `truncated` |
+| `[audio] voice_policy` | `zh` | `zh`（全部用 `edge_voice_zh`）或 `auto_turn`（每回合依第一段非空白顯示文字判斷，ADR-0020） |
+| `[audio] tts_timeout_ms` | 15000 | 單次合成的截止時間；逾時丟棄該句、`ERR-AUD-008`（REQ-VOICE-023） |
+| `[audio] edge_pad_lead_ms` | 200 | `zh-CN-YunxiNeural` 實測開頭靜音 0.16–0.35 s；換聲音或語速後必須重新量測（ADR-0021） |
+| `[audio] edge_pad_tail_ms` | 900 | 同上，尾巴 0.74–0.86 s。宣告值是搜尋預算，不是固定剪掉量 |
 | `barge_in`（寫在 `.mind/calibration.toml`，不是 `mind.toml`） | `half-duplex` | `half-duplex` / `aec` / `door`；未知值回退 `half-duplex` 並記 warning |
 | `barge_in_door`（同上，`barge_in = door` 才有作用） | 無 | 播放中要壓過的能量門檻；由第 2 步寫入。缺值或非正數 → 回退 `half-duplex` 並記 warning |
 
 `barge_in` 與 `barge_in_door` 是唯一不受「未知鍵即拒絕啟動」約束的值：它們由 `mind-audio calibrate` 機器寫入，換機器或手改後不該讓助理起不來。曾存在的 `transcript` 已移除（它沒有行為，只是名字）；舊檔案若含該值，回退 `half-duplex` 並記 warning。
+
+新增的四個鍵（`voice_policy`、`tts_timeout_ms`、`edge_pad_lead_ms`、`edge_pad_tail_ms`）必須同步 `mind.toml.example`：未知鍵會被拒絕啟動（REQ-SYS-008），而 `.example` 是使用者複製的來源。
 
 `mind-audio calibrate --yes` 會量緩衝量、印出來並寫進 `calibration.toml` 的 `playback_buffer_ms`（本機現值 0.17 s；2026-11-19 縮管線之前是 1.86 s）。這個數字**每臺機器都不同**（音效卡、PipeWire／PulseAudio 設定都會改變它），所以它屬於校正而不是程式碼常數。開麥判定**不讀它**：時間軸已經吸收了它，讀進來只會重複計算。它的用途是讓人看見那條時間軸為什麼可信，以及換機器後差異有多大。
 
@@ -371,6 +462,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | `ERR-AUD-005` | 待播佇列達 `speech_queue_max` | 丟棄新句、警告一次，排空時回報 `truncated`；不中斷播放 |
 | `ERR-AUD-006` | `speech.report` 的 `turn_id` 不存在或非 assistant 回合 | 忽略並記 warning；不得因此產生記錄或事件 |
 | `ERR-AUD-007` | 參考緩衝的來源率未知或為 0，或 AEC 在播放中失效 | 停止推入參考，記 warning，本 session 降級為 `half-duplex`（丟棄播放中的收音），並**清除任何暫停中的插話並重設仲裁器**（否則 watchdog 會一直 hold，播放器不續播、麥克風不開）；下次啟動提示重新校正；不得用「沒有 AEC 的殘餘」繼續判定 |
+| `ERR-AUD-008` | 單次合成失敗、逾時（`tts_timeout_ms`），或整段音檔只剩靜音 | 丟棄該句、`mark_truncated()`、記一次 warning；合成執行緒存活，下一句照常合成。`unverified` 的部分：逾時在真實網路卡死下的行為（`tts_edge.stream()` 的 ffmpeg 子行程要一併終止） |
 
 ## VERIFICATION
 
@@ -429,6 +521,17 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 已切回合的 `narration` 不播；其他回合的進度句不受影響 | 單元 | T-AUD-71 |
 | 等待中的項目遇到 `cancel` 即丟棄，不排到插話後播出 | 單元 | T-AUD-58 |
 | 擷取狀態卡住超過 `CAPTURE_HOLD_MAX_S` → 放行並記一次警告 | 單元（假時鐘） | T-AUD-59 |
+| 同一回合的 `ack`、答案與 `job.report` 用同一個聲音；引擎不看文字換聲音 | 單元（假引擎記錄 voice） | T-AUD-91 |
+| `voice_policy=auto_turn`：以該回合第一段非空白顯示文字決定；`progress` 用 session 預設 | 單元 | T-AUD-92 |
+| 頭尾修剪只剪低於門檻的樣本、不超過宣告上限、前後保留 guard | 單元（合成訊號） | T-AUD-93 |
+| 整段靜音的 clip 不寫入、不記錄切點、回報 `truncated` | 單元（假引擎回靜音） | T-AUD-94 |
+| 第 N 句播放時第 N+1 句已在合成；首音不因加入階段而變慢 | 單元（假引擎＋假 sink） | T-AUD-95 |
+| 插話時 `ready` 未播的 clip 丟棄；遲到的 push 被 epoch 擋掉 | 單元（假 sink＋注入時序） | T-AUD-96 |
+| 合成逾時或拋錯：只丟該句、執行緒存活、下一句照播 | 單元（假引擎拋錯／卡住） | T-AUD-97 |
+| 答案仍欠一句（句子在合成器手上）時不送 `truncated` | 單元（假時鐘） | T-AUD-98 |
+| 句界死寂 ≤300 ms（假引擎，量第一個與最後一個非靜音樣本） | 單元＋實機 | T-AUD-99 |
+| 超過 400 字的句子截斷時回報 `truncated`，`heard_chars` 不越過截斷點 | 單元 | T-AUD-100 |
+| `1.0`／`e.g.` 不切；`\n` 立即切；段尾句點延後到下一段 delta 或 `assistant.end` | 單元（分段餵 delta） | T-AUD-101 |
 
 ## 實作狀態（2026-11-20）
 
@@ -446,6 +549,18 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 顯示層 | `audio/display.py` | 唯一的終端輸出入口：寬度感知、單一可刷新行、非 tty 退化、一把鎖 |
 
 本節的四項設計（播放可搶佔、插話判定在 AEC 之後、切點回報、參考重採樣）**已實作**。仍待實機驗證：喇叭實際靜音延遲（T-AUD-02）、修正後的 ERLE（T-AUD-19）、`aec` 模式下 10 分鐘不自觸發（REQ-VOICE-011）。
+
+**ADR-0019／0020／0021 已實作**（2026-11-27）。起因是使用者回報的兩件事：「中英文句子輪流換聲音」與「句子之間的停頓很長」。三個決策：合成與播放拆成兩個階段（ADR-0019）、聲音在回合層級決定（ADR-0020）、頭尾靜音由 provider 宣告並在播放側修剪（ADR-0021）。切句的兩個缺陷（`1.0` 與縮寫被切、段尾句點的判定）由 REQ-VOICE-026 一併修，`\n` 維持是切點。
+
+| 目標 | 實測 |
+| --- | --- |
+| 每段音檔的尾巴靜音 | 0.74–0.86 s → 只留 `TRIM_GUARD_MS`（40 ms） |
+| 每段音檔的開頭靜音 | 0.16–0.35 s → 只留 40 ms |
+| 單句音檔長度 | 2.06 s → 1.15 s（`zh-CN-YunxiNeural`，+20%，「我先查一下建置紀錄。」） |
+| 合成與播放 | 第 N 句在播時，第 N+1 句已在合成（T-AUD-95） |
+| 句界死寂 | 主機以假引擎量到 ≤300 ms（T-AUD-99）；實機尚未量（REQ-VOICE-025） |
+
+合併相鄰句子的方案（原計畫的 B）**撤案**：有了階段重疊之後它買不到東西，卻把切點粒度變粗、讓 400 字截斷一次賠掉整批；只有實機量測後句界仍不達標時，才以「只合併非第一句」的形式重新評估。
 
 **ADR-0017 已實作**：已切回合的輸出抑制（T-AUD-63～66、71）。T-AUD-67（`far_active` 在暫停中自己清掉）是防禦性分支，實務上不可達，標為 `unverified`。**ADR-0016 已實作**：`pause` 成立即切回 `vad_threshold`，計數與餵入同步（T-AUD-60／61）。**ADR-0015 已實作（`continuous`）**：`input.state` 的邊緣上報（含三條無文字結束路徑與 `finally`）、播放執行緒的擷取閘門（含插話丟棄與 120 s 防呆上限）、單元測試 T-AUD-55～59 主機通過。**未接**：PTT 的按鍵邊緣——`_session()` 沒有按鍵處理，所以 `ptt` 模式不送 `input.state`，閘門不會關。接 PTT 時補兩個邊緣即可，不得改用 `pipeline.capturing`。
 
@@ -630,7 +745,7 @@ uv run mind-audio session --headphones
 | 設定 | 預設 | 說明 |
 | --- | --- | --- |
 | `edge_voice` | `en-US-GuyNeural` | 男聲亦可用 `ChristopherNeural`、`EricNeural`、`RogerNeural`、`en-GB-RyanNeural` |
-| `edge_voice_zh` | `zh-CN-YunxiNeural` | 文字含中文時自動改用；候選 `zh-CN-YunjianNeural`（較成熟）、`zh-CN-XiaoxiaoNeural`（女） |
+| `edge_voice_zh` | `zh-CN-YunxiNeural` | `voice_policy=zh`（預設）時全部使用；候選 `zh-CN-YunjianNeural`（較成熟）、`zh-CN-XiaoxiaoNeural`（女） |
 | `edge_rate` | `+0%` | 語速 |
 | `edge_pitch` | `+0Hz` | 音高 |
 
@@ -638,4 +753,6 @@ uv run mind-audio session --headphones
 
 因為是純文字介面，`sanitize` 的清理仍然需要；但**不需要詞典**——任意專有名詞都會被念出來。
 
-一個固定聲音讀不了兩種文字，所以 `synthesize()` 會看文字裡有沒有 CJK，自動在 `edge_voice` 與 `edge_voice_zh` 之間切換。
+**聲音由回合決定，不是由文字決定（ADR-0020）。** 原本 `synthesize()`／`stream()` 會看文字裡有沒有 CJK，逐句在 `edge_voice` 與 `edge_voice_zh` 之間切換；一段中文回答只要出現一句純英文，喇叭就換人，語速的計算基準也一起換 —— 使用者聽到的是兩個人輪流講同一段答案。現在回合開始時解析一次，整個回合（含 `ack`）用同一個聲音；引擎只收到「用哪個聲音」。
+
+服務端沒有 `zh-*` 的 multilingual 聲音（2026-11-27 以 `edge_tts.list_voices()` 核對：`MultilingualNeural` 只有 en-US／en-AU／fr-FR／it-IT／ko-KR／pt-BR），所以「一個聲音念兩種語言」在 Edge 上只能靠中文聲音念英文；`en-US-*MultilingualNeural` 實測首音 1.7–3.4 s，是候選而不是預設。

@@ -10,11 +10,8 @@ from __future__ import annotations
 import threading
 import time
 
-from mind.audio.app import (
-    PlaybackGate,
-    _sentence_end,
-    should_cue_turn,
-)
+from mind.audio.app import PlaybackGate, should_cue_turn
+from mind.audio.split import sentence_end
 from mind.audio.pipeline import VoicePipeline
 from mind.audio.vad import EnergyVad, frames
 
@@ -95,10 +92,35 @@ def test_turn_cue_only_when_the_answer_is_actually_over():
 
 
 def test_sentences_end_on_full_stops_only():
-    assert _sentence_end("one two. three") == 7
-    assert _sentence_end("a question? yes") == 10
-    assert _sentence_end("clause, clause") is None, "commas must not split speech"
-    assert _sentence_end("no terminator yet") is None
+    assert sentence_end("one two. three") == 7
+    assert sentence_end("a question? yes") == 10
+    assert sentence_end("clause, clause") is None, "commas must not split speech"
+    assert sentence_end("no terminator yet") is None
+
+
+def test_a_decimal_or_a_version_number_does_not_end_a_sentence():
+    """REQ-VOICE-026: "1.0" was spoken as "one." and then "zero ..."."""
+    assert sentence_end("版本 1.0 已安裝。") == "版本 1.0 已安裝。".index("。")
+    assert sentence_end("upgraded to 2.4.1 today. Then it works.") == 23
+
+
+def test_an_abbreviation_does_not_end_a_sentence():
+    """The list is data (`data/abbreviations.toml`), not a hard-coded string."""
+    assert sentence_end("see e.g. this one.") == len("see e.g. this one.") - 1
+    assert sentence_end("ask Dr. Chen about it.") == len("ask Dr. Chen about it.") - 1
+
+
+def test_a_line_break_is_a_boundary():
+    """A bullet list must not wait for `assistant.end` to be spoken."""
+    assert sentence_end("- first\n- second\n") == len("- first")
+
+
+def test_a_trailing_period_waits_only_for_a_number_or_an_abbreviation():
+    """A word ending in a period is an end now; "1." may still become "1.0"."""
+    assert sentence_end("the build is done.") == len("the build is done.") - 1
+    assert sentence_end("version 1.") is None
+    assert sentence_end("e.g.") is None
+    assert sentence_end("version 1.", final=True) == len("version 1.") - 1
 
 
 class _RecordingASR:

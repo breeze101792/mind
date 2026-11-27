@@ -89,7 +89,7 @@
 | REQ-VOICE-004 | T-VOICE-02 | 未執行 |
 | REQ-VOICE-005 | T-AUD-04 | 未執行 |
 | REQ-VOICE-006 | T-VOICE-03 | 未執行 |
-| REQ-VOICE-007 | T-VOICE-06 | 未執行 |
+| REQ-VOICE-007 | T-VOICE-06、T-AUD-91、T-AUD-92 | 通過（T-AUD-91／92 · 2）；T-VOICE-06 需實機 |
 | REQ-VOICE-008 | T-AUD-05、T-AUD-14 | 部分通過（T-AUD-14 · 1）；T-AUD-05 為實機案例，未執行 |
 | REQ-VOICE-009 | T-VOICE-04 | 未執行 |
 | REQ-VOICE-010 | T-VOICE-05、T-NAR-15 | 未執行 |
@@ -99,9 +99,16 @@
 | REQ-VOICE-016 | T-AUD-60、T-AUD-61 | 通過（2） |
 | REQ-VOICE-017 | T-AUD-63、T-AUD-64、T-AUD-65、T-AUD-66、T-AUD-71 | 通過（5） |
 | REQ-VOICE-018 | T-AUD-62 | 通過（1） |
-| REQ-VOICE-019 | T-AUD-72、T-AUD-73 | 通過（2） |
+| REQ-VOICE-019 | T-AUD-72、T-AUD-73、T-AUD-100 | 通過（3） |
 | REQ-VOICE-012 | T-AUD-16、T-AUD-22、T-AUD-27 | 通過（3） |
 | REQ-VOICE-013 | T-AUD-17、T-AUD-18、T-AUD-19、T-AUD-20、T-AUD-24、T-AUD-28 | 部分通過（T-AUD-17、18、20、24、28 · 5）；T-AUD-19 為實機案例，未執行 |
+| REQ-VOICE-020 | T-AUD-91、T-AUD-92 | 通過（2） |
+| REQ-VOICE-021 | T-AUD-93、T-AUD-94 | 通過（2） |
+| REQ-VOICE-022 | T-AUD-95、T-AUD-96、T-AUD-02 | T-AUD-95／96 通過；T-AUD-02 為實機案例 |
+| REQ-VOICE-023 | T-AUD-97 | 通過（2 個案例函式） |
+| REQ-VOICE-024 | T-AUD-98 | 通過 |
+| REQ-VOICE-025 | T-AUD-99 | 主機通過；實機未執行 |
+| REQ-VOICE-026 | T-AUD-101 | 通過 |
 | REQ-SYS-001 | T-SYS-01 | 未執行 |
 | REQ-SYS-002 | T-SYS-02 | 未執行 |
 | REQ-SYS-003 | T-SYS-03 | 未執行 |
@@ -116,7 +123,7 @@
 | REQ-SYS-012 | T-SYS-10 | 未執行 |
 | REQ-SYS-013 | T-DMN-11、T-DMN-12、T-DMN-13、T-DMN-14 | 通過（4） |
 
-未對應需求：**0**（109 條全部至少一個測試）。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014／016 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09、各 L-* 對話案例；另外 T-AUD-67 是防禦性分支，實務上不可達（`unverified`）。
+未對應需求：**0**（116 條全部至少一個測試）。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014／016 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09、各 L-* 對話案例；另外 T-AUD-67 是防禦性分支，實務上不可達（`unverified`）。
 
 ## 2. 每個測試是否追溯到需求或契約
 
@@ -178,6 +185,8 @@
 | REQ-VOICE-002 的實際靜音延遲 | 主機只能測「寫入在切片內返回」，量不到喇叭 | `hil-tester` 以錄音量測 20 次 |
 | REQ-VOICE-011 的自觸發率 | 需要房間、喇叭與 AEC | 實機播放 10 分鐘，統計插話觸發 |
 | REQ-VOICE-014 的門檻是否合適 | 需要房間與實際音量 | 同一個 `barge_in_door` 下播放 10 分鐘（自觸發 0 次），再由人用平常音量試插話 10 次（成功次數與需不需要提高音量） |
+| REQ-VOICE-025 的句界死寂 | 主機只能用假引擎量樣本位移，量不到喇叭的實際接縫 | `hil-tester` 用 monitor source 錄一段三句回答，量前末字到後首字的間隔（≤300 ms）；同時記錄 underrun 次數 |
+| REQ-VOICE-020 的腔調 | 中文聲音念英文片段好不好聽，只有人耳能判 | `mind-audio compare --out /tmp/tts-ab` 產生對照檔，由使用者選 |
 | 工具描述 rug pull 的真實行為 | 需惡意 server | 以 `RecordedMCP` 模擬 schema 變更 |
 | T-SYS-08（逾時檢視） | 屬人工檢視 | 由 `code-reviewer` 複核 |
 
@@ -194,12 +203,12 @@
 | NARR | 8 | 20 | T-NAR |
 | MEM | 15 | 26 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 19 | 97 | T-VOICE、T-AUD |
+| VOICE | 26 | 108 | T-VOICE、T-AUD |
 | SYS | 13 | 52 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | 回合機制（不對應單一需求） | — | 52 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 15 | T-MODEL、L |
-| **合計** | **109** | **365** | |
+| **合計** | **116** | **376** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 與 `CAL-*` 都在 `cases.md` 的表格裡，全部計入。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。完整性由 `docs/testing/trace.md` 的檢查腳本核對：每個案例 ID 至少被本表引用一次，且本表不引用不存在的 ID。
 
@@ -236,6 +245,14 @@
 | T-AUD-12 | `test_audio_playback.py::test_an_idle_interrupt_is_cleared_and_never_cuts_the_next_sentence`、`::test_one_interrupt_is_handled_exactly_once`、`::test_a_barge_in_during_an_ack_belongs_to_the_narrating_turn` | 通過（5；另見補強表） |
 | T-AUD-13 | `test_audio_playback.py::test_a_generator_that_raises_on_close_does_not_kill_the_speaker`、`::test_closing_a_stream_swallows_a_teardown_failure`、`::test_the_interrupt_path_does_not_wait_for_the_teardown` | 通過（3） |
 | T-AUD-14 | `test_audio_barge_in.py::test_loud_playback_is_judged_on_the_residual_not_the_near_signal` | 通過 |
+| T-AUD-91、92 | `test_audio_stages.py::test_one_voice_per_turn_including_the_ack`、`::test_the_engine_receives_the_turns_language_verbatim`、`::test_a_turn_with_no_name_uses_the_default_and_turns_resolve_independently` | 通過 |
+| T-AUD-93、94 | `test_audio_trim.py`（5 個函式：頭尾修剪、超額靜音、無宣告、整段靜音、尾巴保留） | 通過 |
+| T-AUD-95、96 | `test_audio_stages.py::test_the_next_sentence_is_synthesized_while_the_previous_one_plays`、`::test_a_barge_in_drops_the_clip_that_was_already_synthesized`、`::test_a_full_chunk_queue_still_reaches_the_end_of_the_clip`、`::test_a_cut_clip_is_not_written_to_the_out_directory` | 通過 |
+| T-AUD-97 | `test_audio_stages.py::test_a_failed_sentence_is_dropped_and_the_next_one_still_plays`、`::test_a_synthesis_that_exceeds_the_deadline_does_not_stop_the_stage` | 通過 |
+| T-AUD-98 | `test_audio_stages.py::test_an_item_in_the_synthesizers_hand_is_not_a_drained_turn` | 通過 |
+| T-AUD-99 | `test_audio_stages.py::test_the_padding_between_two_clips_never_reaches_the_speaker` | 通過（主機；實機未量） |
+| T-AUD-100 | `test_audio_stages.py::test_a_sanitized_tail_that_was_cut_is_reported_as_a_hole` | 通過 |
+| T-AUD-101 | `test_audio_regressions.py::test_a_decimal_or_a_version_number_does_not_end_a_sentence`、`::test_an_abbreviation_does_not_end_a_sentence`、`::test_a_line_break_is_a_boundary`、`::test_a_trailing_period_waits_only_for_a_number_or_an_abbreviation` | 通過 |
 | T-AUD-15 | `test_audio_playback.py::test_heard_chars_counts_only_sentences_whose_end_time_has_passed`、`test_audio_ledger.py::test_the_cut_point_is_frozen_when_the_barge_in_is_requested`、`::test_the_ledger_forgets_finished_turns_and_stays_bounded` | 通過（3） |
 | T-AUD-16 | `test_audio_playback.py::test_a_full_queue_drops_the_new_sentences_and_reports_truncation_once`、`test_audio_ledger.py::test_a_dropped_sentence_caps_the_cut_point_where_it_began`、`::test_a_barge_in_after_a_truncation_keeps_the_hole_clamp` | 通過（3） |
 | T-AUD-17 | `test_audio_reference.py::test_a_second_of_playback_reads_as_a_second_of_capture` | 通過 |

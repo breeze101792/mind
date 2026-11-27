@@ -46,17 +46,31 @@ class EdgeTTS:
         rate: str = DEFAULT_RATE,
         pitch: str = DEFAULT_PITCH,
         timeout_s: float = 60.0,
+        pad_lead_ms: int = 200,
+        pad_tail_ms: int = 900,
     ) -> None:
         self._voice = voice
         self._voice_zh = voice_zh
         self._rate = rate
         self._pitch = pitch
         self._timeout_s = timeout_s
+        # Measured, per voice and rate (ADR-0021): 0.16-0.35 s of silence in
+        # front and 0.74-0.86 s at the end. The trimmer treats these as an
+        # upper bound on what it may remove, never as a fixed cut.
+        self.padding_ms = (pad_lead_ms, pad_tail_ms)
+
+    def _voice_for(self, language: str | None) -> str:
+        """`language` is decided once per turn; the adapter never reads the text."""
+        if language == "zh":
+            return self._voice_zh
+        if language == "en":
+            return self._voice
+        return self._voice
 
     def warmup(self) -> None:
         return None
 
-    def stream(self, text: str, *, speed: float = 1.0):
+    def stream(self, text: str, *, language: str | None = None, speed: float = 1.0):
         """Yield samples as they arrive instead of waiting for the whole clip.
 
         The mp3 is piped straight into ffmpeg and the PCM is read back in
@@ -66,7 +80,7 @@ class EdgeTTS:
         import threading
 
         rate = self._rate if speed == 1.0 else f"{(speed - 1.0) * 100:+.0f}%"
-        voice = self._voice_zh if any("\u4e00" <= ch <= "\u9fff" for ch in text) else self._voice
+        voice = self._voice_for(language)
         decoder = subprocess.Popen(
             ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-f", "s16le", "-ar", str(CONVERT_RATE),
              "-ac", "1", "pipe:1"],
@@ -127,10 +141,11 @@ class EdgeTTS:
             _stop_decoder(decoder, completed=completed)
             feeder.join(timeout=2)
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Spoken:
+    def synthesize(
+        self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0
+    ) -> Spoken:
         rate = self._rate if speed == 1.0 else f"{(speed - 1.0) * 100:+.0f}%"
-        # One fixed voice cannot read both scripts: an English voice mangles CJK.
-        voice = self._voice_zh if any("\u4e00" <= ch <= "\u9fff" for ch in text) else self._voice
+        voice = self._voice_for(language)
         with tempfile.TemporaryDirectory() as directory:
             media = Path(directory) / "speech.mp3"
             asyncio.run(self._download(text, rate, media, voice))

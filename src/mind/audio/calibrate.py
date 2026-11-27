@@ -392,9 +392,12 @@ def _rms(samples: "np.ndarray") -> float:
     return float(np.sqrt(np.mean(np.square(samples))))
 
 
-def build_stimulus(tts, out_dir: Path) -> Path:
+def build_stimulus(tts, out_dir: Path, *, language: str | None = None) -> Path:
     path = out_dir / "calibration-stimulus.wav"
-    spoken = tts.synthesize(STIMULUS_SENTENCE)
+    # The measured level and the ERLE belong to the voice the session speaks
+    # with (ADR-0020); measuring the English default while playback uses the
+    # Chinese voice would tune the barge-in door to the wrong signal.
+    spoken = tts.synthesize(STIMULUS_SENTENCE, language=language)
     write_wav(path, spoken.samples, spoken.sample_rate)
     return path
 

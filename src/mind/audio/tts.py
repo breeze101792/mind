@@ -10,6 +10,8 @@ VOICES_NAME = "voices.bin"
 TOKENS_NAME = "tokens.txt"
 DATA_DIR_NAME = "espeak-ng-data"
 DEFAULT_THREADS = 2
+DEFAULT_LANGUAGE = "en"
+PADDING_MS = (0, 0)
 
 LANGUAGES = {
     "zh": {
@@ -47,6 +49,9 @@ class KokoroTTS:
         self._threads = threads
         self._silence_scale = silence_scale
         self._engines: dict[str, object] = {}
+        # Kokoro does not pad the clip; its inter-sentence pauses are
+        # `silence_scale`, which is prosody and not silence (ADR-0021).
+        self.padding_ms = PADDING_MS
 
     def _engine(self, language: str):
         if language not in self._engines:
@@ -81,8 +86,11 @@ class KokoroTTS:
         """Build the engine before the first real reply is waiting on it."""
         self.synthesize("ok")
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Spoken:
-        language = "zh" if _has_cjk(text) else "en"
+    def synthesize(
+        self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0
+    ) -> Spoken:
+        # One engine per language; the language is decided once per turn.
+        language = language if language in LANGUAGES else DEFAULT_LANGUAGE
         engine = self._engine(language)
         audio = engine.generate(text, sid=speaker, speed=speed)
         if audio.sample_rate == 0 or not audio.samples:
@@ -91,4 +99,5 @@ class KokoroTTS:
 
 
 def _has_cjk(text: str) -> bool:
+    """Still used by callers that have no turn: `say`, `compare`, calibration."""
     return any("\u4e00" <= char <= "\u9fff" for char in text)

@@ -151,7 +151,7 @@ class _SessionTTS:
         self.seconds = seconds
         self.rate = rate
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0):
+    def synthesize(self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0):
         samples = [0.1] * int(self.seconds * self.rate)
         return SimpleNamespace(samples=samples, sample_rate=self.rate, duration_s=len(samples) / self.rate)
 
@@ -212,7 +212,7 @@ def _run_session(
     )
     monkeypatch.setattr(app, "_asr", lambda loaded: asr if asr is not None else _SilentASR())
     monkeypatch.setattr(app, "_tts", lambda loaded: tts if tts is not None else _SessionTTS())
-    monkeypatch.setattr(app, "wav_frames", lambda *args, **kwargs: frames())
+    monkeypatch.setattr(app, "wav_frames", lambda *args, **kwargs: frames(rig))
     monkeypatch.setattr(app, "Speaker", make_player)
     if canceller is not None:
         monkeypatch.setattr(app, "_open_aec", lambda loaded: canceller)
@@ -263,7 +263,7 @@ def test_loud_playback_is_judged_on_the_residual_not_the_near_signal(cfg, monkey
         requests = tuple(rig.ledger.requests) if rig.ledger is not None else ()
         rig.phases.append((name, cancels(), requests))
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         # Our own echo comes back loud; AEC removes all of it.
         yield from _loud_frames(PAUSE_FRAMES * 2)
@@ -325,7 +325,7 @@ def test_door_mode_never_feeds_the_recogniser_below_the_threshold(cfg, monkeypat
     _SpyPipeline.fed = []
     monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from [[QUIET] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES * 3)]
         yield [0.0] * FRAME_SAMPLES
@@ -348,7 +348,7 @@ def test_a_burst_under_the_pause_threshold_does_nothing(cfg, monkeypatch):
     _SpyPipeline.fed = []
     monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         # Six chunks is 192 ms: under the 200 ms gate, so no pause and no cut.
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(6)]
@@ -371,7 +371,7 @@ def test_door_mode_cuts_the_turn_once_the_user_keeps_talking(cfg, monkeypatch):
     _SpyPipeline.fed = []
     monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES)]
         # The words land when the recogniser finishes, after the silence.
@@ -402,7 +402,7 @@ def test_door_mode_cuts_the_turn_once_the_user_keeps_talking(cfg, monkeypatch):
 def test_a_false_alarm_pauses_and_then_resumes_without_cutting_the_turn(cfg, monkeypatch):
     asr = _WordASR()
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         # One cough clears the gate; nothing follows it.
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
@@ -427,7 +427,7 @@ def test_a_false_alarm_pauses_and_then_resumes_without_cutting_the_turn(cfg, mon
 
 # T-AUD-47
 def test_speech_that_resumes_after_a_pause_still_commits(cfg, monkeypatch):
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         # A pause, a gap shorter than the grace window, then a real interruption.
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
@@ -475,7 +475,7 @@ def test_an_unusable_reference_rate_degrades_the_session_to_half_duplex(cfg, mon
 
         return _Unusable(rate)
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from _loud_frames(PAUSE_FRAMES * 4)
 
@@ -603,7 +603,7 @@ class _WordASR:
 def test_a_false_alarm_never_becomes_a_turn(cfg, monkeypatch):
     asr = _WordASR()
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         # One stray syllable clears the gate, then nothing follows it.
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
@@ -628,7 +628,7 @@ def test_a_false_alarm_never_becomes_a_turn(cfg, monkeypatch):
 def test_an_utterance_that_completes_while_paused_is_dropped(cfg, monkeypatch):
     asr = _WordASR()
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         # Enough to pause, then 1.3 s of audio silence: with AEC on, the
         # recogniser sees it and endpoints while we are still deciding.
@@ -656,7 +656,7 @@ def test_door_mode_counts_the_whole_segment_after_the_pause(cfg, monkeypatch):
     _SpyPipeline.fed = []
     monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
         # Above the vad threshold, below the door. From the pause on this is the
@@ -687,7 +687,7 @@ def test_a_cough_plus_the_buffered_echo_stays_under_the_floor(cfg, monkeypatch):
     monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
     asr = _ScriptedASR(["為"])
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
         # The device is still playing us: six frames of below-door level.
@@ -741,7 +741,7 @@ def test_door_mode_drops_a_recognised_fragment_under_the_commit_floor(cfg, monke
     """Words do not override the 500 ms floor: 384 ms pauses, then loses them."""
     asr = _ScriptedASR([SIX_CHARS])
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(UNDER_FLOOR_FRAMES)]
         # Silence until the recogniser finalises the fragment.
@@ -768,7 +768,7 @@ def test_half_duplex_plays_the_whole_answer_and_ignores_the_voice_over(cfg, monk
     monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
     answer_s = 1.0
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from _loud_frames(COMMIT_FRAMES + PAUSE_FRAMES)
         yield [0.0] * FRAME_SAMPLES
@@ -802,7 +802,7 @@ def test_half_duplex_plays_the_whole_answer_and_ignores_the_voice_over(cfg, monk
 def test_a_second_utterance_after_a_commit_becomes_a_second_turn(cfg, monkeypatch):
     asr = _ScriptedASR([FIRST_WORDS, SECOND_WORDS])
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from _loud_frames(COMMIT_FRAMES)
         yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
@@ -827,7 +827,7 @@ def test_a_second_utterance_after_a_commit_becomes_a_second_turn(cfg, monkeypatc
 def test_a_pause_in_the_last_samples_of_the_answer_still_commits(cfg, monkeypatch):
     """The buffered tail plays out while paused; the words still cut the turn."""
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         # The pause lands while the answer's last samples are still buffered.
         yield from _loud_frames(PAUSE_FRAMES)
@@ -1002,7 +1002,7 @@ def test_an_utterance_finalising_on_the_pause_frame_is_dropped(cfg, monkeypatch)
         lambda **kwargs: _UtterOnPausePipeline(finalise_on=PAUSE_FRAMES, text=SIX_CHARS),
     )
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from _loud_frames(PAUSE_FRAMES + 2)
         yield [0.0] * FRAME_SAMPLES
@@ -1024,7 +1024,7 @@ def test_a_whitespace_only_transcript_is_not_words(cfg, monkeypatch):
     """The pipeline strips a transcript, so spaces are the same as nothing."""
     asr = _ScriptedASR(["   "])
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from _loud_frames(COMMIT_FRAMES)
         yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
@@ -1060,7 +1060,7 @@ REPORT_DONE_EVENTS = [
 def test_cutting_a_reports_audio_after_its_turn_end_cancels_nothing(cfg, monkeypatch):
     """The report's `turn.end` precedes its audio, so there is no active turn."""
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from _loud_frames(COMMIT_FRAMES)
         yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
@@ -1108,7 +1108,7 @@ def test_degrading_to_half_duplex_while_paused_releases_the_pause(cfg, monkeypat
     monkeypatch.setattr(app, "_write", spy)
     canceller = _RaisingCanceller(fail_after=PAUSE_FRAMES + 1)
 
-    def frames():
+    def frames(rig):
         rig.playing.wait(timeout=WAIT_S)
         yield from _loud_frames(PAUSE_FRAMES)
         yield from _loud_frames(2)  # the canceller raises here

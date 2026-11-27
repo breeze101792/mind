@@ -17,8 +17,15 @@ from ..core.config import Config
 
 class TTSEngine(Protocol):
     name: str
+    # Optional, read with `getattr(tts, "padding_ms", (0, 0))`: how much silence
+    # this provider may pad around a clip. `(0, 0)` means "not measured, do not
+    # trim"; an engine that pads declares what it measured (ADR-0021).
+    # `stream_rate` is optional in the same way: the rate `stream()` yields, when
+    # it is not the 24 kHz every current engine converts to.
 
-    def synthesize(self, text: str, *, speaker: int = 0, speed: float = 1.0) -> Any: ...
+    def synthesize(
+        self, text: str, *, language: str | None = None, speaker: int = 0, speed: float = 1.0
+    ) -> Any: ...
 
     def warmup(self) -> None: ...
 
@@ -106,6 +113,8 @@ def _edge(cfg: Config) -> TTSEngine:
         voice_zh=cfg.audio.edge_voice_zh,
         rate=cfg.audio.edge_rate,
         pitch=cfg.audio.edge_pitch,
+        pad_lead_ms=cfg.audio.edge_pad_lead_ms,
+        pad_tail_ms=cfg.audio.edge_pad_tail_ms,
     )
 
 
