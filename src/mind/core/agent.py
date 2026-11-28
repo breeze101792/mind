@@ -10,6 +10,19 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .bus import EventBus, make_event, now_iso
+from .compression import (
+    CUT_MARKER_EN,
+    CUT_MARKER_ZH,
+    SUMMARY_MARKER,
+    SUMMARY_SYSTEM_PREFIX,
+    Compressor,
+    PromptBudget,
+    Unit,
+    estimate_messages,
+    fit,
+    group_turns,
+    heard_text,
+)
 from .config import Config
 from .jobs import ACTIVE_STATES, Budget, Job, JobManager, ToolRunner
 from .llm.base import Done, Message, Provider, TextDelta, ToolCalls, Usage
@@ -19,6 +32,7 @@ from .memory.store import (
     PLAYBACK_REASONS,
     REPORT_REF_PREFIX_INLINE,
     Memory,
+    SummaryRecord,
     TurnView,
     new_id,
 )
@@ -75,10 +89,6 @@ SOURCE_NAME_MIN_CHARS = 2
 SOURCE_CLAUSE_ZH = "依子代理所述，來源：{name}。"
 SOURCE_CLAUSE_EN = " According to the subagent, source: {name}."
 
-RECENT_TURNS = 40
-CUT_MARKER_ZH = "[這一回合你在第 {chars} 字之後被切斷，使用者沒有聽到後面的內容。]"
-CUT_MARKER_EN = "[This answer was cut off after character {chars}; the user did not hear the rest.]"
-
 PASSAGE_LABELS = {
     "user": "使用者說過的話",
     "assistant": "自己說過的話，未查證",
@@ -107,6 +117,7 @@ class TurnContext:
     display: list[str] = field(default_factory=list)
     tool_rounds: int = 0
     started: float = field(default_factory=time.monotonic)
+    user_seq: int = 0
 
 
 class Agent:
@@ -119,6 +130,7 @@ class Agent:
         jobs: JobManager,
         narration: Narration,
         memory: Memory,
+        compression: Compressor,
         frontends: Callable[[], int] | None = None,
     ) -> None:
         self._cfg = cfg
@@ -128,6 +140,7 @@ class Agent:
         self._jobs = jobs
         self._narration = narration
         self._memory = memory
+        self._compression = compression
         self._frontends = frontends or (lambda: 1)
         self._queues: dict[str, asyncio.Queue[TurnRequest]] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
@@ -244,8 +257,8 @@ class Agent:
             log.info("playback report for turn %s not recorded (duplicate or no session file)", turn)
 
     async def _assistant_view(self, session_id: str, turn_id: str) -> TurnView | None:
-        # Off the loop: the tail read is up to 256 KiB and arrives from a socket.
-        views = await asyncio.to_thread(self._memory.load_recent_turns, session_id, RECENT_TURNS)
+        # Off the loop: the read is up to 256 KiB and arrives from a socket.
+        views = await asyncio.to_thread(self._memory.load_recent_turns, session_id)
         for view in views:
             if view.role == "assistant" and view.turn_id == turn_id:
                 return view
@@ -341,64 +354,160 @@ class Agent:
                     )
                 )
 
-    async def _build_messages(self, request: TurnRequest) -> list[Message]:
-        memory_block = self._memory.load_permanent()
-        context: list[Message] = [{"role": "system", "content": SYSTEM_PROMPT}]
-        context.append(
-            {
-                "role": "system",
-                "content": (
-                    f"Now: {now_iso()}. Working directory: {self._cfg.path.parent}. "
-                    "Answer in the language the user used."
+    async def _build_units(
+        self, request: TurnRequest, summary: SummaryRecord | None, user_seq: int
+    ) -> list[Unit]:
+        units: list[Unit] = [
+            Unit("system", ({"role": "system", "content": SYSTEM_PROMPT},), "pin"),
+            Unit(
+                "env",
+                (
+                    {
+                        "role": "system",
+                        "content": (
+                            f"Now: {now_iso()}. Working directory: {self._cfg.path.parent}. "
+                            "Answer in the language the user used."
+                        ),
+                    },
                 ),
-            }
-        )
+                "pin",
+            ),
+        ]
+        memory_block = self._memory.load_permanent()
         if memory_block:
-            context.append({"role": "system", "content": f"Permanent memory:\n{memory_block}"})
+            units.append(
+                Unit("memory", ({"role": "system", "content": f"Permanent memory:\n{memory_block}"},), "pin")
+            )
         retrieved = await self._retrieve(request)
         if retrieved:
-            context.append({"role": "system", "content": retrieved})
+            units.append(Unit("retrieval", ({"role": "system", "content": retrieved},), "drop"))
         if self._running_jobs(request.session_id):
-            context.append(
-                {
-                    "role": "system",
-                    "content": (
-                        "A background lookup for this session is still running. If the user asks "
-                        "whether it is done, say it is still running and that you will report when it "
-                        "finishes. Do not start another lookup for the same question."
+            units.append(
+                Unit(
+                    "jobs",
+                    (
+                        {
+                            "role": "system",
+                            "content": (
+                                "A background lookup for this session is still running. If the user asks "
+                                "whether it is done, say it is still running and that you will report when it "
+                                "finishes. Do not start another lookup for the same question."
+                            ),
+                        },
                     ),
-                }
+                    "pin",
+                )
             )
         if request.kind == "user":
             language = "English" if _looks_english(request.text) else "Chinese"
-            context.append({"role": "system", "content": f"The user's message is in {language}. Reply in {language}."})
-            if request.source == "voice" and not request.job_ids:
-                context.append(
-                    {
-                        "role": "system",
-                        "content": "This is a spoken conversation. Answer in one short sentence, at most two. "
-                        "Say what matters, not how you found it. No lists, no headings, no code.",
-                    }
+            units.append(
+                Unit(
+                    "language",
+                    ({"role": "system", "content": f"The user's message is in {language}. Reply in {language}."},),
+                    "pin",
                 )
-        context.extend(_history_messages(self._memory.load_recent_turns(request.session_id, RECENT_TURNS)))
+            )
+            if request.source == "voice" and not request.job_ids:
+                units.append(
+                    Unit(
+                        "voice",
+                        (
+                            {
+                                "role": "system",
+                                "content": "This is a spoken conversation. Answer in one short sentence, at most two. "
+                                "Say what matters, not how you found it. No lists, no headings, no code.",
+                            },
+                        ),
+                        "pin",
+                    )
+                )
+        if summary is not None:
+            units.append(
+                Unit(
+                    "summary",
+                    (
+                        {
+                            "role": "system",
+                            "content": f"{SUMMARY_SYSTEM_PREFIX}{summary.text.strip()}\n{SUMMARY_MARKER}",
+                        },
+                    ),
+                    "pin",
+                )
+            )
+        since_seq = summary.covers[1] + 1 if summary is not None else 1
+        views = await asyncio.to_thread(self._memory.load_recent_turns, request.session_id, since_seq)
+        views = [view for view in views if view.seq != user_seq]
+        groups = group_turns(views)
+        split = max(len(groups) - self._cfg.context.min_recent_turns, 0)
+        for group in groups[:split]:
+            messages = tuple(_history_messages(group))
+            if messages:
+                units.append(Unit("history", messages, "drop"))
+        reserved = tuple(_history_messages([turn for group in groups[split:] for turn in group]))
+        if reserved:
+            units.append(Unit("reserved", reserved, "pin"))
         if request.job_ids:
-            context.append(
-                {
-                    "role": "system",
-                    "content": _report_intro(request) + self._report_payload(request.job_ids),
-                }
+            units.append(
+                Unit(
+                    "report",
+                    (
+                        {
+                            "role": "system",
+                            "content": _report_intro(request) + self._report_payload(request.job_ids),
+                        },
+                    ),
+                    "pin",
+                )
             )
             if request.kind == "report" and request.source == "voice":
-                context.append(
-                    {
-                        "role": "system",
-                        "content": "This is spoken: say the outcome in one or two short sentences. "
-                        "Keep the source name and any unconfirmed items.",
-                    }
+                units.append(
+                    Unit(
+                        "report-voice",
+                        (
+                            {
+                                "role": "system",
+                                "content": "This is spoken: say the outcome in one or two short sentences. "
+                                "Keep the source name and any unconfirmed items.",
+                            },
+                        ),
+                        "pin",
+                    )
                 )
         if request.kind == "user":
-            context.append({"role": "user", "content": request.text})
-        return context
+            units.append(Unit("user", ({"role": "user", "content": request.text},), "pin"))
+        return units
+
+    def _prepare(
+        self, units: list[Unit], tools: list[Any] | None, session_id: str, user_seq: int = 0
+    ) -> tuple[list[Message], int]:
+        """Estimate before every stream: schedule compression, then fit if over."""
+        messages = _flatten_units(units)
+        estimate = estimate_messages(messages, tools or ())
+        budget = PromptBudget.from_config(self._cfg, getattr(self._llm, "calibration_ratio", 1.0))
+        if budget.effective(estimate) >= budget.trigger:
+            # The compressor cannot see the system prompt, retrieval, report or
+            # schemas; the summary unit and the reserved history are added by
+            # choose_span itself, so they must not be counted twice.
+            fixed = estimate_messages(
+                [
+                    message
+                    for unit in units
+                    if unit.label not in ("summary", "reserved", "history")
+                    for message in unit.messages
+                ],
+                tools or (),
+            )
+            self._compression.schedule(
+                session_id, fixed_tokens=fixed, exclude_seq=user_seq or None
+            )
+        if budget.effective(estimate) >= budget.limit:
+            messages = fit(units, budget, tools or ())
+            estimate = estimate_messages(messages, tools or ())
+            if budget.effective(estimate) > budget.limit:
+                log.error(
+                    "ERR-AGT-005: prompt still over budget after fit (%d tokens)", budget.effective(estimate)
+                )
+        return messages, estimate
 
     async def _retrieve(self, request: TurnRequest) -> str:
         query = request.text
@@ -407,17 +516,13 @@ class Agent:
         if not query.strip():
             return ""
         passages = await asyncio.to_thread(self._memory.search_for_turn, query)
-        lines: list[str] = []
-        used = 0
-        for passage in passages:
-            line = _render_passage(passage)
-            used += len(line.encode())
-            if used > self._cfg.memory.retrieval_max_bytes:
-                break
-            lines.append(line)
+        lines = [_render_passage(passage) for passage in passages]
         if not lines:
             return ""
-        return "Excerpts from earlier sessions (history, not memory). Cite the id when you rely on it:\n" + "\n".join(lines)
+        return (
+            "Excerpts from earlier sessions (history, not memory). Cite the id when you rely on it:\n"
+            + "\n".join(lines)
+        )
 
     def _report_query(self, job_ids: list[str]) -> str:
         parts: list[str] = []
@@ -519,26 +624,35 @@ class Agent:
     async def _run_turn(self, request: TurnRequest) -> None:
         context = TurnContext(request)
         self._active[request.session_id] = context
+        self._compression.preempt(request.session_id)
         self._bus.publish(
             make_event("turn.start", session_id=request.session_id, turn_id=request.turn_id, kind=request.kind)
         )
         self._memory.active_session = request.session_id
-        await self._memory.append_turn(
+        context.user_seq = await self._memory.append_turn(
             request.session_id,
             {"role": "user", "ts": now_iso(), "text": request.text, "source": request.source},
         )
         reason = "complete"
         try:
-            messages = await self._build_messages(request)
+            summary = await asyncio.to_thread(self._memory.load_summary, request.session_id)
+            units = await self._build_units(request, summary, context.user_seq)
             tools = self._gateway.tool_specs_for_model(request.turn_id)
             while True:
+                messages, estimate = self._prepare(
+                    units, tools, request.session_id, context.user_seq
+                )
                 tool_calls_seen = None
                 # A thinking model spends the cap on reasoning and returns an
                 # empty answer, so 0 means "no cap"; brevity is the prompt's job.
                 cap = self._cfg.audio.voice_max_tokens
                 max_tokens = cap if request.source == "voice" and cap > 0 else None
                 async for event in self._llm.stream(
-                    messages, tools, cancel=context.cancel, max_tokens=max_tokens
+                    messages,
+                    tools,
+                    cancel=context.cancel,
+                    max_tokens=max_tokens,
+                    expected_prompt_tokens=estimate,
                 ):
                     if context.cancel.is_set():
                         reason = "interrupted"
@@ -570,13 +684,15 @@ class Agent:
                 if context.tool_rounds > self._cfg.tools.max_tool_rounds:
                     reason = "budget"
                     break
-                outcome = await self._run_tools(context, messages, tool_calls_seen)
+                outcome, unit = await self._run_tools(context, tool_calls_seen)
                 if outcome == "suspended":
                     reason = "suspended"
                     break
                 if outcome == "cancelled":
                     reason = "interrupted"
                     break
+                if unit is not None:
+                    units.append(unit)
                 reason = "complete"
         except Exception:
             # A build, retrieval, or gateway failure never produced an answer:
@@ -606,7 +722,7 @@ class Agent:
             return None, True
         return waiter.result(), False
 
-    async def _run_tools(self, context: TurnContext, messages: list[Message], calls: Any) -> str:
+    async def _run_tools(self, context: TurnContext, calls: Any) -> tuple[str, Unit | None]:
         title = calls[0].name if len(calls) == 1 else f"{calls[0].name} +{len(calls) - 1}"
         job = await self._jobs.create(
             session_id=context.request.session_id,
@@ -633,11 +749,11 @@ class Agent:
                 waited, cancelled = await self._wait_inline(context, job.job_id)
                 if cancelled:
                     await self._jobs.cancel(job.job_id, reason="turn-cancelled")
-                    return "cancelled"
+                    return "cancelled", None
             if waited is None:
                 self._suspended[context.request.turn_id] = job.job_id
-                return "suspended"
-        messages.append(
+                return "suspended", None
+        messages: list[Message] = [
             {
                 "role": "assistant",
                 "content": "".join(context.display),
@@ -650,7 +766,7 @@ class Agent:
                     for call in calls
                 ],
             }
-        )
+        ]
         payload = job.result.payload if job.result else []
         for index, call in enumerate(calls):
             item = payload[index] if isinstance(payload, list) and index < len(payload) else {}
@@ -671,18 +787,23 @@ class Agent:
                     "content": content,
                 }
             )
-        return "continue"
+        return "continue", Unit(f"tools-{context.tool_rounds}", tuple(messages), "shrink")
 
     async def _run_report(self, request: TurnRequest) -> None:
         context = TurnContext(request)
         self._active[request.session_id] = context
+        self._compression.preempt(request.session_id)
         self._bus.publish(
             make_event("turn.start", session_id=request.session_id, turn_id=request.turn_id, kind=request.kind)
         )
         reason = "complete"
         try:
-            messages = await self._build_messages(request)
-            async for event in self._llm.stream(messages, None, cancel=context.cancel):
+            summary = await asyncio.to_thread(self._memory.load_summary, request.session_id)
+            units = await self._build_units(request, summary, context.user_seq)
+            messages, estimate = self._prepare(units, None, request.session_id)
+            async for event in self._llm.stream(
+                messages, None, cancel=context.cancel, expected_prompt_tokens=estimate
+            ):
                 if isinstance(event, TextDelta):
                     context.display.append(event.text)
                 elif isinstance(event, Done):
@@ -933,6 +1054,10 @@ def speech_texts(narration: str, display_text: str, source: str) -> tuple[str, s
     return narration, f"{narration}{display_text}"
 
 
+def _flatten_units(units: list[Unit]) -> list[Message]:
+    return [message for unit in units for message in unit.messages]
+
+
 def _history_messages(views: list[TurnView]) -> list[Message]:
     """Recent turns as chat messages; a cut turn keeps only what was heard."""
     messages: list[Message] = []
@@ -940,18 +1065,18 @@ def _history_messages(views: list[TurnView]) -> list[Message]:
         if view.role == "user":
             messages.append({"role": "user", "content": view.display_text})
             continue
-        content = _assistant_content(view)
+        content = heard_text(
+            {
+                "role": "assistant",
+                "narration_text": view.narration_text,
+                "display_text": view.display_text,
+                "spoken_text": view.spoken_text,
+                "heard_chars": view.heard_chars,
+            }
+        )
         if content:
             messages.append({"role": "assistant", "content": content})
     return messages
-
-
-def _assistant_content(view: TurnView) -> str:
-    if view.heard_chars is not None and view.heard_chars < len(view.display_text):
-        heard = view.display_text[: view.heard_chars]
-        template = CUT_MARKER_EN if _looks_english(view.display_text) else CUT_MARKER_ZH
-        return f"{view.narration_text}{heard}\n{template.format(chars=view.heard_chars)}"
-    return view.spoken_text or view.display_text
 
 
 def _render_payload_item(

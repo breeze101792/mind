@@ -31,6 +31,7 @@ import pytest
 from mind.core import agent as agent_module
 from mind.core import config as config_module
 from mind.core.bus import EventBus
+from mind.core.compression import Compressor
 from mind.core.jobs import JobManager
 from mind.core.llm import ollama
 from mind.core.mcp.manager import MCPManager
@@ -204,13 +205,18 @@ async def live_stack(tmp_path: Path, *, web: str | None = None):
         "subagent", build_subagent_server(provider=provider, gateway=gateway, memory=memory, cfg=cfg)
     )
 
-    agent = agent_module.Agent(cfg, bus, provider, gateway, jobs, narration, memory, frontends=lambda: 1)
+    compressor = Compressor(cfg, provider, memory)
+    agent = agent_module.Agent(
+        cfg, bus, provider, gateway, jobs, narration, memory, compressor, frontends=lambda: 1
+    )
     await agent.start()
     narration_task = asyncio.create_task(narration.run())
     try:
         yield Stack(cfg=cfg, agent=agent, bus=bus, memory=memory, mcp=mcp, workspace=workspace)
     finally:
         await agent.stop()
+        compressor.preempt(None)
+        await compressor.aclose()
         narration.stop()
         narration_task.cancel()
         with suppress(asyncio.CancelledError):

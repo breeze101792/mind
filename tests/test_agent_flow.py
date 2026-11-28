@@ -267,3 +267,37 @@ async def test_voice_turn_sends_no_token_cap_by_default(cfg, mcp_server):
     assert provider.kwargs[0]["max_tokens"] is None, (
         "a thinking model spends the cap on reasoning and returns an empty answer"
     )
+
+
+async def test_run_tools_returns_the_tool_pair_as_one_shrinkable_unit(cfg, mcp_server):
+    """ADR-0022: `_run_tools` returns the unit instead of mutating the message list."""
+    from mind.core.agent import TurnContext, TurnRequest
+    from mind.core.llm.base import ToolCall
+
+    async with agent_stack(cfg, mcp_server, [Script(["ok"])]) as stack:
+        request = TurnRequest(
+            kind="user", turn_id="turn-x", session_id="s-run", text="go", source="cli"
+        )
+        context = TurnContext(request)
+        stack.memory.active_session = "s-run"
+        outcome, unit = await stack.agent._run_tools(
+            context, (ToolCall("call-1", "t.echo", {"x": "42"}),)
+        )
+
+    assert outcome == "continue"
+    assert unit is not None
+    assert unit.label == "tools-0"
+    assert unit.policy == "shrink"
+    assistant, tool = unit.messages
+    assert assistant["role"] == "assistant"
+    assert assistant["tool_calls"] == [
+        {
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "t.echo", "arguments": '{"x": "42"}'},
+        }
+    ]
+    assert tool["role"] == "tool"
+    assert tool["tool_call_id"] == "call-1"
+    assert tool["name"] == "t.echo"
+    assert tool["content"] == "echo:42"

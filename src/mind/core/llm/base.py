@@ -63,4 +63,6 @@ class Provider(Protocol):
         temperature: float = 0.7,
         max_tokens: int | None = None,
         cancel: asyncio.Event | None = None,
+        first_token_ms: int | None = None,
+        expected_prompt_tokens: int | None = None,
     ) -> AsyncIterator[LLMEvent]: ...

@@ -16,6 +16,7 @@ import pytest
 from mind.core import config as config_module
 from mind.core.agent import Agent
 from mind.core.bus import EventBus
+from mind.core.compression import Compressor
 from mind.core.jobs import JobManager
 from mind.core.llm.ollama import OllamaProvider
 from mind.core.mcp.manager import MCPManager
@@ -56,7 +57,8 @@ async def test_three_turn_conversation(live_config):
     jobs = JobManager(cfg, bus, narration, memory)
     jobs.set_gateway(gateway)
     provider = OllamaProvider(cfg.llm)
-    agent = Agent(cfg, bus, provider, gateway, jobs, narration, memory, frontends=lambda: 1)
+    compressor = Compressor(cfg, provider, memory)
+    agent = Agent(cfg, bus, provider, gateway, jobs, narration, memory, compressor, frontends=lambda: 1)
     await agent.start()
     narration_task = asyncio.create_task(narration.run())
     subscription = bus.subscribe("conversation")
@@ -78,6 +80,8 @@ async def test_three_turn_conversation(live_config):
             print(f"\nturn {index}: {answers[-1][:160]}")
     finally:
         await agent.stop()
+        compressor.preempt(None)
+        await compressor.aclose()
         await mcp.stop()
         narration.stop()
         narration_task.cancel()

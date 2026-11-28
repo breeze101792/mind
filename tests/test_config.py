@@ -139,3 +139,74 @@ def test_report_hold_max_ms_must_be_a_non_negative_integer(tmp_path, value):
         config_module.load(write(tmp_path, body))
     assert exc.value.code == "ERR-CFG-004"
     assert exc.value.field == "narration.report_hold_max_ms"
+
+
+# T-CTX-03 / ADR-0022: every rejected `[context]` value
+
+
+def with_sections(tmp_path, context: str, llm: str = ""):
+    body = BASE.replace(
+        'model = "mock"',
+        'model = "mock"\ncontext_budget_tokens = 24000\ncompletion_reserve_tokens = 1024',
+    )
+    if llm:
+        body = body.replace("completion_reserve_tokens = 1024", llm)
+    body += "\n[context]\n" + context
+    return write(tmp_path, body)
+
+
+@pytest.mark.parametrize(
+    "context,field",
+    [
+        ("resume_below = 0.0", "context.resume_below"),
+        ("compress_at = 0.80\nresume_below = 0.80", "context.compress_at"),
+        ("compress_at = 1.2", "context.compress_at"),
+        ("compress_first_token_ms = 30000\nsummary_timeout_ms = 30000", "context.compress_first_token_ms"),
+        ("fidelity_min = 1.5", "context.fidelity_min"),
+        ("fidelity_min = -0.1", "context.fidelity_min"),
+        ("memory_ops_max = -1", "context.memory_ops_max"),
+        ("min_compress_turns = 0", "context.min_compress_turns"),
+        ("min_recent_turns = 0", "context.min_recent_turns"),
+        ("summary_max_tokens = 0", "context.summary_max_tokens"),
+        ("max_attempts_per_span = 0", "context.max_attempts_per_span"),
+        ("max_span_bytes = 0", "context.max_span_bytes"),
+        ("max_compress_tokens = 0", "context.max_compress_tokens"),
+    ],
+)
+def test_context_rejects_each_invalid_key(tmp_path, context, field):
+    path = with_sections(tmp_path, context)
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(path)
+    assert exc.value.code == "ERR-CFG-004"
+    assert exc.value.field == field
+
+
+def test_context_unknown_key_is_rejected(tmp_path):
+    path = with_sections(tmp_path, "bogus = 1")
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(path)
+    assert exc.value.code == "ERR-CFG-003"
+    assert exc.value.field == "context.bogus"
+
+
+@pytest.mark.parametrize(
+    "context,field",
+    [
+        ('compress_at = "high"', "context.compress_at"),
+        ("min_recent_turns = true", "context.min_recent_turns"),
+    ],
+)
+def test_context_rejects_the_wrong_type(tmp_path, context, field):
+    path = with_sections(tmp_path, context)
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(path)
+    assert exc.value.code == "ERR-CFG-004"
+    assert exc.value.field == field
+
+
+def test_completion_reserve_must_be_below_the_context_budget(tmp_path):
+    path = with_sections(tmp_path, "", llm="completion_reserve_tokens = 24000")
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(path)
+    assert exc.value.code == "ERR-CFG-004"
+    assert exc.value.field == "llm.completion_reserve_tokens"

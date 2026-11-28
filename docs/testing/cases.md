@@ -1,6 +1,6 @@
 # 測試案例
 
-狀態：draft · 更新：2026-11-27 · 策略見 `TEST_PLAN.md`
+狀態：draft · 更新：2026-11-28（ADR-0022：CTX 案例）· 策略見 `TEST_PLAN.md`
 
 `層`：U 單元、I 整合、S 靜態、H 實機、M 手動（需真實模型）。
 預期結果寫成可判定的句子；「恰好一次」「不得出現」這類字樣即為斷言。
@@ -35,6 +35,41 @@
 | T-LLM-03 | U | 工具參數分多個 chunk 傳入 | 組裝為完整 JSON 物件 |
 | T-LLM-04 | U | 注入首字超時 | 不重試，`Done(error)` |
 | T-LLM-05 | M | 對真實 Ollama 端點送一則 | 有串流輸出；記錄首字時間（CI 無端點時 skip） |
+
+## 上下文（CTX，P1.4）
+
+| ID | 層 | 內容 | 預期 |
+| --- | --- | --- | --- |
+| T-CTX-01 | U | 估算「中文 1000 字 + 英文 4500 字元」 | 與 `1000/1.84 + 4500/4.49` 的差 ≤2%；純英文 4500 字元估 ≈1000 tokens |
+| T-CTX-02 | U | 空字串、單字元、10 萬字元、含工具 schema 的訊息清單 | 空字串回 0；同一輸入兩次結果相同；含 schema 的估算嚴格大於不含 |
+| T-CTX-03 | U | 估算 79.9% 與 80.0% × `limit` | 前者不排壓縮；後者排一次；`ratio=1.3` 時兩者都以放大後的估算判斷 |
+| T-CTX-04 | U | 100 組歷史、估算 80%、`resume_below` 0.65 與 0.40 各一次 | 兩者都只取最短前綴；0.65 的覆蓋組數嚴格少於 0.40；覆蓋的原文 tokens ≤ `max_compress_tokens` |
+| T-CTX-05 | U | 觸發壓縮後檢查 `covers` | 最近 `min_recent_turns`（8）組的 seq 全部在覆蓋範圍之外；`start_seq = 上一份 covers[1]+1` |
+| T-CTX-06 | U | 歷史含報告回合（只有 assistant）、被插話的回合、本回合的 user 記錄 | 邊界落在群組之間；報告回合自成一群；本回合 user_seq 不進歷史；保留區第一則不是落單的 assistant |
+| T-CTX-07 | I | 工具續答 3 輪，第 2 輪前摘要就緒 | 摘要只在下一回合換入；同一回合內 3 次 `stream()` 看到的歷史一致 |
+| T-CTX-08 | I | 換入前後比對 `messages[-2*min_recent_turns:]` | 逐位元組相同；只有前綴被摘要取代 |
+| T-CTX-09 | I | 寫入摘要 → 重開 Memory → `load_summary()` | 取回最後一筆，`covers`／`text`／`fidelity` 完整；`load_recent_turns()` 不含它；索引沒有新文件 |
+| T-CTX-10 | U | 被插話的回合（`heard_chars` 小於 `display_text`）進壓縮輸入 | 內容是 `narration_text + display_text[:heard_chars]` 加切斷標記；未播出的尾段不出現 |
+| T-CTX-11 | U | 摘要漏掉原文 40% 的數字與名稱 | `fidelity < 0.80`；不寫入摘要、不寫記憶；失敗次數 +1，達 `max_attempts_per_span` 後才不再排程 |
+| T-CTX-12 | I | 兩個 session 各有壓縮在飛，其中一個收到 `input.text` | 只有該 session 的壓縮被取消；另一個照常完成 |
+| T-CTX-13 | I | 同一個 `start_seq` 連續失敗 3 次 | 第 4 次不再排程；`start_seq` 前進後重新計數；每次都有 warning；對話照常 |
+| T-CTX-14 | I | `memory_candidate` 與既有記憶重疊 90% | 程式不寫入；記憶稽核有一筆拒絕紀錄 |
+| T-CTX-15 | I | 壓縮回傳 `save_summary` 但沒有 `memory_candidate` | 永久記憶數量不變；沒有任何記憶稽核 |
+| T-CTX-16 | U | 估算 105%：8 輪工具結果 + 舊歷史 + 檢索 | 先 shrink 工具內容（前 50%／後 25%＋省略標記）；再 drop 檢索；最後才 drop 保留區之外的歷史；`pin` 不動 |
+| T-CTX-17 | U | 安全網縮到第 3 輪工具結果 | `assistant(tool_calls)` 與其 `tool` 訊息成對保留或成對缺席；不得出現孤兒 `role=tool` |
+| T-CTX-18 | U | 假 provider：有／沒有 `include_usage`；`prompt_tokens` 只有估算的 50% | 有 usage 時保留並校正；沒有時不校正；50% 時記 `ERR-LLM-005`，不採用該值校正 |
+| T-CTX-19 | I | 200 回合腳本對話（`tests/test_compression_turns.py`），連壓 ≥3 次 | 每次壓縮都送上一份摘要；`covers[0]` 固定、`covers[1]` 嚴格遞增且無缺口；換入前後尾巴逐位元組相同；prompt 不超過 `limit`；第一回合的事實仍在摘要鏈或 `memory.search` 查得到；原文 200/200 可回溯 |
+| T-CTX-20 | H | 壓縮在飛時對語音前端說話（同機） | 首字 p95 不變差超過 5%（REQ-CONV-001） |
+| T-CTX-21 | I | 摘要寫入時 `sessions/` 唯讀 | 記 `ERR-CTX-002` warning；回合、索引與既有摘要不受影響；下次觸發再試 |
+| T-CTX-22 | U | `span_as_heard()` 對 user／assistant／被插話三種記錄 | 角色標籤保留；被插話的只取聽到的部分；沒有 `playback` 時取 `spoken_text or display_text` |
+| T-CTX-23 | U | 假 provider 記錄 `stream()` 的參數 | 壓縮請求帶 `first_token_ms=compress_first_token_ms`、`max_tokens=summary_max_tokens`，外層截止時間為 `summary_timeout_ms`；對話請求不帶這些值 |
+| T-CTX-24 | I | 100 組歷史、沒有任何摘要，`load_recent_turns(since_seq=1)` | 回傳 100 組（不是 40）；`since_seq` 落在 256 KiB 之外時從檔頭補讀 |
+| T-CTX-25 | I | 被覆蓋的最後一輪有 `playback` 記錄（seq 大於 `end_seq`） | `load_span` 把它一起取出；摘要輸入只含聽到的前綴，不含未播出的尾巴 |
+| T-CTX-26 | U | 被覆蓋的原文含插話切斷標記與 `User:`／`Assistant:` 標籤 | `retained_facts` 不把標記與角色標籤當事實；事實齊全的摘要得 1.0 |
+| T-CTX-27 | U | 每一組都大於 `max_compress_tokens / min_compress_turns` | 仍然壓到上限允許的最大前綴，不是回 `None` |
+| T-CTX-28 | I | 超預算只由工具 schema 造成（訊息本身在 `limit` 之下） | 安全網把 prompt 壓回 `limit` 之下；不記 `ERR-AGT-005` |
+| T-CTX-29 | I | 同一 session 連續先占兩次，第三次回合開始 | 第三次不取消，摘要完成；被取消的那兩次沒有寫入任何記錄 |
+| T-CTX-30 | U | `schedule(exclude_seq=本回合 user_seq)` | 該 seq 不進 `choose_span` 的群組，也不會被 `covers` 覆蓋 |
 
 ## 實模型（MODEL，`-m model`，需本機 Ollama）
 
@@ -73,6 +108,10 @@
 | T-MEM-24 | I | `.mind/reports/*.json` 的 `duration_ms` 是字串、`sources: [1]` | 跳過該檔並記 warning（`ERR-MEM-008`），`ensure_layout` 不拋例外 |
 | T-MEM-25 | U | `report:../../x` 於 `show`／`write_report`／`load_report` | 拒絕並回 `ERR-MEM-007` 文字；不組出 `.mind/` 外的路徑 |
 | T-MEM-26 | U | `show("report:<id>")` | 回傳含 `fetched`（tool／target／ok），且 `fetched` 在縮減順序中先於 `sources` |
+| T-MEM-27 | I | 追加 `role="summary"` 後重讀 | `load_summary()` 取回最後一筆；`load_recent_turns()` 不含它；索引沒有新文件 |
+| T-MEM-28 | U | `search()` 回傳結果總位元組超過 `retrieval_max_bytes` | 截到上限為止，至少回一筆；呼叫端不再重複截 |
+| T-MEM-29 | I | 事件圈與另一個執行緒同時 `write_memory` 20 次 | 20 個 `MEM-` id 互不重複；檔案數等於成功次數；索引與檔案一致；事件圈沒有被 glob 卡住 |
+| T-MEM-30 | I | 1 MiB session 檔，`load_span(1, N)` | 回傳範圍內全部記錄；不受 256 KiB tail 限制；大於 `max_span_bytes` 時回空並記 warning |
 
 ## MCP（MCP）
 
@@ -480,13 +519,16 @@
 | ERR-CFG-001～007 | T-CFG-01、T-CFG-06～09 |
 | ERR-BUS-001 | T-BUS-05 |
 | ERR-LLM-001～004 | T-LLM-04、T-LLM-06、T-LLM-07 |
+| ERR-LLM-005 | T-CTX-18 |
 | ERR-MCP-001～007 | T-MCP-02、T-MCP-06、T-MCP-07、T-MCP-04 |
 | ERR-GW-001～006 | T-GW-13、T-GW-02、T-GW-09、T-GW-04、T-GW-11、T-GW-12 |
 | ERR-NAR-001～003 | T-NAR-12、T-NAR-13、T-NAR-14 |
 | ERR-JOB-001～005 | T-JOB-09、T-JOB-07、T-JOB-11、T-JOB-08、T-JOB-12 |
-| ERR-AGT-001～006 | T-SYS-02、T-CONV-02、T-AGT-11、T-AGT-10、T-AGT-01、T-AGT-06 |
+| ERR-AGT-001～005 | T-SYS-02、T-CONV-02、T-AGT-11、T-AGT-10、T-CTX-16 |
+| ERR-AGT-006 | T-AGT-06 |
 | ERR-MEM-001～006 | T-MEM-02、T-MEM-03、T-MEM-13、T-MEM-14、T-SYS-01、T-MEM-12 |
 | ERR-MEM-007～008 | T-MEM-21、T-MEM-19（損毀記錄被跳過） |
+| ERR-MEM-009 | T-MEM-30 |
 | ERR-SUB-001～005 | T-SUB-03、T-SUB-12、T-SUB-13 |
 | ERR-DMN-001～005 | T-DMN-06、T-DMN-02、T-DMN-04 |
 | ERR-SH（工具回應） | T-SH-01～04 |
@@ -496,6 +538,7 @@
 | ERR-AUD-006 | T-AUD-26、T-AUD-29 |
 | ERR-AUD-007 | T-AUD-25 |
 | ERR-AUD-008 | T-AUD-94、T-AUD-97 |
+| ERR-CTX-001～004 | T-CTX-13（001、004）、T-CTX-21（002）、T-CTX-11（003） |
 
 ## 真實對話（LIVE，層 M，需真模型）
 

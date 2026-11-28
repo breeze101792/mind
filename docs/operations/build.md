@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Python | ≥ 3.11 | MCP SDK 宣稱 ≥3.10，README 寫 3.11+；以 wheel 實測為準（`research/mcp-facts.md`） |
 | 套件管理 | `uv` | 鎖檔 `uv.lock` 入版控 |
-| 測試 | `pytest` + `pytest-asyncio` | |
+| 測試 | `pytest` + `pytest-asyncio` + `pytest-cov` | |
 | 執行 | `uv run` | 不安裝到系統；無 console script |
 | 型別 | `ruff` + `mypy --strict`（新程式碼） | 不追求全專案 strict，先守住 `core/` |
 | 格式化 | `ruff format` | 與 lint 同工具，減少設定 |
@@ -69,6 +69,7 @@ uv run mypy src/mind/core
 ```bash
 scripts/venv.sh init                # 建立 .venv_<host> 並安裝依賴（有 uv 用 uv sync）
 scripts/venv.sh run python -m pytest -q
+scripts/venv.sh run python -m pytest -q --cov=mind.core.compression --cov-branch  # 覆蓋率
 scripts/venv.sh run mind daemon
 scripts/venv.sh python -c "import sys; print(sys.prefix)"
 scripts/venv.sh path                # 印出這臺機器的環境目錄

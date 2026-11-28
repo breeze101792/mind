@@ -1,6 +1,6 @@
 # 資料模型
 
-狀態：draft · 更新：2026-11-18
+狀態：draft · 更新：2026-11-28（ADR-0022：`summary` 記錄）
 
 所有**持久資料**位於 repo 內的 `.mind/`（`data_dir` 預設值，相對 `mind.toml` 所在目錄解析）。socket 與 pid 等**執行期檔案**不放這裡，見 `operations/deploy.md` §3。刪除 `.mind/` 即移除全部使用者資料。所有記錄都帶 `schema_version`（整數），升級時遞增並提供遷移。
 
@@ -87,6 +87,21 @@
 - 由 `speech.report` 觸發，可在該回合 `turn.end` 之後寫入；只追加，不改寫 assistant 記錄。
 - 不進 FTS 索引，不計入 `max_turns` 的回合數。
 - 下一回合的 context 用 `display_text[:heard_chars]` 取代該回合的內容，並附一行切斷標記。
+
+**summary**（壓縮後的摘要；ADR-0022）
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `covers` | `[int, int]` | 被這份摘要覆蓋的 `seq` 範圍，含頭含尾；由程式計算的連續前綴（不是從 1 開始也可以：第一份的起點是當時最舊的未覆蓋 seq） |
+| `text` | string | 摘要本體，≤ `context.summary_max_tokens`（以工具輸出的長度約束） |
+| `model` | string | 產生它的 provider/model，供日後判斷品質 |
+| `fidelity` | number | 保真檢查的分數（0–1）；低於 `context.fidelity_min` 的摘要不會被寫入 |
+| `schema_version` | int | 與其他記錄相同 |
+
+- 只追加，不改寫任何既有記錄；同一 session 可以有多筆，`load_summary()` 取最後一筆。
+- 不進 FTS 索引。原始 user／assistant 記錄仍保留且仍被索引，`memory.search`／`memory.show` 照樣查得到被覆蓋的內容。
+- `load_recent_turns()` 必須跳過它；它不是對話訊息。
+- 讀取不需要遷移：既有讀者對未知 `role` 已經回 `None`（`_indexable`），只是本版之前沒有 producer。
 
 ## 3. 永久記憶（markdown ＋ front matter）
 
@@ -192,7 +207,9 @@ CREATE VIRTUAL TABLE doc_fts USING fts5(
 
 ## 9. 稽核
 
-每行一筆，欄位：`ts`、`session_id`、`call_id`、`server`、`tool`、`args`（完整，已遮罩敏感值）、`decision`、`outcome`、`bytes`、`duration_ms`。保留 12 個月，按月分檔。
+工具呼叫：`audit/tools-<YYYY-MM>.jsonl`，每行一筆，欄位 `ts`、`session_id`、`call_id`、`server`、`tool`、`args`（完整，已遮罩敏感值）、`decision`、`outcome`、`bytes`、`duration_ms`。保留 12 個月，按月分檔。
+
+記憶寫入（含壓縮產生的候選）：`audit/memory-<YYYY-MM>.jsonl`，每行一筆，欄位 `ts`、`session_id`、`source`（`tool` / `compression`）、`action`（`add` / `rejected`）、`memory_id?`、`reason`、`summary_seq?`、`overlap?`（被拒時的重疊比例）。由 MOD-0009 寫入，不經 gateway。
 
 ## 10. 報告記錄（`.mind/reports/<report_id>.json`）
 

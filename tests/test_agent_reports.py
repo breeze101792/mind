@@ -762,7 +762,7 @@ async def test_budget_and_interrupted_with_text_keep_the_batch(cfg, mcp_server):
 
 # T-AGT-46
 async def test_a_failed_context_build_puts_the_batch_back(cfg, mcp_server, monkeypatch):
-    """`_build_messages()` throwing must not look like a delivered report.
+    """`_build_units()` throwing must not look like a delivered report.
 
     The turn still ends `reason=error` with the fallback sentence written, so
     the record alone would suggest a report; only the batch says otherwise.
@@ -773,12 +773,12 @@ async def test_a_failed_context_build_puts_the_batch_back(cfg, mcp_server, monke
         original = stack.memory.load_recent_turns
         failures = 1
 
-        def flaky(session_id: str, max_turns: int = 40):
+        def flaky(session_id: str, since_seq: int = 1):
             nonlocal failures
             if failures:
                 failures -= 1
                 raise OSError("session file unreadable")
-            return original(session_id, max_turns)
+            return original(session_id, since_seq)
 
         monkeypatch.setattr(stack.memory, "load_recent_turns", flaky)
 

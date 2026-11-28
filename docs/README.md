@@ -1,6 +1,6 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1、P1.2、P1.3 已實作；P2 進行中，ADR-0013～0021 已實作；P2 剩下按鍵／喚醒詞觸發、語音確認、Silero VAD、`asr.partial` 上報、ruff／mypy 與 `door` 的實機 10 分鐘觀察）· 更新：2026-11-27
+狀態：draft（P1、P1.1、P1.2、P1.3、P1.4 已實作；P2 進行中，ADR-0013～0022 已實作；P2 剩下按鍵／喚醒詞觸發、語音確認、Silero VAD、`asr.partial` 上報、ruff／mypy 與 `door` 的實機 10 分鐘觀察）· 更新：2026-11-28
 
 ## 這是什麼
 
@@ -22,15 +22,15 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 116 條可驗證需求。
+2. `requirements/requirements.md` — 130 條可驗證需求。
 3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/conversation-state-machine.md` — 對話狀態機的權威圖；改動執行緒、閘門、插話或報告路徑前先看它。
 6. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
 7. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-8. `testing/` — 策略、376 個測試案例、追溯矩陣。
+8. `testing/` — 策略、410 個測試案例、追溯矩陣。
 9. `operations/` — 建置、佈署、依賴與授權。
-10. `architecture/decisions/` — 十八個決策與被否決的替代方案。
+10. `architecture/decisions/` — 二十二個決策與被否決的替代方案。
 11. `research/` — 語音與 MCP 的事實查證（含來源）。
 
 ## 文件索引
@@ -38,7 +38,7 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 116 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／SYS） | draft |
+| REQ | `requirements/requirements.md` | 130 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／CTX／SYS） | draft |
 | — | `requirements/flows.md` | F-01～F-12 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
@@ -56,6 +56,7 @@
 | MOD-0012 | `architecture/modules/toolshell.md` | 自家唯讀 shell MCP server | draft |
 | MOD-0013 | `architecture/modules/subagents.md` | 子代理：獨立 context、受限工具、預算、摘要 | draft |
 | MOD-0014 | `architecture/modules/websearch.md` | 自家網頁取用 MCP server：搜尋與抓取 | draft |
+| MOD-0015 | `architecture/modules/compression.md` | prompt 估算、安全網精簡、背景壓縮與記憶 gate | draft |
 | — | `architecture/data-model.md` | 實體、欄位、儲存、生命週期、遷移 | draft |
 | — | `architecture/conversation-state-machine.md` | 對話狀態機的權威圖（Mermaid）：執行緒、擷取、插話、播放、報告；**改動狀態機或常數時必須同步** | current |
 | ADR-0001 | `architecture/decisions/ADR-0001-cascade-voice.md` | 串接式語音而非即時音訊模型 | accepted |
@@ -79,11 +80,12 @@
 | ADR-0019 | `architecture/decisions/ADR-0019-synthesis-and-playback-are-two-stages.md` | 合成與播放是兩個階段，中間一個 clip；epoch 擋遲到的音訊 | accepted（已實作） |
 | ADR-0020 | `architecture/decisions/ADR-0020-one-voice-per-turn.md` | 聲音在回合層級決定；取代 ADR-0009 | accepted（已實作） |
 | ADR-0021 | `architecture/decisions/ADR-0021-trim-provider-padding.md` | 頭尾靜音由 provider 宣告、播放側修剪 | accepted（已實作） |
+| ADR-0022 | `architecture/decisions/ADR-0022-context-compression.md` | 上下文以壓縮為主，丟棄只當安全網；80% 觸發、保留最近 8 組、記憶只新增 | accepted（已實作） |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 376 個測試案例（含 12 個需真模型的對話案例、11 個校正案例） | draft |
+| T | `testing/cases.md` | 410 個測試案例（含 12 個需真模型的對話案例、11 個校正案例、30 個 CTX 案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -131,7 +133,8 @@
 - 顯示層已實作：`audio/display.py`（MOD-0011「顯示層」，T-AUD-38～43、45 主機通過，T-AUD-44 實機未執行）。partial 只印新增的字，一句話佔一個段落；回答與 partial 不會互相插入；沒有游標控制。`frontends/cli.py` 的流式輸出不在此輪。
 - 未解問題：`requirements.md` 的 OPEN-1（說話者辨識）、OPEN-3（記憶漂移）、OPEN-5（來源可被捏造，`sources`／`fetched` 已分開存放，尚無自動比對）與 OPEN-6（檢索排序）。
 - P1.3（報告引註與回溯查詢）已實作：footer 解析、`.mind/reports/`、`memory.search`／`memory.show`、報告 renderer 與來源子句。`mind.toml` 已加 `[reports]` 與兩個工具權限，**daemon 需重啟**才生效。
-- 下一步是語音確認（audio 前端不答 `permission.request`，語音回合遇到 `ask` 只能等 `timeout_voice_ms`）與 context 裁切（`context_budget_tokens` 仍沒有消費者）；按鍵／喚醒詞觸發排在 P2 尾端。
+- P1.4（上下文壓縮）已實作：ADR-0022 ＋ MOD-0015。80% 觸發、背景壓縮、保留最近 8 組原句、摘要只在回合邊界換入、原文永久保留；超預算時才走安全網（先縮工具輸出）。`compression.py`、provider 的 `include_usage` 與 per-call 首字上限、`summary` 記錄、記憶只新增與稽核都在同一次變更；`[context]` 十三鍵已進 `mind.toml.example`。主機測試 564 通過、1 個 skip；`compression.py` 行與分支覆蓋 100%（`pytest-cov`）；200 回合的多輪壓縮腳本驗證摘要鏈、尾巴不變、記憶 gate 與原文可回溯。T-CTX-20（壓縮在飛時的首字延遲）待實機。
+- 下一步是語音確認（audio 前端不答 `permission.request`，語音回合遇到 `ask` 只能等 `timeout_voice_ms`）；按鍵／喚醒詞觸發排在 P2 尾端。P1.4 的實機驗證只剩 T-CTX-20。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。
 
 ## 修訂記錄
@@ -164,6 +167,7 @@
 | 2026-11-27 | ADR-0019／0020／0021：使用者回報「中英文句子輪流換聲音」與「句與句之間停頓很長」。量到的事實：edge 每段音檔尾巴靜音 0.74–0.86 s、開頭 0.16–0.35 s（數位零），每句首音 0.5–1.2 s，而 OS 管線只剩 0.17 s，所以句界死寂 0.9–1.5 s。三個決策：合成與播放拆成兩個階段（`ready` 深度 1、clip 是 chunk 串流、插話靠 epoch、`idle` 由 `_StageQueues` 判斷、合成有 `tts_timeout_ms`）；聲音在回合層級決定一次（`voice_policy=zh`／`auto_turn`，取代 ADR-0009 與 REQ-VOICE-007）；頭尾靜音依 provider 宣告的上限修剪（只剪低於 −60 dBFS 的樣本、保留 40 ms guard）。合併相鄰句子的方案撤案（階段重疊之後買不到東西，卻讓切點變粗、400 字截斷賠整批）。需求 109→116（REQ-VOICE-020～026）、案例 365→376（T-AUD-91～101）；`conversation-state-machine.md` 的執行緒表、播放圖與常數同步，標為未實作。 |
 | 2026-11-27 | ADR-0019／0020／0021 實作：`reader`／`synth`／`play` 三條執行緒，clip 是「標頭 + chunk 串流」（`_StageQueues` 統一擁有 `speech`／`ready`／`idle`／`epoch`，插話靠 epoch）；聲音在回合層級決定（`voice_policy`、引擎收 `language`）；`audio/trim.py` 依 `padding_ms` 修剪頭尾靜音，實測一句 2.06 s → 1.15 s；切句移到 `audio/split.py`（`1.0`／`e.g.` 不再被切，`turn.end` 也會 flush）；`sanitize_with_truncation` 讓 400 字截斷變成看得見的 `truncated`。主機測試 464 通過（新增 T-AUD-91～101、11 個迴歸案例）。 |
 | 2026-11-27 | 狀態同步：P1.2（websearch）與 P1.3 標為已實作，ADR-0015／0017 改標已實作，「下一步」改為語音確認與 context 裁切；兩列 ADR-0019／0020／0021 的修訂記錄原本落在設計債之後，接回表格；設計債第 2 條改寫為 OPEN-2 的殘餘。 |
+| 2026-11-28 | ADR-0022：上下文壓縮（P1.4）。使用者要求「滿了就壓縮、不要丟掉舊對話；80% 觸發；背景做；保留最近幾輪」。量到三個事實：串流不回 usage（要 `stream_options.include_usage`）、中文 1.84 字元/token 與英文 4.49（單一除數低估中文 2.4 倍）、payload 沒有 `num_ctx`（伺服器視窗不是我們的）。決策：純函式估算、80% 觸發／65% 目標／最短前綴、保留 8 組原句、背景 task 且 `turn.start` 先占、摘要用 tool call 回傳並做保真檢查、`summary` 記錄追加且原文不動、只在回合邊界換入、記憶只新增。三輪 challenger 打掉的點（第三輪針對寫好的規格）：`TurnView` 沒有 `seq` 使範圍無從計算、壓縮輸入可能 2 MiB、校正倍率把上限放大、摘要可能落進保留區、記憶寫入走不到工具、`RECENT_TURNS=40` 是第二個隱形裁切點；另外兩輪打掉的點：把壓縮做成 `jobs`（會變成使用者聽到的報告回合）、沿用 1 s 首字預算（19k prefill 必失敗）、用 `prompt_tokens` 當超預算證據（它是截斷後的計數）、安全網刪訊息造成孤兒 `tool`、`update` 記憶覆蓋 provenance。需求 116→130（REQ-CTX-001～014）、案例 376→410（T-CTX-01～30、T-MEM-27～30）；新增 `ERR-LLM-005`、`ERR-MEM-009`、`ERR-CTX-001～004`；`conversation-state-machine.md` 加 §5.5 與常數，`deploy.md` 加模型視窗前提。實作與三輪測試：主機 564 通過（新增 40 個案例，含 200 回合多輪腳本）；`compression.py` 100% 行／分支覆蓋；第三輪規格審查修掉 `retained_facts` 把切斷標記當事實、最後一輪的 `playback` 不進 span、上限造成永久不壓、`fixed_tokens` 重複計算摘要、`fit` 看不到工具 schema、先占餓死壓縮。T-CTX-20 待實機。 |
 
 ## 已知的設計債
 
@@ -173,6 +177,6 @@
 4. 子代理來源可被捏造（OPEN-5）：`sources` 由模型宣告，`fetched` 由程式記錄；兩者已分開存放，但沒有自動比對。
 5. 檢索排序：問句回聲已降權，但同義改寫仍可能排在答案前（OPEN-6）。
 6. 報告記錄永久成長：每次 spawn 一筆，單筆 <16 KB；尚無保留期限（與 session 同步刪除的介面也還沒做）。
-7. context 裁切未實作（`context_budget_tokens` 沒有消費者）：`memory.show` 與多次工具呼叫的總量目前只靠單次上限約束，一回合 8 次 `show` 可達約 200 KB。ADR-0011 的報告回合依賴這個裁切。
+7. context 裁切已由 ADR-0022 結案（壓縮為主、丟棄只當安全網），尚未實作：實作前 `context_budget_tokens` 仍沒有消費者，一回合 8 次 `show` 可達約 200 KB。ADR-0011 的報告回合依賴它。
 8. `_frontends()` 是全域連線數，不是「這個 session 有沒有人聽」：前端重啟會換 session，舊 session 尚未回報的批次因此不會進 outbox。ADR-0015 的等待上限把這個窗口放大，但成因在既有判斷。
 9. 載荷預算不一致：`memory` 的 `PAYLOAD_BUDGET_BYTES` 由 `result_max_bytes` 推導，`websearch` 仍是寫死的 24576（MOD-0014）。把 `result_max_bytes` 調到 24576 以下時，`websearch` 會退回 gateway 的裁切。

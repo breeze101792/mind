@@ -7,15 +7,16 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from ..config import Config
 from ..llm.base import Message
-from .index import DocRecord, Document, Index, Passage
+from .index import DocRecord, Document, Index, Passage, tokenize_for_index
 
 SCHEMA_VERSION = 1
 ID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -41,7 +42,7 @@ PAYLOAD_BUDGET_DENOMINATOR = 4
 PLAYBACK_ROLE = "playback"
 PLAYBACK_COMPLETE = "complete"
 PLAYBACK_REASONS = frozenset({"barge_in", "truncated", PLAYBACK_COMPLETE})
-RECORDS_PER_TURN = 2
+SUMMARY_ROLE = "summary"
 SESSION_DIR = "sessions"
 
 log = logging.getLogger(__name__)
@@ -69,18 +70,29 @@ class ReportRecord:
 class TurnView:
     """One stored message, with the playback cut folded in for assistant turns.
 
+    `seq` is the record's own sequence number: compression picks its span by it.
     `display_text` carries a user record's text, so callers do not need a
     second field for it. `heard_chars` is None when the turn has no playback
     record; memory never truncates or annotates, that is the agent's prompt.
     """
 
     role: str
+    seq: int = 0
     turn_id: str | None = None
     narration_text: str = ""
     display_text: str = ""
     spoken_text: str = ""
     interrupted: bool = False
     heard_chars: int | None = None
+
+
+@dataclass
+class SummaryRecord:
+    seq: int
+    covers: tuple[int, int]
+    text: str
+    model: str
+    fidelity: float
 
 
 def new_id() -> str:
@@ -102,6 +114,7 @@ class Memory:
         self._index = Index(self._root / "index.db")
         self._layout_ready = False
         self._session_writes = asyncio.Lock()
+        self._memory_lock = threading.Lock()
         self.payload_budget_bytes = (
             cfg.tools.result_max_bytes * PAYLOAD_BUDGET_NUMERATOR // PAYLOAD_BUDGET_DENOMINATOR
         )
@@ -200,20 +213,31 @@ class Memory:
             handle.write(_dumps(record) + "\n")
         return True
 
-    def load_recent_turns(self, session_id: str, max_turns: int = 40) -> list[TurnView]:
-        """Recent messages with the first playback cut folded into each turn."""
+    def load_recent_turns(self, session_id: str, since_seq: int = 1) -> list[TurnView]:
+        """Every user/assistant record after `since_seq`, with its playback cut.
+
+        The session tail is the normal read. When `since_seq` falls before the
+        tail, the head is read too: the caller wants everything since the last
+        summary, and there is no turn-count cap here (ADR-0022).
+        """
         path = self.session_path(session_id)
         if not path.exists():
             return []
         records = _recent_records(path)
+        if _needs_head(records, since_seq):
+            records = _all_records(path)
         heard = _heard_by_turn(records)
-        turns = [record for record in records if record.get("role") in ("user", "assistant")]
-        return [_turn_view(record, heard) for record in turns[-max_turns * RECORDS_PER_TURN :]]
+        turns = [
+            record
+            for record in records
+            if record.get("role") in ("user", "assistant") and _seq_of(record) >= since_seq
+        ]
+        return [_turn_view(record, heard) for record in turns]
 
-    def load_recent(self, session_id: str, max_turns: int = 40) -> list[Message]:
+    def load_recent(self, session_id: str, since_seq: int = 1) -> list[Message]:
         """Kept for old callers; new code uses `load_recent_turns()`."""
         messages: list[Message] = []
-        for view in self.load_recent_turns(session_id, max_turns):
+        for view in self.load_recent_turns(session_id, since_seq):
             if view.role == "user":
                 messages.append({"role": "user", "content": view.display_text})
                 continue
@@ -222,10 +246,130 @@ class Memory:
                 messages.append({"role": "assistant", "content": content})
         return messages
 
+    def load_span(self, session_id: str, from_seq: int, to_seq: int) -> list[dict[str, Any]]:
+        """Raw records `from_seq`–`to_seq`, scanned from the head for compression.
+
+        Reads past the 256 KiB tail because the span is older than the window.
+        A range larger than `context.max_span_bytes` returns empty (ERR-MEM-009).
+        """
+        path = self.session_path(session_id)
+        if not path.exists():
+            return []
+        limit = self._cfg.context.max_span_bytes
+        selected: list[dict[str, Any]] = []
+        covered_turns: set[str] = set()
+        used = 0
+        for line, record in _iter_records(path):
+            seq = _seq_of(record)
+            if seq < from_seq:
+                continue
+            if seq > to_seq:
+                # The playback record for the last covered answer lands after
+                # it: without it the summary would claim words nobody heard.
+                if record.get("role") == PLAYBACK_ROLE and record.get("turn_id") in covered_turns:
+                    used += len(line.encode("utf-8"))
+                    if used > limit:
+                        log.warning(
+                            "ERR-MEM-009: span %s..%s in %s exceeds %d bytes",
+                            from_seq,
+                            to_seq,
+                            session_id,
+                            limit,
+                        )
+                        return []
+                    selected.append(record)
+                    continue
+                break
+            used += len(line.encode("utf-8"))
+            if used > limit:
+                log.warning(
+                    "ERR-MEM-009: span %s..%s in %s exceeds %d bytes",
+                    from_seq,
+                    to_seq,
+                    session_id,
+                    limit,
+                )
+                return []
+            selected.append(record)
+            if record.get("role") == "assistant" and isinstance(record.get("turn_id"), str):
+                covered_turns.add(record["turn_id"])
+        return selected
+
+    async def append_summary(
+        self,
+        session_id: str,
+        *,
+        covers: tuple[int, int],
+        text: str,
+        model: str,
+        fidelity: float,
+    ) -> int:
+        """Append one `role="summary"` record; the raw turns stay untouched."""
+        if covers[0] > covers[1]:
+            raise ValueError("summary covers must be ordered")
+        if not text.strip():
+            raise ValueError("summary text must not be empty")
+        if not 0.0 <= fidelity <= 1.0:
+            raise ValueError("summary fidelity must be between 0 and 1")
+        path = self.session_path(session_id)
+        async with self._session_writes:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            seq = self._last_seq(path) + 1
+            record = {
+                "schema_version": SCHEMA_VERSION,
+                "seq": seq,
+                "ts": _now_iso(),
+                "role": SUMMARY_ROLE,
+                "covers": list(covers),
+                "text": text,
+                "model": model,
+                "fidelity": fidelity,
+            }
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(_dumps(record) + "\n")
+        return seq
+
+    def load_summary(self, session_id: str) -> SummaryRecord | None:
+        """The last summary record; tail first, head fallback for a large file."""
+        path = self.session_path(session_id)
+        if not path.exists():
+            return None
+        record = _last_role(_recent_records(path), SUMMARY_ROLE)
+        if record is None and path.stat().st_size > SESSION_TAIL_BYTES:
+            record = _last_role(_all_records(path), SUMMARY_ROLE)
+        return _summary_record(record) if record is not None else None
+
+    def find_similar(self, kind: str, body: str, *, threshold: float = 0.8) -> str | None:
+        """The id of an existing memory of the same kind that says the same thing."""
+        target = _token_set(body)
+        if not target:
+            return None
+        directory = self._root / "memory" / "permanent"
+        if not directory.exists():
+            return None
+        for path in sorted(directory.glob("*.md")):
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                log.warning("ERR-MEM-006: unreadable memory %s: %s", path.name, exc)
+                continue
+            if _front_matter_kind(text) != kind:
+                continue
+            if _overlap(target, _token_set(_memory_body(text))) >= threshold:
+                return "-".join(path.name.split("-")[:2])
+        return None
+
     async def append_audit(self, entry: dict[str, Any]) -> None:
         self.ensure_layout()
         month = time.strftime("%Y-%m", time.localtime())
         path = self._root / "audit" / f"tools-{month}.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(entry) + "\n")
+
+    def append_memory_audit(self, entry: dict[str, Any]) -> None:
+        self.ensure_layout()
+        month = time.strftime("%Y-%m", time.localtime())
+        path = self._root / "audit" / f"memory-{month}.jsonl"
         with path.open("a", encoding="utf-8") as handle:
             handle.write(_dumps(entry) + "\n")
 
@@ -243,38 +387,39 @@ class Memory:
         if kind != "reflection" and not source_session:
             raise ValueError("memory requires a source session")
         self.ensure_layout()
-        memory_id = f"MEM-{self._next_memory_number():04d}"
-        slug = _slugify(body)
-        path = self._root / "memory" / "permanent" / f"{memory_id}-{slug}.md"
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        front = [
-            "---",
-            f"schema_version: {SCHEMA_VERSION}",
-            f"id: {memory_id}",
-            f"created: {stamp}",
-            f"updated: {stamp}",
-            f"kind: {kind}",
-            f"tags: [{', '.join(tags)}]",
-            f"source_session: {source_session or ''}",
-            f"reason: {reason.strip()}",
-            "---",
-            "",
-            body.strip(),
-            "",
-        ]
-        _atomic_write(path, "\n".join(front))
-        self._index.upsert(
-            DocRecord(
-                doc_id=f"mem:{memory_id}",
-                kind="memory",
-                label="memory",
-                ref=str(path.name),
-                session_id=source_session,
-                ts=stamp,
-                title=f"{kind} {' '.join(tags)}".strip(),
-                body=body.strip(),
+        with self._memory_lock:
+            memory_id = f"MEM-{self._next_memory_number():04d}"
+            slug = _slugify(body)
+            path = self._root / "memory" / "permanent" / f"{memory_id}-{slug}.md"
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            front = [
+                "---",
+                f"schema_version: {SCHEMA_VERSION}",
+                f"id: {memory_id}",
+                f"created: {stamp}",
+                f"updated: {stamp}",
+                f"kind: {kind}",
+                f"tags: [{', '.join(tags)}]",
+                f"source_session: {source_session or ''}",
+                f"reason: {reason.strip()}",
+                "---",
+                "",
+                body.strip(),
+                "",
+            ]
+            _atomic_write(path, "\n".join(front))
+            self._index.upsert(
+                DocRecord(
+                    doc_id=f"mem:{memory_id}",
+                    kind="memory",
+                    label="memory",
+                    ref=str(path.name),
+                    session_id=source_session,
+                    ts=stamp,
+                    title=f"{kind} {' '.join(tags)}".strip(),
+                    body=body.strip(),
+                )
             )
-        )
         return memory_id
 
     def load_permanent(self) -> str:
@@ -287,9 +432,10 @@ class Memory:
         return "\n\n".join(chunks).strip()
 
     def search(self, query: str, *, top_k: int | None = None, kinds: set[str] | None = None) -> list[Passage]:
-        return self._index.search(
+        passages = self._index.search(
             query, top_k=top_k or self._cfg.memory.retrieval_top_k, kinds=kinds
         )
+        return _within_budget(passages, self._cfg.memory.retrieval_max_bytes)
 
     def search_for_turn(self, query: str) -> list[Passage]:
         """The only automatic-retrieval entry point; it never returns reports."""
@@ -489,6 +635,105 @@ def _recent_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _iter_records(path: Path) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every readable record from the file head, with its original line."""
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                record = _loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield line, record
+
+
+def _all_records(path: Path) -> list[dict[str, Any]]:
+    return [record for _, record in _iter_records(path)]
+
+
+def _seq_of(record: dict[str, Any]) -> int:
+    try:
+        return int(record.get("seq", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _needs_head(records: list[dict[str, Any]], since_seq: int) -> bool:
+    if not records:
+        return False
+    return min(_seq_of(record) for record in records) > since_seq
+
+
+def _last_role(records: list[dict[str, Any]], role: str) -> dict[str, Any] | None:
+    for record in reversed(records):
+        if record.get("role") == role:
+            return record
+    return None
+
+
+def _summary_record(record: dict[str, Any]) -> SummaryRecord | None:
+    covers = record.get("covers")
+    if not isinstance(covers, list) or len(covers) != 2:
+        log.warning("ERR-MEM-005: dropped summary record without a covers pair")
+        return None
+    try:
+        start, end = int(covers[0]), int(covers[1])
+        fidelity = float(record.get("fidelity") or 0.0)
+    except (TypeError, ValueError):
+        log.warning("ERR-MEM-005: dropped malformed summary record")
+        return None
+    return SummaryRecord(
+        seq=_seq_of(record),
+        covers=(start, end),
+        text=str(record.get("text") or ""),
+        model=str(record.get("model") or ""),
+        fidelity=fidelity,
+    )
+
+
+def _memory_body(text: str) -> str:
+    return text.split("---", 2)[-1].strip()
+
+
+def _front_matter_kind(text: str) -> str:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return ""
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if line.startswith("kind:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def _token_set(text: str) -> set[str]:
+    return set(tokenize_for_index(text).split())
+
+
+def _overlap(left: set[str], right: set[str]) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / min(len(left), len(right))
+
+
+def _within_budget(passages: list[Passage], limit: int) -> list[Passage]:
+    """Keep passages until their text would exceed the retrieval budget."""
+    selected: list[Passage] = []
+    used = 0
+    for passage in passages:
+        size = len(
+            (passage.snippet + passage.doc_id + passage.label + passage.ts).encode("utf-8")
+        )
+        if selected and used + size > limit:
+            break
+        selected.append(passage)
+        used += size
+    return selected
+
+
 def _max_seq(records: list[dict[str, Any]]) -> int:
     seqs: list[int] = []
     for record in records:
@@ -521,12 +766,14 @@ def _heard_by_turn(records: list[dict[str, Any]]) -> dict[str, int]:
 
 def _turn_view(record: dict[str, Any], heard: dict[str, int]) -> TurnView:
     role = str(record.get("role"))
+    seq = _seq_of(record)
     if role == "user":
-        return TurnView(role="user", display_text=str(record.get("text", "")))
+        return TurnView(role="user", seq=seq, display_text=str(record.get("text", "")))
     turn_id = record.get("turn_id")
     turn_id = turn_id if isinstance(turn_id, str) else None
     return TurnView(
         role="assistant",
+        seq=seq,
         turn_id=turn_id,
         narration_text=str(record.get("narration_text") or ""),
         display_text=str(record.get("display_text") or ""),

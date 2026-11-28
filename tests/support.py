@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from mind.core.agent import Agent
 from mind.core.bus import EventBus
+from mind.core.compression import Compressor
 from mind.core.jobs import JobManager
 from mind.core.llm.mock import MockProvider
 from mind.core.mcp.manager import MCPManager
@@ -45,14 +46,17 @@ async def agent_stack(cfg, server, scripts=None, provider=None, frontends=None):
         narration = Narration(cfg, bus)
         jobs = JobManager(cfg, bus, narration, memory)
         jobs.set_gateway(gateway)
+        active_provider = provider or MockProvider(scripts)
+        compressor = Compressor(cfg, active_provider, memory)
         agent = Agent(
             cfg,
             bus,
-            provider or MockProvider(scripts),
+            active_provider,
             gateway,
             jobs,
             narration,
             memory,
+            compressor,
             frontends=frontends or (lambda: 1),
         )
         await agent.start()
@@ -66,9 +70,12 @@ async def agent_stack(cfg, server, scripts=None, provider=None, frontends=None):
                 narration=narration,
                 jobs=jobs,
                 agent=agent,
+                compressor=compressor,
             )
         finally:
             await agent.stop()
+            compressor.preempt(None)
+            await compressor.aclose()
             narration.stop()
             narration_task.cancel()
             with suppress(asyncio.CancelledError):

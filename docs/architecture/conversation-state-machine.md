@@ -24,15 +24,21 @@ flowchart LR
     PUMP["connection pump<br/>bus → socket"]
     WORK["agent worker<br/>每 session 一個"]
     NARR["narration.run"]
+    COMP["compressor task<br/>每 session 至多一個"]
   end
   LLM[("LLM / HTTP")]
   MCP[("MCP servers")]
+  MEM[("session JSONL / FTS")]
   CAP -->|input.text · input.state<br/>turn.cancel · speech.report| CONN
   PUMP -->|turn.start/end · assistant.delta/end<br/>narration · job.report| READ
   READ -->|SpeechItem| SYN
   SYN -->|Clip| SPEAK
   WORK --> LLM
   WORK --> MCP
+  WORK -->|schedule / preempt| COMP
+  COMP -->|摘要請求| LLM
+  COMP -->|load_span / append_summary| MEM
+  WORK --> MEM
   NARR --> PUMP
 ```
 
@@ -245,6 +251,39 @@ stateDiagram-v2
 - **合併回合**：`kind=user`、帶 `report_ids`、不發 `job.report`、不寫 outbox；來源子句與 `report_ids` 只在實際收下批次時寫入。
 - **獨立報告回合**：發 `job.report`；沒有前端連線時寫 outbox。
 
+## 5.5 上下文壓縮（ADR-0022）
+
+壓縮不是回合狀態，是一條與 worker 平行的 task；它只影響「下一個回合看到什麼」，不影響當前回合。
+
+```mermaid
+sequenceDiagram
+  participant W as agent worker
+  participant C as compressor task
+  participant L as LLM
+  participant M as memory
+
+  W->>W: 組 context → estimate
+  alt 估算 < 80%
+    W->>L: stream(messages)
+  else 估算 ≥ 80%
+    W->>C: schedule(session)（不 await；範圍由 C 重算）
+    W->>L: stream(messages)  ← 不被壓縮阻擋
+    C->>M: load_span(from_seq, to_seq)
+    C->>L: save_summary(covers, text)<br/>first_token_ms = 60 s
+    L-->>C: summary
+    C->>C: retained_facts ≥ 0.80 ?
+    C->>M: append_summary(covers, text, model, fidelity)
+  end
+  Note over W,C: turn.start 到達 → preempt(session_id)：取消該 session 的請求，範圍留待重試
+  W->>W: 下一個回合邊界：covers 內的 seq 不進歷史，<br/>摘要以 system 插在最近 8 組之前
+```
+
+三條不變量：
+
+1. **保留區不動**：最近 `min_recent_turns`（8 組）永遠是原句；換入前後逐位元組相同。
+2. **只在邊界換入**：工具續答之間不換，否則同一回合的模型會看到兩個不同的過去。
+3. **原文不動**：`covers` 指到的記錄留在檔案與索引裡；摘要只是送進模型的那一份視窗。
+
 ## 6. 一次插話的實例（2026-11-25，`door` 模式）
 
 ```mermaid
@@ -305,6 +344,11 @@ sequenceDiagram
 | 靜音門檻／餘裕（ADR-0021） | 0.001（約 −60 dBFS）／40 ms | `audio/trim.py` `TRIM_SILENCE_RMS`、`TRIM_GUARD_MS` | 只剪真正的靜音，不切起音 |
 | 播放閘門上限 | 120 s | `app.py` `CAPTURE_HOLD_MAX_S` | 擷取狀態卡住時的防呆 |
 | 報告合併／等待上限 | 1500／60000 ms | `mind.toml` `narration.report_coalesce_ms`、`report_hold_max_ms` | 報告要不要併入下一句 |
+| 壓縮觸發／目標（ADR-0022） | 80%／65% | `mind.toml` `context.compress_at`、`resume_below` | 什麼時候壓、壓多少 |
+| 單次壓縮原文上限（ADR-0022） | 12000 tokens | `mind.toml` `context.max_compress_tokens` | 一次不會把整段歷史吞掉；不夠就下一回合再壓 |
+| 原句保留區（ADR-0022） | 8 組 | `mind.toml` `context.min_recent_turns` | 你最近 4 個來回永遠不會被摘要 |
+| 摘要保真下限（ADR-0022） | 0.80 | `mind.toml` `context.fidelity_min` | 摘要漏掉太多事實就作廢 |
+| 壓縮 prefill 上限（ADR-0022） | 60000 ms | `mind.toml` `context.compress_first_token_ms` | 不得套用對話的 1000 ms |
 
 door 與 vad 由 `mind-audio calibrate` 寫入，機器寫的，換機器會變；其他是程式常數或 `mind.toml`。
 

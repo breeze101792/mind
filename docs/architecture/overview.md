@@ -50,6 +50,7 @@
 | MOD-0012 `toolshell/` | 自家 MCP server | 唯讀 shell 需要自己的 argv 與路徑限制，不能放進 daemon |
 | MOD-0013 `core/subagents/` | 子代理：獨立 context、受限工具、預算、帶來源的摘要、報告記錄 | 模型要能主動把一件自成一體的事外包出去；以 MCP 工具形式提供，路徑與其他工具相同 |
 | MOD-0014 `websearch/` | 自家 MCP server：網頁搜尋與抓取 | 對外取用需要自己的逾時、大小上限與格式分流；端點屬個人設定，不得進版控，因此不能寫進 daemon |
+| MOD-0015 `core/compression.py` | prompt 估算、超預算時的精簡（安全網）、背景壓縮舊對話 | 估算有兩個消費者（`agent` 與子代理路徑），放進 `agent` 會讓 `subagents` import `agent`；`memory` 的契約明文不裁 prompt。壓縮必須在背景且可先占，不能走 `jobs`（會變成使用者看得到的報告回合） |
 
 合併與否決：
 
@@ -73,6 +74,7 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 - `jobs → gateway`（任務內的工具呼叫）、`jobs → llm`（子代理 runner）。
 - `subagents → {gateway, llm, memory}`；它不 import `jobs` 以外的核心狀態，也不被 `jobs` import（避免兩套預算與取消）。
 - `jobs → agent` 只透過 `on_finished` 回呼（不 import）。
+- `compression` 依賴 `config`、`llm`、`memory`；被 `agent` 與 `subagents` 依賴，生命週期由 `daemon` 啟停。它不 import `agent`：範圍由 `choose_span()` 從帶 `seq` 的 `TurnView` 自己算，`agent` 只呼叫 `estimate_messages()`／`choose_span()`／`fit()`／`schedule()`／`preempt()`。
 - `toolshell` 與 `websearch` 是獨立行程，不被任何 core 模組 import；core 只透過 `mcp` 的命名空間看到它們的工具。
 - 以 `import-linter` 在 CI 強制，不是靠自律。
 
@@ -85,8 +87,9 @@ daemon ──► core.agent ──► {narration, jobs, tool-gateway} ──► 
 | MCP server | 子行程（stdio） | 工具崩潰不拖垮 daemon；stdin/stdout 自然隔離 |
 | 記憶體檢索、其他 CPU 工作 | `asyncio.to_thread`（>10 ms 者） | 事件迴圈停頓造成串流斷續 |
 | 音訊擷取／AEC／VAD／ASR／TTS（P2） | 獨立行程，環形緩衝，`call_soon_threadsafe` 回報 | GIL 競爭與 DSP 抖動 |
+| 背景上下文壓縮（MOD-0015） | 事件圈上的獨立 task，每個 session 至多一個；`turn.start` 先占 | 壓縮排在使用者前面，吃掉首字預算；同一 session 兩份摘要互相覆蓋 |
 
-規則：**事件迴圈擁有的狀態不加鎖；跨執行緒只傳佇列，不共享可變物件。** 唯一的「鎖」是 DB 執行緒的單連線約定。
+規則：**事件迴圈擁有的狀態不加鎖；跨執行緒只傳佇列，不共享可變物件。** 唯一的「鎖」是 DB 執行緒的單連線約定，加上 MOD-0009 的記憶寫入鎖（`MEM-` id 配置與寫檔）。
 
 ## 5. 主要資料流
 

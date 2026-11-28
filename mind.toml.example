@@ -12,6 +12,22 @@ base_url = "http://127.0.0.1:11434"
 first_token_budget_ms = 1000
 request_timeout_ms = 120000
 context_budget_tokens = 24000
+completion_reserve_tokens = 1024  # room for the answer; prompt budget = context_budget_tokens - this
+
+[context]
+enabled = true
+compress_at = 0.80                # schedule one background compression at this fraction of the budget
+resume_below = 0.65               # compression target; shortest prefix that gets below it
+min_recent_turns = 8              # turns kept verbatim; never summarised, never dropped
+min_compress_turns = 4            # do not compress when fewer turns sit outside the reserved window
+max_compress_tokens = 12000       # raw source cap for one summary (progressive compression)
+summary_max_tokens = 600          # output cap for the summary itself
+summary_timeout_ms = 30000        # total deadline for one compression
+compress_first_token_ms = 20000   # prefill cap for compression; must be < summary_timeout_ms
+fidelity_min = 0.80               # reject a summary that keeps less than this share of facts
+memory_ops_max = 1                # permanent memories a single compression may add
+max_attempts_per_span = 3         # give up on a start_seq after this many failures
+max_span_bytes = 2097152          # read guard for the raw span (2 MiB)
 
 [narration]
 ack_threshold_ms = 800

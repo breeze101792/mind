@@ -1,6 +1,6 @@
 # 追溯矩陣
 
-狀態：draft · 更新：2026-11-27（ADR-0018：新增 T-NAR-16～20）· `結果` 由 `tester` 在實作後填入
+狀態：draft · 更新：2026-11-28（ADR-0022：CTX 主機測試通過）· `結果` 由 `tester` 在實作後填入
 
 ## 1. 每個需求是否都有測試
 
@@ -122,8 +122,22 @@
 | REQ-SYS-011 | T-SYS-09、T-SYS-11、T-SYS-12、T-SYS-13 | 未執行 |
 | REQ-SYS-012 | T-SYS-10 | 未執行 |
 | REQ-SYS-013 | T-DMN-11、T-DMN-12、T-DMN-13、T-DMN-14 | 通過（4） |
+| REQ-CTX-001 | T-CTX-01、T-CTX-02 | 通過（2） |
+| REQ-CTX-002 | T-CTX-03（含預算組裝） | 通過（2） |
+| REQ-CTX-003 | T-CTX-04、T-CTX-27 | 通過（3） |
+| REQ-CTX-004 | T-CTX-06、T-CTX-30 | 通過（3） |
+| REQ-CTX-005 | T-CTX-12、T-CTX-13、T-CTX-20、T-CTX-29 | 部分通過（3）；T-CTX-20 實機未執行 |
+| REQ-CTX-006 | T-CTX-09、T-MEM-27 | 通過（2） |
+| REQ-CTX-007 | T-CTX-07、T-CTX-08 | 通過（2） |
+| REQ-CTX-008 | T-CTX-10、T-CTX-22、T-CTX-25 | 通過（3） |
+| REQ-CTX-009 | T-CTX-11、T-CTX-26 | 通過（2） |
+| REQ-CTX-010 | T-CTX-14、T-CTX-15 | 通過（2） |
+| REQ-CTX-011 | T-CTX-16、T-CTX-17、T-CTX-28（含端到端安全網） | 通過（4） |
+| REQ-CTX-012 | T-CTX-18 | 通過（3） |
+| REQ-CTX-013 | T-CTX-23 | 通過（2） |
+| REQ-CTX-014 | T-CTX-24 | 通過（1） |
 
-未對應需求：**0**（116 條全部至少一個測試）。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014／016 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09、各 L-* 對話案例；另外 T-AUD-67 是防禦性分支，實務上不可達（`unverified`）。
+未對應需求：**0**（130 條全部至少一個測試）。CTX 全部主機通過，只有 T-CTX-20（壓縮在飛時的首字延遲）待實機。仍未執行的是需要實機或真模型的案例：REQ-VOICE-014／016 的 10 分鐘觀察、REQ-NARR-006 的 T-NAR-09、各 L-* 對話案例；另外 T-AUD-67 是防禦性分支，實務上不可達（`unverified`）。
 
 ## 2. 每個測試是否追溯到需求或契約
 
@@ -201,14 +215,15 @@
 | WEB | 7 | 17 | T-WS |
 | JOB | 9 | 14 | T-JOB |
 | NARR | 8 | 20 | T-NAR |
-| MEM | 15 | 26 | T-MEM |
+| MEM | 15 | 30 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
 | VOICE | 26 | 108 | T-VOICE、T-AUD |
+| CTX | 14 | 30 | T-CTX |
 | SYS | 13 | 52 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | 回合機制（不對應單一需求） | — | 52 | T-AGT |
 | 校正工具（不對應單一需求） | — | 11 | CAL |
 | 真實對話（不對應單一需求） | — | 15 | T-MODEL、L |
-| **合計** | **116** | **376** | |
+| **合計** | **130** | **410** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 與 `CAL-*` 都在 `cases.md` 的表格裡，全部計入。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。完整性由 `docs/testing/trace.md` 的檢查腳本核對：每個案例 ID 至少被本表引用一次，且本表不引用不存在的 ID。
 

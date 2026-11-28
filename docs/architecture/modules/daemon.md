@@ -22,18 +22,21 @@ async def run(cfg: Config) -> None
 4. `mcp.start(cfg)` → `StartupReport`。
 5. 建 socket、寫 pid。
 6. `jobs.recover()` → 對 `orphaned` 產生補報。
-7. 發 `notice`：server 數、工具數、失敗項、待回報事項。
-8. 進入服務迴圈直到 SIGINT／SIGTERM。
+7. `compression = Compressor(cfg, llm, memory)` 並傳給 `Agent`（MOD-0015；`context.enabled=false` 時仍建立，只是不排程）。
+8. 發 `notice`：server 數、工具數、失敗項、待回報事項。
+9. 進入服務迴圈直到 SIGINT／SIGTERM。
 
 關閉順序（反向，且每步有逾時）：
 
 1. 停止接受新連線。
-2. `agent.cancel_all()`（進行中回合）。
-3. `jobs.cancel_all()`，等 `shutdown_grace_ms`（5 s）。
-4. `narration.drain()`（把已定稿但未送出的句子寫入 session，不強制播出）。
-5. `memory.flush()`（DB 佇列排空、WAL checkpoint）。
-6. `mcp.stop()`：先對所有進行中的 `tools/call` 送取消（`ERR-MCP-006`），等 2 s，再 SIGTERM，2 s 後 SIGKILL。
-7. 移除 socket 與 pid。
+2. `compression.preempt(None)` 後 `compression.aclose()`：取消進行中的摘要請求，等 task 結束（上限 2 s）。必須在 `provider.aclose()` 之前，否則 HTTP client 會在請求途中被關掉。
+3. `agent.cancel_all()`（進行中回合）。
+4. `jobs.cancel_all()`，等 `shutdown_grace_ms`（5 s）。
+5. `narration.drain()`（把已定稿但未送出的句子寫入 session，不強制播出）。
+6. `memory.flush()`（DB 佇列排空、WAL checkpoint）。
+7. `mcp.stop()`：先對所有進行中的 `tools/call` 送取消（`ERR-MCP-006`），等 2 s，再 SIGTERM，2 s 後 SIGKILL。
+8. `provider.aclose()`：關閉 HTTP client。必須在壓縮的 task 全部結束之後（第 2 步），否則進行中的請求會被抽掉 client。
+9. 移除 socket 與 pid。
 
 ### `stop` / `running_pid` / `pid_file`
 
@@ -93,11 +96,11 @@ async def handle_connection(reader: StreamReader, writer: StreamWriter, ctx: Ser
 
 ## REQUIRES
 
-`agent`、`jobs`、`gateway`、`narration`、`memory`、`mcp`、`bus`、`config`。
+`agent`、`jobs`、`gateway`、`narration`、`memory`、`mcp`、`bus`、`config`、`llm`、`compression`。
 
 ## OWNS
 
-`connections`、`main_controller: session_id -> connection`、pid 檔、socket 檔。
+`connections`、`main_controller: session_id -> connection`、pid 檔、socket 檔、`Compressor` 的 task 生命週期（元件本身屬於 MOD-0015）。
 
 ## INVARIANTS
 

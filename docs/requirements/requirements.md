@@ -1,6 +1,6 @@
 # 需求
 
-狀態：draft · 更新：2026-11-27（ADR-0018：確認語守門）· 編號一旦發布不再重用
+狀態：draft · 更新：2026-11-28（ADR-0022：上下文壓縮，新增 CTX）· 編號一旦發布不再重用
 每條需求必須可被單獨驗證。`V` 欄為驗證方法：`U` 單元測試、`I` 整合測試、`H` 實機／硬體測試、`R` 人工檢視。測試編號見 `../testing/cases.md`。
 
 ## 對話（CONV）
@@ -148,6 +148,25 @@
 | REQ-VOICE-025 | 句界死寂（前一句最後一個非靜音樣本，到下一句第一個非靜音樣本）≤300 ms（主機以固定假引擎量測；不含端點與 LLM 思考時間）。今天的實測是 0.9–1.5 s。 | U |
 | REQ-VOICE-026 | 切句只在不屬於小數、版本號或縮寫的句點與 `。！？` 切；`\n` 一律是一個切點（條列式回答不得等到 `assistant.end` 才出聲）。句點落在 delta 尾端時，只有「前一個 token 是數字或縮寫」才等下一段 delta（最多一個 delta 間隔），其餘立即成立。`turn.end` 視同 `assistant.end`，不得丟掉未送出的尾句。縮寫清單放在資料檔（`src/mind/data/abbreviations.toml`），不得散落在程式裡。 | U |
 
+## 上下文（CTX，P1.4）
+
+| ID | 需求 | V |
+| --- | --- | --- |
+| REQ-CTX-001 | 每一份送到 provider 的請求都先估算 prompt token：CJK 1.84 字元/token、其他 4.49 字元/token、每則訊息 +4、工具 schema 計入。估算不得依賴 tokenizer 套件，也不得依賴跨回合的行程狀態（重啟後第一回合必須正確）。 | U |
+| REQ-CTX-002 | 可用預算 `limit = context_budget_tokens − completion_reserve_tokens`。估算 ≥ `compress_at`（0.80）× `limit` 時排一次背景壓縮；`resume_below`（0.65）× `limit` 是壓縮目標。provider 校正倍率只能讓估算更保守，不得把 `limit` 放大。違反 `0 < resume_below < compress_at ≤ 1` 時拒絕啟動。 | U |
+| REQ-CTX-003 | 壓縮範圍由程式計算：從上一份摘要的尾端 +1 開始，取「壓完預測值 ≤ `resume_below` × `limit`」的**最短**前綴；單次上限 `max_compress_tokens`，到上限仍不夠就下一回合再壓（漸進）。固定開銷本身已超過目標時，取保留區之外的最大前綴。保留區之外不足 `min_compress_turns` 時不壓。模型提供的範圍一律忽略。 | U |
+| REQ-CTX-004 | 壓縮邊界對齊回合群組：`user`＋`assistant`＋`playback` 成群，`report` 回合自成一群；不得從群組中間切。`end_seq` 必須在最新 `min_recent_turns`（8）組之前，且在**寫入前**重新驗證（排程後可能又多了幾回合）。本回合的 `user` 記錄不得計入歷史或群組邊界。 | U |
+| REQ-CTX-005 | 壓縮在背景執行，不阻塞任何回合：`schedule()` 不 await；回合開始時 `preempt(session_id)`，只取消同一個 session 的請求。每個 session 同時至多一個壓縮；失敗次數以 `start_seq` 為鍵，達 `max_attempts_per_span` 即放棄直到 `start_seq` 前進。壓縮失敗不得改變回合的 `reason`。 | I |
+| REQ-CTX-006 | 摘要以 `role="summary"` 記錄追加到 session：`covers`（由程式計算的連續前綴）、`text`、`model`、`fidelity`、`schema_version`。原始 user／assistant 記錄永不刪改，仍留在 FTS 索引；摘要本身不進索引。重啟後由 `load_summary()` 讀回。 | I |
+| REQ-CTX-007 | 摘要只在回合邊界換入：被 `covers` 涵蓋的 seq 不進歷史（`load_recent_turns(since_seq=…)`），摘要以 `system` 插在歷史之前並標明「自己先前寫的、未經查證」與 `[earlier turns omitted]`。換入前後，保留區的訊息必須逐位元組相同；工具續答之間不得換入。 | I |
+| REQ-CTX-008 | 摘要的輸入是「使用者聽到的版本」：`user` 與 `assistant` 角色必須保留；assistant 記錄套用 `narration_text + display_text[:heard_chars]` 與切斷標記，不得把被插話切掉、使用者沒聽到的內容寫成摘要事實。 | U |
+| REQ-CTX-009 | 摘要必須通過保真檢查：從被覆蓋原文抽出的數字、latin 名稱（≥4 字元）與 `sess:`／`mem:`／`note:`／`report:` id，至少 80% 出現在摘要中（`fidelity_min`）；未達即作廢、不寫入，並計入該 `start_seq` 的失敗次數（達 `max_attempts_per_span` 才停）。上一份摘要會一起送進壓縮請求，但固定的摘要上限可能讓較舊的細節淡出：只有新區段是硬性要求，舊細節靠原文保留（仍可檢索）。 | U |
+| REQ-CTX-010 | 壓縮可以產生永久記憶，但只能新增，且由程式執行：模型在 `save_summary` 附帶一筆 `memory_candidate`（`kind`／`body`／`reason`），程式通過 gate 後才呼叫 `write_memory`。與既有記憶正規化重疊 ≥80% 即拒絕；每次壓縮最多 `memory_ops_max`（1）筆；`source_session` 由程式帶入；`reason` 前置 `compression <summary seq>: `；每次套用寫一筆記憶稽核。不得 `update`／`merge`／`forget`。 | I |
+| REQ-CTX-011 | 安全網只在估算 ≥ `limit` 時動作，依序：① 縮舊工具結果的 `content`（保留最新一輪；保留前 50% 與後 25%，中間標 `[... N chars omitted]`）② 移除檢索片段 ③ 移除保留區之外的舊歷史。保留區與工具組永不整組刪除（`assistant(tool_calls)` 與 `tool` 訊息同進同出）；精簡後仍超 → 照常送出並記 `ERR-AGT-005`。 | U |
+| REQ-CTX-012 | Provider 必須送出 `stream_options.include_usage` 並保留 `Usage` 事件。實測 `prompt_tokens` 小於估算的 70% 時視為伺服器端截斷，記 warning 且不得用該值校正；其餘情況以 `measured/expected` 的 EWMA 校正。 | U |
+| REQ-CTX-013 | 壓縮請求有獨立的 prefill 上限（`compress_first_token_ms`）、輸出上限（`summary_max_tokens`）與總截止時間（`summary_timeout_ms`），且前兩者分別以 `first_token_ms`／`max_tokens` 傳入；不得套用對話的 `first_token_budget_ms`。逾時以總截止時間為準。 | U |
+| REQ-CTX-014 | 歷史不得有第二個隱形上限：`load_recent_turns(since_seq)` 回傳該 seq 之後的全部 user／assistant 記錄，不套用 40 回合切片；超出 256 KiB tail 時從檔頭補讀。 | I |
+
 ## 系統（SYS）
 
 | ID | 需求 | V |
@@ -172,7 +191,8 @@
 | --- | --- | --- | --- |
 | OPEN-1 | 持續監聽缺說話者辨識，無法區分使用者與電視 | REQ-VOICE-005 可能無法達標；緩解為喚醒詞或按鍵 | — |
 | OPEN-2 | ~~中英混說的第一版 TTS 只做英文~~ | 已解決：聲音改為回合層級、中文為預設（ADR-0020）。剩下的待決是「中文聲音念英文片段的腔調是否可接受」（只能由人耳判定），以及「agent 在執行中自己切換聲音」列為後續（需要新增核心→前端的控制訊息，另立 ADR） | — |
-| OPEN-3 | 永久記憶無人工審核，會漂移 | REQ-MEM-003 只解衝突，不解錯誤；需定期自我整理，尚未設計 | — |
+| OPEN-3 | 永久記憶無人工審核，會漂移 | REQ-MEM-003 只解衝突，不解錯誤；需定期自我整理，尚未設計。ADR-0022 只允許壓縮「新增」記憶、不改寫，因此漂移風險不變 | — |
+| OPEN-11 | `memory.permanent_budget_tokens` 仍沒有消費者：永久記憶全量注入 | 目前只有 3 則、約 1 KB，不構成問題；它已計入 prompt 估算，總量由壓縮守住。等真的逼近上限再做「整則取捨＋可見的省略標記」，不得靜默丟 | — |
 | OPEN-4 | 800 ms 門檻造成 790／850 ms 的體驗斷差 | 接受；以實測決定是否改為自適應 | — |
 | OPEN-5 | 子代理報告的來源可被捏造，尚無自動比對 | 已緩解：報告記錄含 `sources` 與 `fetched`（runner 記錄的實際 URL），可由人比對；自動比對（footer URL ∈ `fetched`）列為下一步。子代理內容另有 `.mind/reports/` 可查，見 REQ-SUB-010、REQ-MEM-011 | — |
 | OPEN-7 | ~~語音擷取管線在加入 AEC 後無聲~~ | 已解決：原因是能量 VAD 的 hangover 把句子切斷，與 AEC 無關。改以「辨識文字停止變動」判定結束 | — |

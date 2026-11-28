@@ -31,7 +31,7 @@ VOICE_POLICIES = ("zh", "auto_turn")
 BARGE_IN_DEFAULT = "half-duplex"
 BARGE_IN_DOOR = "door"
 
-TOP_KEYS = {"schema_version", "daemon", "llm", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice", "reports"}
+TOP_KEYS = {"schema_version", "daemon", "llm", "context", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice", "reports"}
 SECTION_KEYS: dict[str, set[str]] = {
     "daemon": {"socket_path", "log_level", "data_dir"},
     "llm": {
@@ -41,6 +41,22 @@ SECTION_KEYS: dict[str, set[str]] = {
         "first_token_budget_ms",
         "request_timeout_ms",
         "context_budget_tokens",
+        "completion_reserve_tokens",
+    },
+    "context": {
+        "enabled",
+        "compress_at",
+        "resume_below",
+        "min_recent_turns",
+        "min_compress_turns",
+        "max_compress_tokens",
+        "summary_max_tokens",
+        "summary_timeout_ms",
+        "compress_first_token_ms",
+        "fidelity_min",
+        "memory_ops_max",
+        "max_attempts_per_span",
+        "max_span_bytes",
     },
     "narration": {
         "ack_threshold_ms",
@@ -136,6 +152,24 @@ class LLMConfig:
     first_token_budget_ms: int = 1000
     request_timeout_ms: int = 120000
     context_budget_tokens: int = 24000
+    completion_reserve_tokens: int = 1024
+
+
+@dataclass(frozen=True)
+class ContextConfig:
+    enabled: bool = True
+    compress_at: float = 0.80
+    resume_below: float = 0.65
+    min_recent_turns: int = 8
+    min_compress_turns: int = 4
+    max_compress_tokens: int = 12000
+    summary_max_tokens: int = 600
+    summary_timeout_ms: int = 30000
+    compress_first_token_ms: int = 20000
+    fidelity_min: float = 0.80
+    memory_ops_max: int = 1
+    max_attempts_per_span: int = 3
+    max_span_bytes: int = 2097152
 
 
 @dataclass(frozen=True)
@@ -260,6 +294,7 @@ class Config:
     socket_path: Path
     log_level: str
     llm: LLMConfig
+    context: ContextConfig
     narration: NarrationConfig
     permissions: PermissionsConfig
     tools: ToolsConfig
@@ -326,6 +361,12 @@ def _str(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise ConfigError("ERR-CFG-004", field_name, f"expected string, got {type(value).__name__}")
     return value
+
+
+def _float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError("ERR-CFG-004", field_name, f"expected number, got {type(value).__name__}")
+    return float(value)
 
 
 def _patterns(value: Any, field_name: str) -> tuple[str, ...]:
@@ -486,6 +527,7 @@ def load(path: Path | None = None) -> Config:
     base = config_path.parent
     daemon = raw.get("daemon", {})
     llm = raw.get("llm", {})
+    context = raw.get("context", {})
     narration = raw.get("narration", {})
     permissions = raw.get("permissions", {})
     tools = raw.get("tools", {})
@@ -664,6 +706,57 @@ def load(path: Path | None = None) -> Config:
             subagent_cfg.timeout_ms,
             MCP_CALL_TIMEOUT_HINT_MS,
         )
+
+    context_cfg = ContextConfig(
+        enabled=bool(context.get("enabled", True)),
+        compress_at=_float(context.get("compress_at", 0.80), "context.compress_at"),
+        resume_below=_float(context.get("resume_below", 0.65), "context.resume_below"),
+        min_recent_turns=_int(context.get("min_recent_turns", 8), "context.min_recent_turns"),
+        min_compress_turns=_int(context.get("min_compress_turns", 4), "context.min_compress_turns"),
+        max_compress_tokens=_int(context.get("max_compress_tokens", 12000), "context.max_compress_tokens"),
+        summary_max_tokens=_int(context.get("summary_max_tokens", 600), "context.summary_max_tokens"),
+        summary_timeout_ms=_int(context.get("summary_timeout_ms", 30000), "context.summary_timeout_ms"),
+        compress_first_token_ms=_int(
+            context.get("compress_first_token_ms", 20000), "context.compress_first_token_ms"
+        ),
+        fidelity_min=_float(context.get("fidelity_min", 0.80), "context.fidelity_min"),
+        memory_ops_max=_int(context.get("memory_ops_max", 1), "context.memory_ops_max"),
+        max_attempts_per_span=_int(context.get("max_attempts_per_span", 3), "context.max_attempts_per_span"),
+        max_span_bytes=_int(context.get("max_span_bytes", 2097152), "context.max_span_bytes"),
+    )
+    _require(context_cfg.resume_below > 0, "ERR-CFG-004", "context.resume_below", "expected > 0")
+    _require(
+        context_cfg.resume_below < context_cfg.compress_at <= 1,
+        "ERR-CFG-004",
+        "context.compress_at",
+        "expected resume_below < compress_at <= 1",
+    )
+    _require(
+        context_cfg.compress_first_token_ms < context_cfg.summary_timeout_ms,
+        "ERR-CFG-004",
+        "context.compress_first_token_ms",
+        "expected < context.summary_timeout_ms",
+    )
+    _require(
+        0 <= context_cfg.fidelity_min <= 1, "ERR-CFG-004", "context.fidelity_min", "expected 0 <= value <= 1"
+    )
+    _require(context_cfg.memory_ops_max >= 0, "ERR-CFG-004", "context.memory_ops_max", "expected >= 0")
+    _require(context_cfg.min_compress_turns >= 1, "ERR-CFG-004", "context.min_compress_turns", "expected >= 1")
+    _require(context_cfg.min_recent_turns >= 1, "ERR-CFG-004", "context.min_recent_turns", "expected >= 1")
+    _require(context_cfg.summary_max_tokens > 0, "ERR-CFG-004", "context.summary_max_tokens", "expected > 0")
+    _require(context_cfg.max_attempts_per_span >= 1, "ERR-CFG-004", "context.max_attempts_per_span", "expected >= 1")
+    _require(context_cfg.max_span_bytes > 0, "ERR-CFG-004", "context.max_span_bytes", "expected > 0")
+    _require(context_cfg.max_compress_tokens > 0, "ERR-CFG-004", "context.max_compress_tokens", "expected > 0")
+    context_budget_tokens = _int(llm.get("context_budget_tokens", 24000), "llm.context_budget_tokens")
+    completion_reserve_tokens = _int(
+        llm.get("completion_reserve_tokens", 1024), "llm.completion_reserve_tokens"
+    )
+    _require(
+        completion_reserve_tokens < context_budget_tokens,
+        "ERR-CFG-004",
+        "llm.completion_reserve_tokens",
+        "expected < llm.context_budget_tokens",
+    )
     return Config(
         path=config_path,
         data_dir=data_dir,
@@ -675,8 +768,10 @@ def load(path: Path | None = None) -> Config:
             base_url=_str(llm.get("base_url", "http://127.0.0.1:11434"), "llm.base_url"),
             first_token_budget_ms=_int(llm.get("first_token_budget_ms", 1000), "llm.first_token_budget_ms"),
             request_timeout_ms=_int(llm.get("request_timeout_ms", 120000), "llm.request_timeout_ms"),
-            context_budget_tokens=_int(llm.get("context_budget_tokens", 24000), "llm.context_budget_tokens"),
+            context_budget_tokens=context_budget_tokens,
+            completion_reserve_tokens=completion_reserve_tokens,
         ),
+        context=context_cfg,
         narration=narration_cfg,
         subagent=subagent_cfg,
         permissions=permissions_cfg,

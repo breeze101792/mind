@@ -1,7 +1,7 @@
 # MOD-0009 `core/memory/`
 
 **用途**：三層記憶的儲存、索引與檢索。
-**不得做**：不決定該記什麼（由模型決定）；不裁剪 prompt（由 `agent` 依預算裁剪）；不做對話邏輯。
+**不得做**：不決定該記什麼（由模型決定）；不裁剪 prompt、不估算 token（由 `agent` 依 MOD-0015 組裝與估算）；不做對話邏輯。
 **依賴方向**：`config`。被 `agent`、`gateway`（稽核）、`jobs`（子逐字稿）依賴。
 **擁有的狀態**：session 檔、永久記憶、筆記、FTS5 連線、寫入佇列。生命週期 = 永久（檔案）／行程（連線）。
 **可見性**：公開模組。
@@ -25,29 +25,22 @@ async def append_turn(session_id: str, record: TurnRecord) -> int
 | 上下文 | 協程；內部丟到 DB 執行緒 |
 | 計時 | p95 < 20 ms |
 
-### `load_recent`
-
-```python
-def load_recent(session_id: str, max_turns: int = 40) -> list[Message]
-```
-
-回傳最近 `max_turns` 個回合的訊息，**不依 token 預算裁切**（裁切由 `agent` 擁有，避免兩套規則互相打架）。超出 `max_turns` 的部分以一行註記取代（`[earlier turns omitted]`）。
-
 ### `load_recent_turns`
 
 ```python
-def load_recent_turns(session_id: str, max_turns: int = 40) -> list[TurnView]
+def load_recent_turns(session_id: str, since_seq: int = 1) -> list[TurnView]
 ```
 
 | 欄位 | 內容 |
 | --- | --- |
-| 用途 | 回傳近期對話的**結構化**檢視，供 `agent` 自己組 prompt（含播放切點） |
-| 回傳 | `TurnView(role, turn_id, narration_text, display_text, spoken_text, interrupted, heard_chars)`；`heard_chars` 為 `None` 表示該回合沒有 `playback` 記錄 |
-| 後條件 | 順序為檔案順序；`playback` 記錄（`role=playback`）不合併成訊息，只摺進對應 assistant 的 `heard_chars`；同一 `turn_id` 取第一筆。**視窗先過濾再計數**：`max_turns` 數的是 user／assistant 訊息，`playback` 行不佔額度，否則每回合多一行會讓 40 回合的視窗悄悄縮成 26 回合 |
-| 不變量 | 不做任何文字裁切或標記 —— 那是 `agent` 的 prompt 邏輯，`memory` 只提供事實 |
-| 計時 | p95 ≤ 150 ms（與 `load_recent` 同一路徑） |
+| 用途 | 回傳 `since_seq` 之後的**結構化**對話，供 `agent` 自己組 prompt（含播放切點）與 MOD-0015 選壓縮範圍 |
+| 回傳 | `TurnView(role, seq, turn_id, narration_text, display_text, spoken_text, interrupted, heard_chars)`；`seq` 是該記錄自己的 `seq`，壓縮的範圍計算靠它；`heard_chars` 為 `None` 表示沒有 `playback` 記錄 |
+| 後條件 | 順序為檔案順序；`playback` 與 `summary` 不摺成訊息（`playback` 只摺進對應 assistant 的 `heard_chars`，`summary` 由 `load_summary()` 取）；同一 `turn_id` 取第一筆 |
+| 不變量 | **沒有回合數上限**：`since_seq` 是唯一的視窗。舊版的 `max_turns=40` 會靜默丟掉第 41 回合以前的對話，且不留標記——它與 ADR-0022「不要丟掉舊內容」直接衝突，已移除 |
+| 限制 | 只讀 session tail（256 KiB）；`since_seq` 落在視窗之外時，從檔頭補讀到視窗起點。呼叫端要的是「上次摘要之後」的全部內容，不能少 |
+| 計時 | p95 ≤ 150 ms（一般情況）；大檔補讀走 `asyncio.to_thread` |
 
-`load_recent()` 保留給既有呼叫端與測試，實作上等於把 `load_recent_turns()` 壓成 `Message`；新程式碼用 `load_recent_turns()`。
+`load_recent()` 保留給既有呼叫端與測試，等於把 `load_recent_turns()` 壓成 `Message`；它不得再有自己的回合上限，否則又是一個隱形裁切點。
 
 ### `append_playback`
 
@@ -69,6 +62,50 @@ async def append_playback(
 
 `playback` 記錄不進 FTS 索引：它不是對話內容，只是一則量測值，讓模型檢索到「我講到第幾個字」沒有意義。
 
+### `load_span`
+
+```python
+def load_span(session_id: str, from_seq: int, to_seq: int) -> list[dict]
+```
+
+| 欄位 | 內容 |
+| --- | --- |
+| 用途 | 取出 `from_seq`–`to_seq` 的原始記錄，供壓縮（MOD-0015）讀原文 |
+| 後條件 | 依 `seq` 遞增回傳；**不套用 `_read_tail` 的 256 KiB 視窗**（壓縮要的正是比視窗更舊的內容），從檔頭掃到 `to_seq` 為止 |
+| 限制 | 單次讀取上限 `context.max_span_bytes`（2 MiB）；超過回空清單並記 warning（`ERR-MEM-009`） |
+| 上下文 | 同步函式；呼叫端以 `asyncio.to_thread` 執行 |
+| 不變量 | 只讀，不改寫、不索引 |
+
+### `append_summary`
+
+```python
+async def append_summary(session_id: str, *, covers: tuple[int, int], text: str,
+                         model: str, fidelity: float) -> int
+```
+
+| 欄位 | 內容 |
+| --- | --- |
+| 用途 | 追加一筆 `role="summary"` 記錄（ADR-0022） |
+| 前條件 | `covers[0] <= covers[1]`；`text` 非空；`0.0 <= fidelity <= 1.0` |
+| 後條件 | 檔案多一行完整 JSON，含 `schema_version`、`seq`；**不更新索引**（`_indexable` 對非 user／assistant 回 `None`） |
+| 副作用 | 檔案寫入（與 `append_turn` 共用同一把 session 寫入鎖） |
+
+### `load_summary`
+
+```python
+def load_summary(session_id: str) -> SummaryRecord | None
+```
+
+回傳該 session **最後一筆** `role="summary"` 記錄；沒有則 `None`。一般只讀 session tail；摘要不在尾端視窗內時（極端大檔）退回從檔頭找最後一筆，不得回「沒有摘要」而讓同一個前綴再被壓一次。`load_recent_turns()` 必須明確跳過 `role="summary"`，不得把它當成 assistant 訊息。
+
+### `find_similar`
+
+```python
+def find_similar(kind: str, body: str, *, threshold: float = 0.8) -> str | None
+```
+
+給記憶的寫入 gate 用：在既有永久記憶中找正規化後 token 重疊 ≥ `threshold` 的一則，回傳它的 `id`。與 `search()` 分開，因為這裡要的是「是不是同一件事」，不是「哪一則最相關」。
+
 ### `search`
 
 ```python
@@ -81,6 +118,8 @@ def search(query: str, *, top_k: int = 8, kinds: set[str] | None = None) -> list
 | 回傳 | `Passage(doc_id, kind, label, ref, ts, title, snippet, score)` |
 | 後條件 | 長度 ≤ `top_k`；總位元組 ≤ `retrieval_max_bytes`；每段帶 `doc_id` 與 `label` |
 | 計時 | p95 ≤ 150 ms |
+
+位元組上限由 `search()` 自己保證（截到上限為止，至少回一筆）。呼叫端不得再套一次：原本 `agent._retrieve()` 也做同一件事，等於同一個規則有兩份實作，改了一邊就漂移。
 
 ### `search_for_turn`
 
@@ -143,6 +182,7 @@ def write_memory(
 | 用途 | 寫入一則永久記憶（一則一檔，原子寫入：暫存檔 + rename） |
 | 前條件 | `reason` 非空；`source_session` 為現行 session（agent 自省時為 `None`）；`tags` ≤ 8 |
 | 後條件 | 新 `id` 唯一；`supersedes` 存在時舊記錄標記 `superseded_by`，不刪除 |
+| 並發 | `id` 配置與檔案寫入由同一把 `threading.Lock` 保護；模型的工具路徑與壓縮路徑共用。`write_memory` 是同步函式（會 glob、寫檔、upsert），呼叫端在事件圈上必須用 `asyncio.to_thread`，否則會在串流中途卡住 |
 | 錯誤 | 缺 `reason` 或 `source_session` 且非自省 → 拒絕（`ERR-MEM-002`） |
 
 ### `write_note` / `delete_note`
@@ -240,7 +280,7 @@ def tokenize_for_index(text: str) -> str
 
 ## REQUIRES
 
-`config`：`data_dir`、`permanent_budget_tokens`、`retrieval_top_k`、`session_retention_days`、`reports.max_chars`。
+`config`：`data_dir`、`permanent_budget_tokens`、`retrieval_top_k`、`retrieval_max_bytes`、`session_retention_days`、`reports.max_chars`、`context.max_span_bytes`。
 
 ## OWNS
 
@@ -253,10 +293,12 @@ def tokenize_for_index(text: str) -> str
 3. `doc.rowid` 與 `doc_fts.rowid` 一一對應；`doc` 是索引的唯一真相。
 4. 檔案系統是真相，索引是衍生物；刪索引不得造成資料遺失。`.mind/reports/` 也必須能被 `rebuild_index()` 完整重建。
 5. 記憶寫入為原子（暫存 + rename），半寫狀態不可見。
-6. 每則永久記憶有唯一 `id`，格式 `MEM-<四位數>`，遞增不重用。
+6. 每則永久記憶有唯一 `id`，格式 `MEM-<四位數>`，遞增不重用。**配置與寫入同一把 `threading.Lock`**：模型的 `write_memory` 與壓縮路徑不得併發配置。
 7. `label` 由寫入端決定，不由查詢端猜測；同一份文件只有一個 label。索引重建時由 `kind` 與 session 記錄的 `role` 推導（`kind=report`→`report`、session 的 user→`user`、assistant→`assistant`）。
 8. `report` 永不出現在自動檢索的結果中；自動檢索只能經 `search_for_turn()`，這是政策，不是排序偏好。
 9. `show()` 回原文，不回斷詞結果；`search()` 回片段，不回全文。
+10. `role="summary"` 記錄只被 `load_summary()` 讀取；不進索引、不被 `load_recent_turns()` 當成 assistant、不被 `show()` 取用（它不是對話，是衍生物）。
+11. 摘要與原紀錄的關係是「覆蓋範圍」，不是「取代」：`covers` 指到的原始記錄永遠留在檔案裡，且仍可檢索。
 
 ## ERRORS
 
@@ -270,6 +312,7 @@ def tokenize_for_index(text: str) -> str
 | `ERR-MEM-006` | 永久記憶／筆記的未知 schema 版本 | **拒絕啟動**並指出檔案；這些是使用者資料，不得猜測或略過 |
 | `ERR-MEM-007` | `show()` 的 `doc_id` 不合法（沒有 `sess:`／`report:`／`mem:`／`note:` 前綴，或 `sess:` 缺 `seq`）、`report:` 之後不是 26 位 ULID、或筆記 `slug` 不在 `[a-z0-9-]{1,64}` | 回錯誤文字給模型，不拋例外；不得產生或讀寫 `notes/`／`reports/` 之外的檔案 |
 | `ERR-MEM-008` | 報告記錄的未知 schema 版本或 JSON 損毀 | 跳過該檔，記 warning，重建索引時排除；不得讓 daemon 拒絕啟動 |
+| `ERR-MEM-009` | `load_span()` 的範圍大於 `context.max_span_bytes` 或檔案不可讀 | 回空清單，記 warning；壓縮改以下一個較新的起點重試 |
 
 ## CONCURRENCY
 
@@ -277,6 +320,8 @@ def tokenize_for_index(text: str) -> str
 - `show()` 對 `report` 類要讀 JSON 檔：以 `asyncio.to_thread` 執行，不阻塞事件迴圈與 `assistant.delta` 串流（REQ-CONV-001）。
 - 專屬 DB 執行緒持有唯一 `sqlite3.Connection`（`check_same_thread=False` 但只由該執行緒使用）。
 - 寫入經單一佇列序列化；讀取可並發（WAL 模式）。
+- 永久記憶的 `id` 配置與檔案寫入共用一把 `threading.Lock`。壓縮在背景執行，模型的 `write_memory` 工具可能同時到達（MCP 工具可能在另一個執行緒），兩者不得併發；呼叫端在事件圈上必須 `asyncio.to_thread`。
+- `load_span()` 從檔頭掃描，跑在 `asyncio.to_thread`；不得在事件圈上執行（2 MiB 檔案會卡住串流）。
 
 ## RESOURCES
 
@@ -298,6 +343,10 @@ def tokenize_for_index(text: str) -> str
 | 原子寫入（模擬中斷） | 單元 | T-MEM-08 |
 | `search` 每筆帶 `label` 與 `doc_id` | 單元 | T-MEM-15 |
 | `show` 回原文；`report` 類帶來源 | 單元 | T-MEM-16 |
+| 摘要記錄不進索引、不進近期對話 | 整合 | T-MEM-27 |
+| `search()` 自己守住 `retrieval_max_bytes` | 單元 | T-MEM-28 |
+| 記憶 id 在兩個寫入者下不重複 | 整合（並發） | T-MEM-29 |
+| `load_span()` 不受 256 KiB tail 限制 | 整合（大檔） | T-MEM-30 |
 | `show` 自我截斷且 JSON 有效 | 單元 | T-MEM-17 |
 | 自動檢索不含 `report`、assistant 標未查證 | 整合 | T-MEM-18 |
 | 報告記錄進索引、可由 brief 命中、重建後仍在 | 整合 | T-MEM-19 |

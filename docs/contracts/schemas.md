@@ -173,6 +173,22 @@ base_url = "http://127.0.0.1:11434"
 first_token_budget_ms = 1000
 request_timeout_ms = 120000
 context_budget_tokens = 24000
+completion_reserve_tokens = 1024  # 留給答案的視窗；prompt 預算 = 前者 − 此值
+
+[context]
+enabled = true
+compress_at = 0.80                # 估算 ≥ 這個比例就排一次背景壓縮（ADR-0022）
+resume_below = 0.65               # 壓縮目標；取「剛好低於」的最短前綴（不壓過頭）
+min_recent_turns = 8              # 原句保留區：4 個來回，永不進摘要，安全網也不丟
+min_compress_turns = 4            # 保留區之外少於這個回合數就不壓
+max_compress_tokens = 12000       # 一次送進摘要的原文上限（漸進壓縮）
+summary_max_tokens = 600          # 摘要本體的輸出上限
+summary_timeout_ms = 30000        # 一次壓縮的總截止時間
+compress_first_token_ms = 20000   # 壓縮的 prefill 上限；須 < summary_timeout_ms
+fidelity_min = 0.80               # 摘要保真下限，未達即作廢
+memory_ops_max = 1                # 每次壓縮最多新增幾則永久記憶
+max_attempts_per_span = 3         # 同一 start_seq 失敗幾次就放棄
+max_span_bytes = 2097152          # 原文讀取的防呆上限（2 MiB）
 
 [narration]
 ack_threshold_ms = 800
@@ -245,6 +261,8 @@ quiet_hours = ["23:00-08:00"]    # 由 narration 讀取（不只語音使用）
 - `${VAR}` 展開環境變數；展開後為空即視為設定錯誤。
 - `allowed_roots` 必須是絕對路徑且存在，否則拒絕啟動。
 - 權限規則在 `[permissions.rules]` 下以 `"<server>.<tool>"` 為鍵，值為 `allow`/`ask`/`deny`，可選 `arg_match` 做參數比對；最後符合者勝出。
+- `[context]`：`0 < resume_below < compress_at <= 1`；`compress_first_token_ms < summary_timeout_ms`；`0 <= fidelity_min <= 1`；`memory_ops_max >= 0`；`min_compress_turns >= 1`；`max_compress_tokens > 0`。違反 → `ERR-CFG-004`，訊息含完整鍵名。
+- **壓縮不新增任何 bus 事件、前端訊息或 MCP 工具。** 它只產生 session 的 `summary` 記錄（`architecture/data-model.md`），所以事件 schema 不變；`save_summary` 工具只存在於壓縮請求內，不進 gateway 的工具清單。
 
 ## 4. 事件不變量
 

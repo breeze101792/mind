@@ -1,7 +1,7 @@
 # MOD-0003 `core/agent.py`
 
-**用途**：系統的心臟。擁有回合狀態機、agent loop、context 組裝、回合佇列、待回報任務的合併、`spoken_text` 定稿、記憶寫入時機。
-**不得做**：不做權限決策（gateway）；不決定何時播報（narration 政策）；不直接觸碰 MCP 或檔案；不裁剪工具結果（gateway）。
+**用途**：系統的心臟。擁有回合狀態機、agent loop、context 組裝、回合佇列、待回報任務的合併、`spoken_text` 定稿、記憶寫入時機、預算的套用與壓縮的排程。
+**不得做**：不做權限決策（gateway）；不決定何時播報（narration 政策）；不直接觸碰 MCP 或檔案；不裁剪工具結果（gateway）；不實作 token 估算、不寫摘要（MOD-0015）。
 **依賴方向**：`config`、`llm`、`gateway`、`jobs`、`narration`、`memory`、`bus`。被 `daemon` 依賴。
 **擁有的狀態**：每個 session 的回合佇列與活動回合、token 統計。生命週期 = 行程。
 **可見性**：公開模組。
@@ -142,8 +142,8 @@ def state(self, session_id: str) -> AgentState
 
 ## 回合流程（固定順序）
 
-1. **取佇列**：每個 session 一個 `asyncio.Queue`，單一 worker 協程序列化執行。**同一 session 同時只有一個活動回合**（INV-1）。
-2. **組 context**：system prompt → 環境注入 → 永久記憶（`preference`／`routing` 全量）→ 檢索片段（`memory.search_for_turn()`，每行 `[label · ts · doc_id] snippet`，不含 `report`）→ 進行中任務提示（本 session 仍有任務未完成時，一行「查詢進行中，不要重複啟動」）→ 合併指示（僅合併回合）→ `memory.load_recent_turns()` 的近期對話 → 起始訊息（`user` 或 `task_result`）。沒有「查詢進行中」這一行，使用者問「查到了嗎」時模型看不到任務還在跑，會再開一次查詢，使用者連聽兩句確認語卻等不到答案。
+1. **取佇列**：每個 session 一個 `asyncio.Queue`，單一 worker 協程序列化執行。**同一 session 同時只有一個活動回合**（INV-1）。回合開始時先 `compression.preempt(session_id)`：讓模型伺服器先服務使用者，摘要稍後再試（ADR-0022）。
+2. **組 context**：system prompt → 環境注入 → 永久記憶（`preference`／`routing` 全量）→ 檢索片段（`memory.search_for_turn()`，每行 `[label · ts · doc_id] snippet`，不含 `report`）→ 進行中任務提示（本 session 仍有任務未完成時，一行「查詢進行中，不要重複啟動」）→ 合併指示（僅合併回合）→ `memory.load_recent_turns(since_seq=summary.covers[1]+1)` 的近期對話（不含本回合的 `user_seq`）→ 起始訊息（`user` 或 `task_result`）。沒有「查詢進行中」這一行，使用者問「查到了嗎」時模型看不到任務還在跑，會再開一次查詢，使用者連聽兩句確認語卻等不到答案。
 
    **合併回合的形狀（ADR-0015）**。`kind=user` 且 `job_ids` 非空時，在**近期對話與使用者訊息之間**插入一則 `system`：指示與 `_report_payload()` 的輸出放在同一則訊息裡。
 
@@ -160,12 +160,16 @@ def state(self, session_id: str) -> AgentState
    - 英文：`[This answer was cut off after character <N>; the user did not hear the rest.]`
 
    沒有 `playback` 記錄時維持 `spoken_text or display_text`。標記只加在 content 裡，不寫回檔案；被截掉的字串不再重述，否則等於讓模型看到它沒講過的話。
-3. **裁切**：由 `agent` 依 `context_budget_tokens` 裁切，順序為最舊對話 → 檢索片段 → 工具摘要；system 與永久記憶最後才動。`memory` 不做裁切（避免雙重裁切規則）。
-
-   **現況缺口**：`context_budget_tokens` 已載入但沒有任何消費者（`src/mind/core/config.py:120`），這一步尚未實作。P1.3 的報告回合與 `memory.show` 依賴它；在補上之前，工具結果只受單次 `result_max_bytes` 與 `PAYLOAD_BUDGET_BYTES` 約束（記入 `docs/README.md` 的設計債）。
+3. **預算**：**每一次 `llm.stream()` 之前**都估算（不是只在組 context 時做一次）：≥ 0.80 × `limit` 排背景壓縮，只有 ≥ `limit` 才精簡（ADR-0022）。工具續答之後回到這一步，不是直接回串流。
+   - 估算：`compression.estimate_messages(messages, tools)`，`PromptBudget(limit=context_budget_tokens - completion_reserve_tokens, ratio=provider 校正值)`；`effective = estimate × ratio`，`ratio` 只讓估算變保守。工具 schema 必須計入。工具續答是最大來源（8 輪 × 24 KB），所以續答前必須再算一次。
+   - 壓縮：`compression.schedule(session_id, fixed_tokens=…)`；`fixed_tokens` 是 pin 單位（不含保留區歷史）加工具 schema 的估算，因為 MOD-0015 看不到那些內容。**範圍由 MOD-0015 的 `choose_span()` 在執行時自己算**（`start_seq` = 上一份摘要的尾端 +1，保留 `min_recent_turns`（8）組、上限 `max_compress_tokens`），`agent` 不傳 seq。**排程不阻塞**：這一回合照常送出。
+   - 換入：被某份 `summary` 的 `covers` 涵蓋的記錄不進歷史（`load_recent_turns(since_seq=summary.covers[1]+1)`）；摘要以 `system` 插在歷史之前，內容是「你自己先前的摘要，未經查證」＋文字，前面標 `[earlier turns omitted]`。**只在回合邊界換入**，工具續答之間不換。
+   - 歷史不得重複：本回合的 `user` 記錄在 `_build_messages` 之前就寫入，同一段文字又作為最後一則訊息附上；歷史必須排除本回合的 `user_seq`，否則壓縮的群組邊界會是半開的。
+   - 安全網：`effective ≥ limit`（壓縮還沒好、或失敗）→ `compression.fit()` 依序 shrink 舊工具結果的 `content`（保留最新一輪）→ drop 檢索片段 → drop 保留區之外的舊歷史。保留區（`min_recent_turns`）本身永不丟；工具組只縮不刪，否則 `role=tool` 會失去它的 `assistant(tool_calls)`。精簡完仍超 → 送出並記 `ERR-AGT-005`。
+   - `memory` 不做裁切（避免雙重裁切規則）；`context_budget_tokens` 只由本步驟消費。
 4. **串流**：`llm.stream(messages, tools)`。
 5. **工具事件**：`ToolCalls` → `jobs.create(runner=ToolRunner(...), origin_session=..., frontend=...)` → `await jobs.wait(job_id, ack_threshold_ms)`。
-   - **回傳終態** → 標記 `claimed_by_turn`（在同一次呼叫內完成，避免與 `on_finished` 競態）→ 結果以 `role=tool` 附回 → 回到步驟 4。
+   - **回傳終態** → 標記 `claimed_by_turn`（在同一次呼叫內完成，避免與 `on_finished` 競態）→ 結果以 `role=tool` 附回 → **回到步驟 3**（重新估算；這是最大的一塊成長）。
    - **回傳 `None`（逾時）** → 若本回合尚未產生顯示文字（`"".join(context.display).strip()` 為空）呼叫 `narration.acknowledge(turn_id, job)`，否則跳過（ADR-0018）→ **仍走步驟 6、7、8**，`reason="suspended"` → 狀態 `SUSPENDED` → 回到 IDLE。任務續跑。
    - **工具名稱符合 `tools.inline`（fnmatch 樣式，預設空）** → 超過 `ack_threshold_ms` 且本回合尚未出聲時 `narration.acknowledge()` 播一次，但**不掛起**：以 `tools.inline_timeout_ms` 再等一次，等到即續答（`claimed_by_turn` 照舊），等不到才依上一條掛起。inline 只改變「等多久」，不改變任務、稽核與播報的既有規則。
 6. **定稿**：`spoken_text = await narration.close_turn(turn_id)`。這一步會**先送出該回合仍在佇列中的句子（不丟棄）**，再封閉計時器與入口，回傳最終字串。
@@ -284,6 +288,7 @@ def state(self, session_id: str) -> AgentState
 | `jobs.create()` / `wait()` / `cancel()` | 任務 |
 | `narration.acknowledge()` / `close_turn()` / `deliver_later()` | 播報與 outbox |
 | `memory.load_recent_turns()` / `search_for_turn()` / `append_turn()` / `append_playback()` / `write_memory()` | 記憶 |
+| `compression.estimate_messages()` / `fit()` / `schedule()` / `preempt()` | 預算、安全網、背景壓縮（MOD-0015） |
 | `bus.publish()` | 事件 |
 
 ## OWNS
@@ -317,6 +322,10 @@ def state(self, session_id: str) -> AgentState
 23. `report_ids`、來源子句、`job.delivered` 的條件是「本回合實際收下這批任務」，不是 `kind == "report"`，也不是單看 `job_ids` 非空：被回滾的回合一個都不能寫。
 24. `capturing` 只由 `note_input_state()` 寫入，只決定報告回合是否開始；不得延後或改寫已排入的回合、不得影響 `narration` 的句子順序、不得讓 `close_turn()` 之後仍有句子出現。
 25. 合併回合的報告區塊是使用者訊息**之前**的一則 `system`（與獨立報告回合同一個位置），`request.text` 保持原話，模型看到的 `_report_payload()` 輸出與獨立報告回合逐字相同。
+26. 每一份送到 provider 的請求都先估過（含工具 schema），**包括工具續答前的那幾次**。`effective < 0.80 × limit` 才什麼都不做；≥ 0.80 × limit 只排壓縮；≥ `limit` 才走安全網。安全網依序 shrink 工具內容、drop 檢索、drop 保留區之外的歷史；保留區與工具組永不整組刪除。
+27. 摘要只在回合邊界換入。換入前後，保留區（最近 `min_recent_turns` 組）的訊息必須逐位元組相同；工具續答之間不得換入。
+28. 壓縮永遠不阻擋回合：`schedule()` 不 await；回合開始時 `preempt(session_id)`，只取消同一個 session 的請求。壓縮失敗不改變回合的 `reason`。
+29. 永久記憶只經 `write_memory` 新增，且由程式在 gate 通過後呼叫。壓縮與任何背景路徑都不得改寫既有記憶檔（`update`／`merge`／`forget` 不在本版）。
 
 ## ERRORS
 
@@ -326,7 +335,7 @@ def state(self, session_id: str) -> AgentState
 | `ERR-AGT-002` | 串流中斷（已有部分文字） | 保留部分，`reason=error`，標記不完整 |
 | `ERR-AGT-003` | 工具全部被拒 | 模型以現有資訊回答，不顯示錯誤 |
 | `ERR-AGT-004` | 續答輪數耗盡 | 一句收尾＋現有結論，`reason=budget` |
-| `ERR-AGT-005` | context 超預算 | 依步驟 3 順序丟棄，不報錯 |
+| `ERR-AGT-005` | 安全網精簡後仍超預算 | 無（log error；照常送出） |
 | `ERR-AGT-006` | 回合佇列積壓 > 5 | 拒絕新回合並回報（避免無限堆積） |
 
 ## CONCURRENCY
@@ -338,7 +347,7 @@ def state(self, session_id: str) -> AgentState
 
 ## RESOURCES
 
-- 每回合 context 上限 `context_budget_tokens`（24000）。
+- 每回合 prompt 上限 `limit = context_budget_tokens − llm.completion_reserve_tokens`（預設 24000 − 1024）；0.80 × `limit` 排壓縮、0.65 × `limit` 為壓縮目標、≥ `limit` 進安全網（ADR-0022）。
 - 回合佇列上限 5（`ERR-AGT-006`）。
 
 ## VERIFICATION
@@ -375,6 +384,10 @@ def state(self, session_id: str) -> AgentState
 | 合併回合的來源子句與 `report_ids` 只在實際收下批次時寫入（回滾的回合不寫） | 單元 | T-AGT-41 |
 | 文字回合合併後 `spoken_text` 不含答案 | 單元 | T-AGT-42 |
 | 排隊中的合併回合被取消 → 任務回到清單 | 單元 | T-AGT-43 |
+| 80% 觸發、65% 目標、最短前綴 | 單元（注入 `PromptBudget`） | T-CTX-03、T-CTX-04 |
+| 摘要只覆蓋保留區之外 | 單元 | T-CTX-05、T-CTX-06 |
+| 摘要只在回合邊界換入、尾巴不變 | 整合 | T-CTX-07、T-CTX-08 |
+| 安全網先縮工具內容、工具組不成孤兒 | 單元 | T-CTX-16、T-CTX-17 |
 
 
 ## 提示詞的選擇方式（2026-11-18）

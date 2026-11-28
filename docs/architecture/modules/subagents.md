@@ -2,7 +2,7 @@
 
 **用途**：把一個自成一體的任務交給子代理，子代理有自己的 context、受限的工具集與預算，回一段帶來源的摘要，並留下一筆可查的報告記錄。
 **不得做**：不繼承父對話；不直接寫 session；不對使用者說話；不自行決定權限；不由模型宣稱來源而不留痕。
-**依賴方向**：`config`、`llm`、`jobs`（型別）、`gateway`、`memory`、`bus`。被 `daemon` 組裝。
+**依賴方向**：`config`、`llm`、`jobs`（型別）、`gateway`、`memory`、`bus`、`compression`（估算與安全網）。被 `daemon` 組裝。
 **擁有的狀態**：子逐字稿（`.mind/subagents/<job_id>.jsonl`）、報告記錄（`.mind/reports/<report_id>.json`）。生命週期 = 一次呼叫（檔案永久）。
 **可見性**：公開模組（以 MCP server 的形式被組裝）。
 
@@ -18,6 +18,8 @@
 2. 這是一個普通工具呼叫，超過 `ack_threshold_ms` 就掛起回合：本回合尚未出聲時先播一句「我查一下。」（ADR-0018），使用者可以立刻繼續說話，子代理跑完後以 `report` 回合回報（MOD-0003）；使用者還在說話時，結果併入下一則回覆（ADR-0015）。
 
 `subagent.timeout_ms` 預設 25000，必須小於 MCP 呼叫逾時（30 s）。子代理自己先停，回得出 `partial=true` 的部分摘要；若顛倒，client 會先回 `ERR-MCP-003`，摘要就沒了。
+
+子代理**不做背景壓縮**：它只活一次呼叫，沒有「下一個回合」可以換入摘要。估算與安全網目前只套用在 `agent` 路徑；`compression` 之所以獨立成模組，是為了讓子代理之後能直接引用而不必 import `agent`（依賴方向禁止）。
 
 ## 與 jobs 的關係（重要）
 

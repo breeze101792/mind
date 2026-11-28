@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..core import agent as agent_module
 from ..core.bus import EventBus, make_event
+from ..core.compression import Compressor
 from ..core.config import Config
 from ..core.jobs import JobManager
 from ..core.llm import ollama
@@ -63,6 +64,7 @@ async def run(cfg: Config) -> None:
     jobs = JobManager(cfg, bus, narration, memory)
     jobs.set_gateway(gateway)
     provider = ollama.create(cfg.llm)
+    compressor = Compressor(cfg, provider, memory)
 
     for name, server in (
         ("memory", build_memory_server(memory)),
@@ -92,6 +94,7 @@ async def run(cfg: Config) -> None:
         jobs,
         narration,
         memory,
+        compressor,
         frontends=lambda: len(services.connections),
     )
     services.agent = agent
@@ -145,6 +148,8 @@ async def run(cfg: Config) -> None:
     log.info("shutting down")
     server.close()
     await server.wait_closed()
+    compressor.preempt(None)
+    await compressor.aclose()
     await agent.stop()
     with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(jobs.cancel_all(), timeout=SHUTDOWN_GRACE_S)
