@@ -1,6 +1,6 @@
 # 需求
 
-狀態：draft · 更新：2026-11-28（ADR-0022：上下文壓縮，新增 CTX）· 編號一旦發布不再重用
+狀態：draft · 更新：2026-12-02（ADR-0023：REQ-SYS-014、REQ-VOICE-027）· 編號一旦發布不再重用
 每條需求必須可被單獨驗證。`V` 欄為驗證方法：`U` 單元測試、`I` 整合測試、`H` 實機／硬體測試、`R` 人工檢視。測試編號見 `../testing/cases.md`。
 
 ## 對話（CONV）
@@ -134,9 +134,9 @@
 | REQ-VOICE-011 | `aec` 模式的插話判定使用 AEC 之後的殘餘訊號，不得使用未經 AEC 的原始音框；`aec` 模式下播放 10 分鐘不得自觸發插話。 | H |
 | REQ-VOICE-012 | 待播句子有上限（`speech_queue_max`，預設 8）；超過即丟棄新句並在播放排空時回報 `truncated`，不得無界堆積延遲。 | U |
 | REQ-VOICE-013 | AEC 的遠端參考與擷取同取樣率，時間軸代表麥克風接下來會聽到的內容；參考緩衝有上限且於播放排空或中斷時清空。 | U |
-| REQ-VOICE-014 | `door` 模式以 `barge_in_door`（校正量到的「自身回音 × 2」）為**起音**門檻，判定只用原始音框能量；播放中、尚未暫停時低於門檻的音框不得進入辨識，因此播放 10 分鐘不得自觸發插話，也不得把播報內容寫成使用者訊息。門檻缺值或非正數時回退 `half-duplex`。 | H |
+| REQ-VOICE-014 | `door` 模式以 `barge_in_door`（校正第 2 步量到的「AEC 殘餘回音 × 2」，+6 dB）為**起音**門檻，判定只用 AEC 之後的殘餘；播放中、尚未暫停時低於門檻的音框不得進入辨識，因此播放 10 分鐘不得自觸發插話，也不得把播報內容寫成使用者訊息。門檻缺值或非正數時回退 `half-duplex`。 | H |
 | REQ-VOICE-015 | 語音前端在擷取開始與結束各送一次 `input.state`（只送邊緣，重複值忽略）；對應的 `input.text`（若有）必先於 `capturing=false` 送出。三條沒有 `input.text` 的結束路徑（插話判定被拒、`pipeline.discard()`、串流結束或 Ctrl-C）同樣要送 `false`。核心回 `bad_request` 的情況不得使前端停止收音或停止送後續狀態。 | U |
-| REQ-VOICE-016 | `door` 模式的門檻只管起音：插話暫停成立的那一刻起，計數與餵入都改用 `vad_threshold`，不再等待回音尾巴；緩衝裡約 0.2 s 的助理聲音會一起被計入並進入辨識（刻意接受）。正常音量的整段語音因此可以成立插話（連續 500 ms 即可），不需要持續提高音量。 | H |
+| REQ-VOICE-016 | 播放中的門檻只管起音：插話暫停成立的那一刻起，`door` 與 `aec` 的計數都改用 `vad_threshold`（`door` 的餵入也一樣），不再用播放中的 gate；緩衝裡約 0.2 s 的助理聲音會一起被計入並進入辨識（刻意接受）。正常音量的整段語音因此可以成立插話（連續 500 ms 即可），不需要持續提高音量。 | H |
 | REQ-VOICE-017 | 插話成立後，被切斷的回合（`active_turn`，即 `turn.cancel` 送出的 id）不得再播出任何句子：之後到達的 `assistant.delta`、`assistant.end` 尾句與 `turn_id` 相同的 `narration`（`progress` 沒有 `turn_id`，不在範圍）都不得進入待播佇列或顯示；該回合的 `turn.end` 之後解除。前端的記帳（`shown`／`pending`／`consumed`／`first_delta` 的更新與重設、prefix 檢查、`ledger.resolve()`）不得因此停止，切點回報仍須送出。 | U |
 | REQ-VOICE-018 | 插話成立需要已辨識文字 **且** `burst_ms` ≥ 500 ms；只有文字不成立。低於下限的已辨識文字直接丟棄、不送核心，播放從停住的樣本續上（刻意接受「糾正遺失」）。ADR-0016 只改變餵進計數器的訊號，不改變這條下限。 | U |
 | REQ-VOICE-019 | `sanitize_for_speech` 對任何輸入都不得拋錯；數字（含四位數以上的整數部分與小數、前導零的識別碼、超過命名尺度的值）一律轉成可念的詞或逐位讀出。任何單句的處理失敗都不得終止播放執行緒：該句丟棄、以 `truncated` 回報、下一句照常播放。超過 `MAX_SPEECH_CHARS` 的截斷也是同一種洞：截掉的尾段以 `truncated` 回報，`heard_chars` 不得越過截斷點，不得靜默丟棄。 | U |
@@ -147,6 +147,7 @@
 | REQ-VOICE-024 | 「播放排空」的定義是：待播佇列空、`ready` 空、合成器手上沒有項目，三者同時成立。`speech.report{reason=truncated}` 只在此時送出；答案仍欠一句時不得送出，否則該回合之後的插話拿不到切點。 | U |
 | REQ-VOICE-025 | 句界死寂（前一句最後一個非靜音樣本，到下一句第一個非靜音樣本）≤300 ms（主機以固定假引擎量測；不含端點與 LLM 思考時間）。今天的實測是 0.9–1.5 s。 | U |
 | REQ-VOICE-026 | 切句只在不屬於小數、版本號或縮寫的句點與 `。！？` 切；`\n` 一律是一個切點（條列式回答不得等到 `assistant.end` 才出聲）。句點落在 delta 尾端時，只有「前一個 token 是數字或縮寫」才等下一段 delta（最多一個 delta 間隔），其餘立即成立。`turn.end` 視同 `assistant.end`，不得丟掉未送出的尾句。縮寫清單放在資料檔（`src/mind/data/abbreviations.toml`），不得散落在程式裡。 | U |
+| REQ-VOICE-027 | 播放與收音只經一個裝置埠（ADR-0023）。埠的契約：`write` 阻塞到被接受並回報真正被接受的樣本數，短寫不得被解讀成裝置遺失；`pause` 不消耗佇列，恢復時從同一個樣本繼續；`abort` 清佇列並讓被阻塞的 `write` 返回；`close(drain)` 區分「播完再關」與「立刻關」；`lag_ms` 由校正量測。埠的實作不得在裝置回呼內做重採樣、浮點轉整數或 sanitize。每個後端跑同一組契約測試；沒有在該平台跑過的後端標 `unverified`。 | U |
 
 ## 上下文（CTX，P1.4）
 
@@ -183,7 +184,8 @@
 | REQ-SYS-010 | 所有對外呼叫（LLM、MCP）有明確逾時；無任何無限等待的路徑。 | R |
 | REQ-SYS-011 | 持久資料只寫入 `.mind/`；刪除 `.mind/` 後不留下任何使用者資料。socket 與 pid 等執行期檔案放 `$XDG_RUNTIME_DIR`（未設則 `/tmp`），正常關閉時刪除。 | I |
 | REQ-SYS-012 | 不安裝 systemd unit、不寫入 `~/.local/bin`、不做自動背景啟動；CLI 連不上 daemon 時以結束碼 3 結束並印出啟動指令。 | I |
-| REQ-SYS-013 | `mind daemon` 預設等於 `start`；`stop` 以 socket 旁的 pid 檔送 SIGTERM 並等行程結束（上限 10 s，逾時不送 SIGKILL）；`restart` 先停再於同一行程接手，不留背景行程。pid 檔已死、指向非 `mind` 行程、或缺少而 socket 仍被服務時不得送訊號，須回報並以結束碼 1 結束。 | U |
+| REQ-SYS-013 | `mind daemon` 預設等於 `start`；`stop` 以 socket 旁的 pid 檔送 SIGTERM 並等行程結束（上限 10 s，逾時不送 SIGKILL）；`restart` 先停再於同一行程接手，不留背景行程。pid 檔已死、指向非 `mind` 行程、或缺少而 socket 仍被服務時不得送訊號，須回報並以結束碼 1 結束。行程身分的查法依平台：Linux 讀 `/proc/<pid>/cmdline`，macOS 用 `ps -p <pid> -o command=`；查不到名稱時視為「無法確認」，不得送訊號。 | U |
+| REQ-SYS-014 | 支援平台為 x86_64 Linux 與 arm64 macOS，**語音能力對等**：收音、播放、暫停後續播、三種插話模式、三步校正都要在兩個平台成立。播放與收音後端由 `[audio] player` 選（`auto`／`miniaudio`／`alsa`）；指名本平台沒有的後端即拒絕啟動（`ERR-CFG-004`），不得靜默回退。安裝腳本在 macOS 上不得嘗試安裝 GPT-SoVITS（上游只有 CUDA 與 CPU 建置）；引擎本身仍可指向另一台機器的 `gpt_sovits_url`。 | U |
 
 ## 待決與已知不足
 
@@ -196,7 +198,7 @@
 | OPEN-4 | 800 ms 門檻造成 790／850 ms 的體驗斷差 | 接受；以實測決定是否改為自適應 | — |
 | OPEN-5 | 子代理報告的來源可被捏造，尚無自動比對 | 已緩解：報告記錄含 `sources` 與 `fetched`（runner 記錄的實際 URL），可由人比對；自動比對（footer URL ∈ `fetched`）列為下一步。子代理內容另有 `.mind/reports/` 可查，見 REQ-SUB-010、REQ-MEM-011 | — |
 | OPEN-7 | ~~語音擷取管線在加入 AEC 後無聲~~ | 已解決：原因是能量 VAD 的 hangover 把句子切斷，與 AEC 無關。改以「辨識文字停止變動」判定結束 | — |
-| OPEN-8 | 寬頻回音的 AEC 不足 | 合成音 18–21 dB，真人語句只有 1.5 dB；soundbar 的等化讓回音非線性 | `aec` 模式在耳機與高 ERLE 環境可用（REQ-VOICE-011）。本機房間量到 1.5–1.7 dB，因此校正會選 `door`：播放中只收超過「自身回音 × 2」的音框（REQ-VOICE-014），要壓過喇叭才插得斷；這不是程式問題，是回音路徑 |
+| OPEN-8 | 寬頻回音的 AEC 不足 | 合成音 36–42 dB，真人語句只有 3.0–3.4 dB（20·log10）；soundbar 的等化讓回音非線性 | `aec` 模式在耳機與高 ERLE 環境可用（REQ-VOICE-011）。本機房間量到 1.5–1.7 dB，因此校正會選 `door`：播放中只收超過「AEC 殘餘回音 × 2」的音框（REQ-VOICE-014），要壓過喇叭才插得斷；這不是程式問題，是回音路徑 |
 | OPEN-9 | `web.fetch` 的 URL 與 `web.search` 的查詢字串原樣寫入 `.mind/audit/` 與 `tool.result` 事件；URL 帶 token 時憑證落盤。REQ-SYS-003 只涵蓋工具輸出，未涵蓋參數 | 接受：單人本機。緩解為 `mind.toml` 的 `"web.fetch" = "deny"`；要根治需在 gateway 對 `args` 做查詢值遮蔽，另立需求 | — |
 | OPEN-10 | ~~`tools.inline` 讓回合停在工具上，使用者下一句只能排隊~~ | 已解決：查資料改由 `subagent.spawn` 執行，父層回合掛起，使用者可繼續說話；`inline` 預設空，只留給確定短的同步工具 | — |
 | OPEN-6 | 檢索把問句本身與答案同權 | 已緩解：與查詢完全相同的片段降權到最後（當前問句在檢索前已入索引，必然命中）。仍有排序調校空間，例如回合級聚合 | — |

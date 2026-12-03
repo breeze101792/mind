@@ -1,6 +1,6 @@
 # CLI 介面
 
-狀態：draft · 更新：2026-11-18 · 事件來源見 `schemas.md`
+狀態：draft · 更新：2026-12-02（ADR-0023：`mind-audio devices`、`--stop` 的行程身分跨平台）· 事件來源見 `schemas.md`
 
 CLI 是一個前端：它把使用者輸入送給 daemon，把事件畫在終端。它不含任何業務邏輯，換掉它不影響助理行為。
 
@@ -94,7 +94,7 @@ daemon is not running. start it in another terminal:
 
 `--stop` 與 `--restart` **不改變這個立場**：pid 檔就在 socket 旁邊（`<socket>.pid`），由 daemon 啟動時寫入、正常關閉時刪除。兩者都只操作那個檔案記錄的行程：
 
-- 送 SIGTERM 之前先確認 pid 還活著，且 `/proc/<pid>/cmdline` 看起來是 `mind`；不是就拒絕並要求人工處理，不對陌生行程送訊號。
+- 送 SIGTERM 之前先確認 pid 還活著，且行程名稱看起來是 `mind`；不是就拒絕並要求人工處理，不對陌生行程送訊號。行程名稱的查法依平台：Linux 讀 `/proc/<pid>/cmdline`，macOS 用 `ps -p <pid> -o command=`（ADR-0023）。兩種查法都拿不到名稱時**不得**送訊號（今天 macOS 會 fail-open 直接送，是缺陷）。
 - pid 檔不存在但 socket 仍有人服務 → 拒絕並說明（pid 檔被刪了，不能猜）。
 - pid 已死 → 回報 `daemon is not running`，結束碼 0（可重複執行）。
 - 等不到行程結束（10 s，大於關閉順序的 8 s 上限）→ 不送 SIGKILL，結束碼 1 並指出 pid。
@@ -105,3 +105,17 @@ daemon is not running. start it in another terminal:
 - 不做多視窗、分割畫面、滑鼠操作。
 - 不做輸入歷史以外的狀態保存（歷史寫 `.mind/cli_history`）。
 - 不自行判斷權限：`ask` 一律交給使用者，CLI 不記憶先前的決定。
+
+## 7. `mind-audio`（P2）
+
+語音前端是另一個入口，不吃 daemon 的事件協議以外任何東西。逐項參數見 `README.md` 與 `-h`；這裡只定契約。
+
+| 子命令 | 行為 | 結束碼 |
+| --- | --- | --- |
+| `session` | 麥克風 ↔ daemon，播放與顯示 | 0 正常結束；1 裝置或模型無法使用（`ERR-AUD-001`／`002`）；3 daemon 未啟動 |
+| `calibrate`（可只給步驟 1–3 或名稱）`[--yes] [--dry-run]` | 三步校正，寫 `.mind/calibration.toml` | 0 成功；2 用法錯誤或缺 `--yes` |
+| `devices`（新增，ADR-0023） | 列出目前 `[audio] player` 後端看得到的輸入與輸出裝置：序號、名稱、是否為系統預設 | 0；後端不可用時 1 並說明原因 |
+| `say`／`transcribe`／`listen`／`compare` | 單次合成、辨識、切句、盲聽比較 | 0；輸入檔或引擎錯誤時 1 |
+
+`devices` 的理由是裝置選擇子跨平台不同：Linux 有 `arecord -l`／`pactl` 可用，macOS 沒有等價的 shell 工具，而 `[audio] input_device`／`output_device` 在 macOS 要填 `device_id`。這是唯讀命令，不開裝置（只列舉），不影響正在跑的 session。
+

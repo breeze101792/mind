@@ -30,6 +30,14 @@ BARGE_IN_MODES = ("half-duplex", "aec", "door")
 VOICE_POLICIES = ("zh", "auto_turn")
 BARGE_IN_DEFAULT = "half-duplex"
 BARGE_IN_DOOR = "door"
+# ADR-0023: the playback and capture port is one contract with one backend per
+# platform. `auto` resolves to the platform's own; naming the other one is a
+# configuration error, never a silent fallback.
+PLAYER_AUTO = "auto"
+PLAYER_ALSA = "alsa"
+PLAYER_MINIAUDIO = "miniaudio"
+PLAYER_CHOICES = (PLAYER_AUTO, PLAYER_MINIAUDIO, PLAYER_ALSA)
+PLATFORM_PLAYER = PLAYER_MINIAUDIO if sys.platform == "darwin" else PLAYER_ALSA
 
 TOP_KEYS = {"schema_version", "daemon", "llm", "context", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice", "reports"}
 SECTION_KEYS: dict[str, set[str]] = {
@@ -109,6 +117,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "edge_pad_lead_ms",
         "edge_pad_tail_ms",
         "trigger",
+        "player",
         "input_device",
         "output_device",
         "quiet_hours",
@@ -136,6 +145,28 @@ class ConfigError(Exception):
         self.code = code
         self.field = field
         self.reason = reason
+
+
+def resolve_player(player: str) -> str:
+    """The backend this host will play and record through (ADR-0023).
+
+    The one place the platform rule lives: `auto` becomes `PLATFORM_PLAYER`, and
+    naming a backend this platform does not have is refused instead of falling
+    back. Read the module global at call time so tests can stand in another
+    platform.
+    """
+    if player not in PLAYER_CHOICES:
+        raise ConfigError(
+            "ERR-CFG-004", "audio.player", f"expected one of: {', '.join(PLAYER_CHOICES)}"
+        )
+    if player not in (PLAYER_AUTO, PLATFORM_PLAYER):
+        raise ConfigError(
+            "ERR-CFG-004",
+            "audio.player",
+            f"the {player} backend is not available on this platform; expected one of: "
+            f"{PLAYER_AUTO}, {PLATFORM_PLAYER}",
+        )
+    return PLATFORM_PLAYER if player == PLAYER_AUTO else player
 
 
 @dataclass(frozen=True)
@@ -256,6 +287,7 @@ class AudioConfig:
     edge_pad_lead_ms: int = 200
     edge_pad_tail_ms: int = 900
     trigger: str = "continuous"
+    player: str = PLAYER_AUTO
     input_device: str = ""
     output_device: str = ""
     quiet_hours: tuple[str, ...] = ()
@@ -305,6 +337,7 @@ class Config:
     servers: tuple[ServerConfig, ...]
     barge_in: str = "half-duplex"
     barge_in_door: float = 0.0
+    echo_residual_rms: float = 0.0
 
     def decision_for(self, server: str, tool: str, args: dict[str, Any]) -> Decision:
         key = f"{server}.{tool}"
@@ -468,8 +501,8 @@ def _barge_in(value: object) -> str:
     return BARGE_IN_DEFAULT
 
 
-def _door_threshold(value: object) -> float:
-    """Calibration writes this too; a malformed value must not stop startup.
+def _measured_level(value: object) -> float:
+    """A positive level written by calibration; a malformed value must not stop startup.
 
     `bool` is refused before `float()` sees it: `True` would become 1.0 and a
     door at 1.0 never opens, silently. So is anything non-finite for the same
@@ -478,17 +511,24 @@ def _door_threshold(value: object) -> float:
     if isinstance(value, bool):
         return 0.0
     try:
-        threshold = float(value)  # calibration writes numbers; a string here is a mistake
+        level = float(value)  # calibration writes numbers; a string here is a mistake
     except (TypeError, ValueError):
         return 0.0
-    return threshold if math.isfinite(threshold) and threshold > 0 else 0.0
+    return level if math.isfinite(level) and level > 0 else 0.0
 
 
-def _barge_in_mode(mode: str, door: float) -> str:
-    """`door` without a measured threshold cannot decide anything, so it must not run."""
+def _barge_in_mode(mode: str, door: float, residual: float) -> str:
+    """`door` without a measured threshold and residual cannot decide anything."""
     if mode == BARGE_IN_DOOR and door <= 0:
         logging.getLogger(__name__).warning(
             "calibration barge_in=door without barge_in_door; using %s", BARGE_IN_DEFAULT
+        )
+        return BARGE_IN_DEFAULT
+    if mode == BARGE_IN_DOOR and residual <= 0:
+        # Files written before the door judged the residual have a threshold but
+        # no residual to compare it with; the gate would run on the wrong signal.
+        logging.getLogger(__name__).warning(
+            "calibration barge_in=door without echo_residual_rms; using %s", BARGE_IN_DEFAULT
         )
         return BARGE_IN_DEFAULT
     return mode
@@ -595,7 +635,8 @@ def load(path: Path | None = None) -> Config:
             _require(Path(root).exists(), "ERR-CFG-006", f"mcp.servers.{server.name}.allowed_roots", f"{root} does not exist")
 
     calibration = _calibration_overrides(data_dir)
-    door = _door_threshold(calibration.get("barge_in_door", 0.0))
+    door = _measured_level(calibration.get("barge_in_door", 0.0))
+    echo_residual = _measured_level(calibration.get("echo_residual_rms", 0.0))
     audio_cfg = AudioConfig(
         enabled=bool(audio.get("enabled", False)),
         asr_model_dir=str(_resolve(base, audio.get("asr_model_dir", ""), "audio.asr_model_dir"))
@@ -640,6 +681,7 @@ def load(path: Path | None = None) -> Config:
         edge_pad_lead_ms=_int(audio.get("edge_pad_lead_ms", 200), "audio.edge_pad_lead_ms"),
         edge_pad_tail_ms=_int(audio.get("edge_pad_tail_ms", 900), "audio.edge_pad_tail_ms"),
         trigger=str(audio.get("trigger", "continuous")),
+        player=str(audio.get("player", PLAYER_AUTO)),
         input_device=str(audio.get("input_device", "")),
         output_device=str(audio.get("output_device", "")),
         quiet_hours=tuple(audio.get("quiet_hours", [])),
@@ -664,6 +706,7 @@ def load(path: Path | None = None) -> Config:
         "audio.voice_policy",
         ", ".join(VOICE_POLICIES),
     )
+    resolve_player(audio_cfg.player)
     _require(
         audio_cfg.tts_timeout_ms > 0,
         "ERR-CFG-004",
@@ -788,6 +831,8 @@ def load(path: Path | None = None) -> Config:
         barge_in=_barge_in_mode(
             _barge_in(calibration.get("barge_in", BARGE_IN_DEFAULT)),
             door,
+            echo_residual,
         ),
         barge_in_door=door,
+        echo_residual_rms=echo_residual,
     )

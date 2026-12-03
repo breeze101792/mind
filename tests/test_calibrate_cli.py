@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from mind.audio import app, calibrate
@@ -44,15 +45,20 @@ def measured(monkeypatch, tmp_path):
     """Replace every measurement; records which ones were asked for."""
     calls: list[str] = []
 
-    def noise():
+    def noise(ports=None):
         calls.append("noise")
         return {"noise_floor_rms": 0.001}
 
-    def echo(stimulus):
+    def echo(stimulus, ports=None):
         calls.append("echo")
-        return {"delay_ms": 1200, "speech_level_rms": 0.04, "echo_erle_db": 1.7}
+        return {
+            "delay_ms": 1200,
+            "speech_level_rms": 0.04,
+            "echo_residual_rms": 0.01,
+            "echo_erle_db": 1.7,
+        }
 
-    def buffer(open_speaker=None):
+    def buffer(ports=None):
         calls.append("buffer")
         return {"playback_buffer_ms": 1900}
 
@@ -62,6 +68,7 @@ def measured(monkeypatch, tmp_path):
     monkeypatch.setattr(
         calibrate, "build_stimulus", lambda tts, out, **kwargs: tmp_path / "stimulus.wav"
     )
+    monkeypatch.setattr(app, "_probe_audio", lambda cfg, **kwargs: None)
     monkeypatch.setattr(app, "_tts", lambda loaded: object())
     return calls
 
@@ -81,7 +88,7 @@ def test_all_three_steps_run_by_default_and_report_their_number(cfg, measured, c
     assert written["delay_ms"] == 1200
     assert written["playback_buffer_ms"] == 1900
     assert written["barge_in"] == "door"
-    assert written["barge_in_door"] == pytest.approx(0.08)
+    assert written["barge_in_door"] == pytest.approx(0.01 * calibrate.DOOR_RESIDUAL_MARGIN)
 
 
 # CAL-02
@@ -100,7 +107,12 @@ def test_one_step_only_overwrites_the_fields_it_measured(cfg, measured, monkeypa
     monkeypatch.setattr(
         calibrate,
         "measure_echo",
-        lambda stimulus: {"delay_ms": 1200, "speech_level_rms": 0.04, "echo_erle_db": 1.7},
+        lambda stimulus, ports=None: {
+            "delay_ms": 1200,
+            "speech_level_rms": 0.04,
+            "echo_residual_rms": 0.01,
+            "echo_erle_db": 1.7,
+        },
     )
 
     assert app._calibrate(cfg, yes=True, dry_run=False, steps=["2"]) == 0
@@ -112,7 +124,7 @@ def test_one_step_only_overwrites_the_fields_it_measured(cfg, measured, monkeypa
     assert written["playback_buffer_ms"] == 1500
     # The fresh ERLE decides the mode again, and the door follows the echo.
     assert written["barge_in"] == "door"
-    assert written["barge_in_door"] == pytest.approx(0.08)
+    assert written["barge_in_door"] == pytest.approx(0.01 * calibrate.DOOR_RESIDUAL_MARGIN)
 
 
 # CAL-03
@@ -154,9 +166,11 @@ def test_step_two_reports_the_door_and_the_derived_values(cfg, measured, capsys)
 
     # Column padding is not the contract; the words are.
     out = " ".join(capsys.readouterr().out.split())
-    assert "barge-in door: 0.08000" in out
+    door = 0.01 * calibrate.DOOR_RESIDUAL_MARGIN
+    assert f"barge-in door: {door:.5f}" in out
+    assert "echo residual: 0.01000" in out
     assert "barge-in mode : door (updated)" in out
-    assert "door threshold: 0.08 (updated)" in out
+    assert f"door threshold: {door:g} (updated)" in out
 
 
 # CAL-08
@@ -178,7 +192,9 @@ def test_a_mode_that_needs_a_missing_input_is_reported_as_unknown(cfg, measured,
     assert "barge-in mode : unknown; run steps 1 and 2" in out
     written = calibrate.load_calibration(calibrate.calibration_path(cfg.data_dir))
     assert "barge_in" not in written
-    assert written["barge_in_door"] == pytest.approx(0.08), "the door only needs the echo level"
+    assert written["barge_in_door"] == pytest.approx(0.01 * calibrate.DOOR_RESIDUAL_MARGIN), (
+        "the door only needs the measured residual"
+    )
 
 
 # CAL-11
@@ -207,3 +223,71 @@ def test_step_numbers_and_names_select_the_same_step(cfg, measured):
     measured.clear()
     assert app._calibrate(cfg, yes=True, dry_run=True, steps=["2"]) == 0
     assert measured == ["echo"]
+
+
+class _ProbePlayer:
+    """A player that accepts everything at once, like a backend with no buffer."""
+
+    rate = calibrate.PLAYBACK_RATE
+
+    def __init__(self) -> None:
+        self.written = 0
+        self.closed = False
+        self.error = None
+
+    def write(self, samples, *, cancel=None, pause=None) -> int:
+        self.written += len(samples)
+        return len(samples)
+
+    def abort(self) -> None:
+        pass
+
+    def close(self, drain: bool = True) -> None:
+        self.closed = True
+
+    def take_underrun(self) -> bool:
+        return False
+
+
+# CAL-12
+def test_calibration_reads_and_plays_through_the_port(monkeypatch, tmp_path, capsys):
+    calls: list[str] = []
+    stimulus = tmp_path / "stimulus.wav"
+    far = [0.0] * (calibrate.RATE // 2) + [0.4] * (calibrate.RATE // 2)
+    calibrate.write_wav(stimulus, far, calibrate.RATE)
+    player = _ProbePlayer()
+
+    lead = int(calibrate.LEAD_SECONDS * calibrate.RATE)
+    ports = calibrate.Ports(
+        capture=lambda seconds: np.full(int(seconds * calibrate.RATE), 0.01, dtype=np.float32),
+        # Faithful to the port contract: the capture starts `LEAD_SECONDS`
+        # before the stimulus. The stored delay must leave that lead out.
+        play_and_capture=lambda path: np.asarray(
+            [0.0] * (lead + calibrate.RATE // 10) + far, dtype=np.float32
+        ),
+        open_speaker=lambda: calls.append("speaker") or player,
+    )
+
+    def no_shell(*args, **kwargs):
+        raise AssertionError("calibration must not spawn a player or a recorder")
+
+    monkeypatch.setattr(calibrate.subprocess, "run", no_shell)
+    monkeypatch.setattr(calibrate.subprocess, "Popen", no_shell)
+
+    values = {}
+    values.update(calibrate.measure_noise(ports))
+    values.update(calibrate.measure_echo(stimulus, ports))
+    values.update(calibrate.measure_buffer(ports))
+
+    assert calls == ["speaker"], "the buffer step opens the port's player"
+    assert player.written == int(calibrate.PLAYBACK_RATE * calibrate.PLAYBACK_PROBE_SECONDS)
+    assert player.closed
+    assert values["delay_ms"] == pytest.approx(100, abs=2), "the port's own delay is enough"
+    assert values["noise_floor_rms"] == pytest.approx(0.01, abs=0.001)
+    assert values["playback_buffer_ms"] > 0
+
+    written = calibrate.load_calibration(
+        calibrate.write_values(values, tmp_path / "data")
+    )
+    assert written["playback_buffer_ms"] == values["playback_buffer_ms"]
+

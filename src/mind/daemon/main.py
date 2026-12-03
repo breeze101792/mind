@@ -8,6 +8,8 @@ import logging
 import os
 import signal
 import socket as socket_module
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -31,6 +33,15 @@ STOP_POLL_S = 0.05
 PID_SUFFIX = ".pid"
 SOCKET_MODE = 0o600
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+PROC_ROOT = Path("/proc")
+PS_BINARY = "ps"
+PS_COMMAND_FORMAT = "command="
+# `ps` answers in milliseconds; the ceiling only matters on a pathologically
+# loaded host, where a 2 s cut-off turned a live daemon into "cannot verify".
+PS_TIMEOUT_S = 5.0
+MIND_NAME = "mind"
+MIND_MODULE_ARGS = ("-m", "mind")
+PYTHON_NAME = "python"
 
 
 def configure_logging(cfg: Config) -> None:
@@ -194,15 +205,30 @@ def _cleanup(cfg: Config) -> None:
             path.unlink()
 
 
+def pid_status(cfg: Config) -> tuple[int | None, bool | None]:
+    """The live pid in the pid file and whether it is mind.
+
+    The second value is `None` when the platform cannot report the command line:
+    that is not evidence either way, so `status` says it cannot verify and `stop`
+    refuses to signal. `(None, None)` means no live pid.
+    """
+    pid = _recorded_pid(cfg)
+    if pid is None or not _pid_alive(pid):
+        return None, None
+    return pid, _is_daemon_process(pid)
+
+
 def running_pid(cfg: Config) -> int | None:
     """The pid recorded for this socket, if it is alive and looks like the daemon."""
+    pid, identity = pid_status(cfg)
+    return pid if identity is True else None
+
+
+def _recorded_pid(cfg: Config) -> int | None:
     try:
-        pid = int(pid_file(cfg).read_text(encoding="utf-8").strip())
+        return int(pid_file(cfg).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
-    if not _pid_alive(pid) or not _is_daemon_process(pid):
-        return None
-    return pid
 
 
 def _pid_alive(pid: int) -> bool:
@@ -215,13 +241,81 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _is_daemon_process(pid: int) -> bool:
-    """A pid file can outlive a crash; the pid may belong to something else by now."""
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
+def _is_daemon_process(pid: int) -> bool | None:
+    """A pid file can outlive a crash; the pid may belong to something else by now.
+
+    `None` means the platform could not report the command line. That is not
+    evidence either way, so callers must not signal on it.
+    """
+    argv = _read_argv(pid)
+    if argv is None:
+        return None
+    return _looks_like_mind(argv)
+
+
+def _looks_like_mind(argv: list[str]) -> bool:
+    """Only the launch forms count: the `mind` script, or `python -m mind`.
+
+    A stray `mind` token is not enough. `bash -c "exec -a mind ..."` holds one
+    before the exec has happened, and signalling that shell kills the wrong pid.
+    A shebang script runs as `python /path/mind ...`, so `argv[1]` is checked
+    too — but only when `argv[0]` is a Python interpreter: `grep mind` and
+    `vim mind` put the same word in the same place.
+    """
+    if not argv:
+        return False
+    head = Path(argv[0]).name
+    if head == MIND_NAME or tuple(argv[1:3]) == MIND_MODULE_ARGS:
         return True
-    return any(part == b"mind" or part.endswith(b"/mind") for part in raw.split(b"\0") if part)
+    return len(argv) > 1 and _is_python(head) and Path(argv[1]).name == MIND_NAME
+
+
+def _is_python(name: str) -> bool:
+    """`python`, `python3`, `python3.12`: the interpreter, not `python-config`."""
+    if name == PYTHON_NAME:
+        return True
+    if not name.startswith(PYTHON_NAME):
+        return False
+    return name[len(PYTHON_NAME) :].replace(".", "").isdigit()
+
+
+def _read_argv(pid: int) -> list[str] | None:
+    """The process command line split into argv, or None when it cannot be read."""
+    if sys.platform.startswith("linux"):
+        return _read_argv_proc(pid)
+    return _read_argv_ps(pid)
+
+
+def _read_argv_proc(pid: int) -> list[str] | None:
+    try:
+        raw = (PROC_ROOT / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return [os.fsdecode(part) for part in raw.split(b"\0") if part]
+
+
+def _read_argv_ps(pid: int) -> list[str] | None:
+    command = _ps_command(pid)
+    return None if command is None else command.split()
+
+
+def _ps_command(pid: int) -> str | None:
+    """`ps` prints the whole argv on one line; None when it cannot answer."""
+    try:
+        result = subprocess.run(
+            [PS_BINARY, "-p", str(pid), "-o", PS_COMMAND_FORMAT],
+            capture_output=True,
+            text=True,
+            timeout=PS_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
 
 
 def _socket_live(cfg: Config) -> bool:
@@ -249,7 +343,10 @@ def stop(cfg: Config) -> str:
         raise SystemExit(f"{path} does not contain a pid; remove it") from None
     if not _pid_alive(pid):
         return "daemon is not running"
-    if not _is_daemon_process(pid):
+    identity = _is_daemon_process(pid)
+    if identity is None:
+        raise SystemExit(f"cannot verify that pid {pid} from {path} is mind; remove the file if it is stale")
+    if not identity:
         raise SystemExit(f"{path} points at pid {pid}, which is not mind; remove the file if it is stale")
     os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + STOP_TIMEOUT_S

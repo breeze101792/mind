@@ -1,6 +1,6 @@
 # 測試策略
 
-狀態：draft · 更新：2026-11-18 · 設計階段文件，實作後由 `tester` 接手
+狀態：draft · 更新：2026-12-02（ADR-0023：平台與音訊後端）· 設計階段文件，實作後由 `tester` 接手
 
 ## 分層與各自的證明力
 
@@ -56,6 +56,8 @@
 | AEC | 實體喇叭播放、實體麥克風收音，量測自身回音觸發次數 |
 | 延遲量測 | 請求時間戳 → 第一個音訊樣本寫入 sink 的時間戳 |
 | 判定 | 每項 30 次取 p95；記錄機器型號與模型版本 |
+| 平台 | Linux 用 ALSA loopback（`parec --device=<monitor>`）量回音抑制（41 dB 那組）；macOS 沒有內建 loopback，要裝 BlackHole 才能做同一種量測。沒有 loopback 時，那組數字標 `unverified`，不得用一般錄音代替 |
+| 音訊後端 | `[audio] player` 的兩個後端各跑一次契約測試（T-AUD-102～106）。本次只有 macOS 的 `miniaudio` 有實機；`alsa` 標 `unverified`（ADR-0023） |
 
 ## 覆蓋要求
 

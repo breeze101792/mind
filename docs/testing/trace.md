@@ -1,6 +1,6 @@
 # 追溯矩陣
 
-狀態：draft · 更新：2026-11-28（ADR-0022：CTX 主機測試通過）· `結果` 由 `tester` 在實作後填入
+狀態：draft · 更新：2026-12-02（ADR-0023：新增 REQ-SYS-014、REQ-VOICE-027）· `結果` 由 `tester` 在實作後填入
 
 ## 1. 每個需求是否都有測試
 
@@ -94,9 +94,9 @@
 | REQ-VOICE-009 | T-VOICE-04 | 未執行 |
 | REQ-VOICE-010 | T-VOICE-05、T-NAR-15 | 未執行 |
 | REQ-VOICE-011 | T-AUD-14、T-AUD-05 | 部分通過（T-AUD-14 · 1）；T-AUD-05 為實機案例，未執行 |
-| REQ-VOICE-014 | T-AUD-30、T-AUD-31、T-AUD-32、T-AUD-33 | 主機案例通過（4）；`door` 的實機 10 分鐘觀察未執行，見 §5 |
+| REQ-VOICE-014 | T-AUD-30、T-AUD-31、T-AUD-32、T-AUD-33、T-AUD-109、T-AUD-110 | 主機案例通過（6）；`door` 的實機 10 分鐘觀察未執行，見 §5 |
 | REQ-VOICE-015 | T-AUD-57、T-DMN-07～T-DMN-10 | 通過（5） |
-| REQ-VOICE-016 | T-AUD-60、T-AUD-61 | 通過（2） |
+| REQ-VOICE-016 | T-AUD-60、T-AUD-61、T-AUD-118 | 通過（3） |
 | REQ-VOICE-017 | T-AUD-63、T-AUD-64、T-AUD-65、T-AUD-66、T-AUD-71 | 通過（5） |
 | REQ-VOICE-018 | T-AUD-62 | 通過（1） |
 | REQ-VOICE-019 | T-AUD-72、T-AUD-73、T-AUD-100 | 通過（3） |
@@ -109,6 +109,7 @@
 | REQ-VOICE-024 | T-AUD-98 | 通過 |
 | REQ-VOICE-025 | T-AUD-99 | 主機通過；實機未執行 |
 | REQ-VOICE-026 | T-AUD-101 | 通過 |
+| REQ-VOICE-027 | T-AUD-102、T-AUD-103、T-AUD-104、T-AUD-105、T-AUD-106、T-AUD-111、T-AUD-112、T-AUD-113、T-AUD-114、T-AUD-115 | 通過（主機） |
 | REQ-SYS-001 | T-SYS-01 | 未執行 |
 | REQ-SYS-002 | T-SYS-02 | 未執行 |
 | REQ-SYS-003 | T-SYS-03 | 未執行 |
@@ -121,7 +122,8 @@
 | REQ-SYS-010 | T-SYS-08 | 未執行 |
 | REQ-SYS-011 | T-SYS-09、T-SYS-11、T-SYS-12、T-SYS-13 | 未執行 |
 | REQ-SYS-012 | T-SYS-10 | 未執行 |
-| REQ-SYS-013 | T-DMN-11、T-DMN-12、T-DMN-13、T-DMN-14 | 通過（4） |
+| REQ-SYS-013 | T-DMN-11、T-DMN-12、T-DMN-13、T-DMN-14、T-SYS-18 | 部分通過（4）；T-SYS-18 未執行 |
+| REQ-SYS-014 | T-SYS-17、T-AUD-102、T-AUD-107、T-AUD-108 | 未執行 |
 | REQ-CTX-001 | T-CTX-01、T-CTX-02 | 通過（2） |
 | REQ-CTX-002 | T-CTX-03（含預算組裝） | 通過（2） |
 | REQ-CTX-003 | T-CTX-04、T-CTX-27 | 通過（3） |
@@ -217,13 +219,13 @@
 | NARR | 8 | 20 | T-NAR |
 | MEM | 15 | 30 | T-MEM |
 | SUB | 13 | 21 | T-SUB |
-| VOICE | 26 | 108 | T-VOICE、T-AUD |
+| VOICE | 27 | 125 | T-VOICE、T-AUD |
 | CTX | 14 | 30 | T-CTX |
-| SYS | 13 | 52 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
+| SYS | 14 | 54 | T-SYS、T-CFG、T-BUS、T-LLM、T-DMN |
 | 回合機制（不對應單一需求） | — | 52 | T-AGT |
-| 校正工具（不對應單一需求） | — | 11 | CAL |
+| 校正工具（不對應單一需求） | — | 13 | CAL |
 | 真實對話（不對應單一需求） | — | 15 | T-MODEL、L |
-| **合計** | **130** | **410** | |
+| **合計** | **132** | **431** | |
 
 統計規則：一行一個 ID；`T-CFG-02～09` 這類範圍展開計數；`L-*` 與 `CAL-*` 都在 `cases.md` 的表格裡，全部計入。數字由 `cases.md` 的 ID 直接算出，不是累加舊值。完整性由 `docs/testing/trace.md` 的檢查腳本核對：每個案例 ID 至少被本表引用一次，且本表不引用不存在的 ID。
 

@@ -1,6 +1,6 @@
 # 佈署與運維
 
-狀態：draft · 更新：2026-11-28（ADR-0022：模型視窗前提）
+狀態：draft · 更新：2026-12-02（ADR-0023：macOS 平台差異）
 
 單機、單使用者。**不安裝到系統**：沒有 systemd unit、沒有全域指令、沒有 `~/.local/bin`、沒有背景常駐管理。要留的資料全部在 repo 內的 `.mind/`，刪掉它就完全消失；只有 socket 與 pid 這類執行期檔案放在 runtime 目錄。
 
@@ -114,7 +114,9 @@ cp -a .mind .mind.bak
 
 | 症狀 | 先看 |
 | --- | --- |
-| `mind` 結束碼 3 | 終端 A 是否還開著；`$XDG_RUNTIME_DIR/mind-*.sock` 是否殘留（殘留不阻擋啟動） |
+| `mind` 結束碼 3 | 終端 A 是否還開著；`$XDG_RUNTIME_DIR/mind-*.sock` 是否殘留（殘留不阻擋啟動）；macOS 沒有 `XDG_RUNTIME_DIR`，看 `/tmp/mind-<uid>-*.sock` |
+| 沒有聲音（macOS） | `mind-audio devices` 看得到裝置嗎；`ffmpeg` 在 PATH；終端機有「麥克風」權限（§10） |
+| 麥克風「很安靜」但你有講話 | TCC 授權被拒時 CoreAudio 回全零，不是靜音；`calibrate` 第 1 步的 `noise floor` 與 `speech_level_rms` 會同時接近 0 |
 | 工具全部缺失 | `uv run mind tools`；MCP server 啟動時的 stderr 會出現在終端 A |
 | 助理把自己的話當成使用者的話 | `mind-audio session --debug`：看該 utterance 的 `playback_active`；為 `true` 就是自己聽到自己，把 `.mind/calibration.toml` 的 `barge_in` 改回 `"half-duplex"` |
 | 網頁工具存在但模型不用 | 檢查 `[permissions.rules]` 的 `"web.search"`／`"web.fetch"`：沒有 `allow` 規則時工具不會出現在模型的工具清單（預設 `deny`） |
@@ -141,3 +143,21 @@ rm -rf .mind mind.toml
 | 以 `mind` 直接呼叫 | 每次要 `./start.sh chat` | 可加 shell alias，屬個人設定 |
 
 這個取捨是刻意的：本專案的使用者是唯一使用者，也是最可能想隨時把整個東西刪掉的人。
+
+## 10. macOS 的差異
+
+能力與 Linux 對等（ADR-0023），差別只在平台介面。以下是實際會遇到的事。
+
+| 項目 | macOS 的行為 |
+| --- | --- |
+| socket／pid | 沒有 `XDG_RUNTIME_DIR`，落在 `/tmp/mind-<uid>-<hash8>.sock`（`/tmp` 是 `/private/tmp` 的連結）。macOS 的 `sun_path` 上限是 **104 bytes**（Linux 108）；目前檔名 28 bytes，但不要在 `socket_path` 填很深的路徑 |
+| 行程身分 | 「這個 pid 是不是 mind」用 `ps -p <pid> -o command=` 判斷（Linux 讀 `/proc/<pid>/cmdline`）。**查不到名稱時不送訊號**，回報並要求人工處理；舊版在這裡 fail-open，會 SIGTERM 任何活著的 pid |
+| 麥克風權限 | 第一次收音跳 TCC。允許的對象是「啟動它的 App」（Terminal／iTerm），不是 ffmpeg 或 python。拒絕時 CoreAudio 回傳全零而不報錯，所以校正會量到極低的噪音底與極低的語句音量 |
+| 裝置選擇 | `[audio] input_device`／`output_device` 填 miniaudio 的 `device_id`（`mind-audio devices` 列出）；空 = 系統預設 |
+| 熱插拔 | 播放中拔耳機或切到藍牙：裝置停止拉樣本時 `STALL_TIMEOUT_S` 內判為裝置遺失（`ERR-AUD-003`），下一句重開；正在播的那一句會斷，不重播。實際延遲與偵測率未量，第一次遇到時看 `session --debug` |
+| 藍牙／AirPods | 延遲遠大於 300 ms 的插話預算，AEC 對齊也不成立。實機驗證只用內建喇叭或**有線**輸出 |
+| GPT-SoVITS | 不安裝（上游只有 CUDA 與 CPU 建置，CPU 在 M2 上接近 1 倍實時）。要用的話把 `gpt_sovits_url` 指向另一台機器 |
+| 長時間執行 | 從 Terminal 啟動的前景行程不受 App Nap 影響（實測 daemon 持續運作數小時）。要關終端就照樣用 `tmux` |
+
+TCC 授權被拒之後要重置：系統設定 → 隱私權與安全性 → 麥克風，把終端機打開，再重跑 `./start.sh voice`。這個動作要在系統設定裡做，程式無法代勞。
+

@@ -1,10 +1,10 @@
 # mind — 設計文件
 
-狀態：draft（P1、P1.1、P1.2、P1.3、P1.4 已實作；P2 進行中，ADR-0013～0022 已實作；P2 剩下按鍵／喚醒詞觸發、語音確認、Silero VAD、`asr.partial` 上報、ruff／mypy 與 `door` 的實機 10 分鐘觀察）· 更新：2026-11-28
+狀態：draft（P1、P1.1、P1.2、P1.3、P1.4 已實作；P2 進行中；ADR-0023 已實作、macOS 實機未驗）· 更新：2026-12-02
 
 ## 這是什麼
 
-一個常駐在 Linux 工作站的個人助理。用中文對話，程式與註解用英文。它要像助理一樣工作：能立刻回話、能離開去把事做完、該開口時開口、不該開口時閉嘴，並且自己累積記憶。工具全部經 MCP，語音在第二階段接上。
+一個常駐的個人助理，跑在使用者自己的 macOS（arm64）或 Linux 工作站上，兩者能力對等。用中文對話，程式與註解用英文。它要像助理一樣工作：能立刻回話、能離開去把事做完、該開口時開口、不該開口時閉嘴，並且自己累積記憶。工具全部經 MCP，語音在第二階段接上。
 
 ## 不可動的約束
 
@@ -22,15 +22,15 @@
 ## 閱讀順序
 
 1. `requirements/scope.md` — 做什麼、不做什麼、MVP 線、風險。
-2. `requirements/requirements.md` — 130 條可驗證需求。
+2. `requirements/requirements.md` — 132 條可驗證需求。
 3. `requirements/flows.md` — 十二條流程與錯誤行為。
 4. `architecture/overview.md` — 模組、依賴方向、併發、五個最危險的正確性問題。
 5. `architecture/conversation-state-machine.md` — 對話狀態機的權威圖；改動執行緒、閘門、插話或報告路徑前先看它。
 6. `architecture/modules/` — 每個模組的 PROVIDES／REQUIRES／不變量／錯誤碼／驗證。
 7. `contracts/` — 事件協議、訊息 schema、CLI、傳輸。
-8. `testing/` — 策略、410 個測試案例、追溯矩陣。
+8. `testing/` — 策略、431 個測試案例、追溯矩陣。
 9. `operations/` — 建置、佈署、依賴與授權。
-10. `architecture/decisions/` — 二十二個決策與被否決的替代方案。
+10. `architecture/decisions/` — 二十三個決策與被否決的替代方案。
 11. `research/` — 語音與 MCP 的事實查證（含來源）。
 
 ## 文件索引
@@ -38,7 +38,7 @@
 | ID | 檔案 | 內容 | 狀態 |
 | --- | --- | --- | --- |
 | — | `requirements/scope.md` | 範圍、分期、MVP、假設、風險 | draft |
-| REQ | `requirements/requirements.md` | 130 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／CTX／SYS） | draft |
+| REQ | `requirements/requirements.md` | 132 條需求（CONV／TOOL／WEB／JOB／NARR／MEM／SUB／VOICE／CTX／SYS） | draft |
 | — | `requirements/flows.md` | F-01～F-12 流程與錯誤對照 | draft |
 | — | `requirements/features/README.md` | 功能索引與每項功能的邊界 | draft |
 | — | `architecture/overview.md` | 系統形狀、模組清單、依賴、併發、資料流 | draft |
@@ -81,11 +81,12 @@
 | ADR-0020 | `architecture/decisions/ADR-0020-one-voice-per-turn.md` | 聲音在回合層級決定；取代 ADR-0009 | accepted（已實作） |
 | ADR-0021 | `architecture/decisions/ADR-0021-trim-provider-padding.md` | 頭尾靜音由 provider 宣告、播放側修剪 | accepted（已實作） |
 | ADR-0022 | `architecture/decisions/ADR-0022-context-compression.md` | 上下文以壓縮為主，丟棄只當安全網；80% 觸發、保留最近 8 組、記憶只新增 | accepted（已實作） |
+| ADR-0023 | `architecture/decisions/ADR-0023-platform-audio-backend.md` | 播放與收音抽成裝置埠；macOS 用 miniaudio、Linux 保留 aplay；ffmpeg 後端否決（實測 2.2 s 超前） | accepted（已實作，實機未驗） |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
 | — | `testing/TEST_PLAN.md` | 策略、替身、非確定性、實機測試台 | draft |
-| T | `testing/cases.md` | 410 個測試案例（含 12 個需真模型的對話案例、11 個校正案例、30 個 CTX 案例） | draft |
+| T | `testing/cases.md` | 431 個測試案例（含 12 個需真模型的對話案例、13 個校正案例、30 個 CTX 案例） | draft |
 | — | `testing/trace.md` | REQ ↔ T 追溯矩陣 | draft |
 | — | `operations/build.md` | 工具鏈、目錄、命令、測試替身 | draft |
 | — | `operations/calibration.md` | 音訊與 AEC 的校正程序 | draft |
@@ -121,6 +122,7 @@
 | 報告引註 | 子代理 footer 宣告來源，程式解析；報告回合說出來源 | 400 字元截斷把證據切掉，模型只能講結論（ADR-0011） |
 | 舊記錄 | 存全部、索引分層、**不自動注入**；模型主動 `memory.search`／`show` | 使用者要求舊記錄不得每回合浮出，但追問時要查得到（ADR-0011） |
 | 播放切點 | 前端回報 `heard_chars`，核心寫 `playback` 記錄 | 播放晚於回合收尾，核心無法觀測；文字仍由核心定稿（ADR-0012） |
+| 平台 | macOS arm64 與 x86 Linux 能力對等；播放／收音經一個裝置埠 | ffmpeg 後端實測超前 2.2 s，做不到 ADR-0014 的暫停與 AEC 對齊；miniaudio 的 pull 模型直接對上切片語意（ADR-0023） |
 
 ## 現狀與下一步
 
@@ -128,13 +130,14 @@
 - 垂直切片已實作並可跑：config、bus、llm（mock + Ollama）、memory（session／永久記憶／筆記／稽核／FTS5 索引與檢索）、MCP client、toolshell、gateway、narration、jobs、agent、daemon、CLI。主機測試 464 通過、1 個 skip（T-AUD-67 不可達分支）、25 個實模型案例未執行。
 - P2 進行中：`audio/` 已有 VAD、端點、串流 ASR、TTS（Kokoro／Edge／GPT-SoVITS）、麥克風／喇叭前端與 AEC；**插話的機制已實作**（見下條）。
 - 插話的四項設計已實作：切點回報（ADR-0012、`speech.report`、`playback` 記錄）、可搶佔播放（20 ms 切片）、待播佇列上限、AEC 參考重採樣。四項的契約在 `architecture/modules/audio-pipeline.md`、`agent-loop.md`、`contracts/schemas.md`；驗證案例 T-AUD-11～26、T-CONV-10～12、T-AGT-28～30。
-- AEC 已接入並實測：loopback 41 dB、房間合成音 18–21 dB、房間真人語句僅 1.5–1.7 dB（OPEN-8）。`mind-audio calibrate` 會自動量測並決定插話模式（`half-duplex`／`aec`／`door`，ADR-0013）；`door` 已實作，門檻是第 2 步量到的自身回音 × 2，實機 10 分鐘觀察尚未執行。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
+- AEC 已接入並實測：loopback 82 dB、房間合成音 36–42 dB、房間真人語句僅 3.0–3.4 dB（OPEN-8；2026-12-03 起 ERLE 用 20·log10，舊文件是它的一半）。`mind-audio calibrate` 會自動量測並決定插話模式（`half-duplex`／`aec`／`door`，ADR-0013）；`door` 已實作，門檻是第 2 步量到的「AEC 殘餘回音 × 2」，實機 10 分鐘觀察尚未執行。尚未實作：Silero VAD、`asr.partial` 上報、ruff／mypy。
 - ADR-0015 已實作：`input.state`（前端→daemon 的擷取狀態）、播放執行緒的擷取閘門、核心在擷取期間不排 `report` 回合、下一則 `input.text` 併入待回報的任務，`report_hold_max_ms`（60 s）到期則降級為獨立報告回合。驗證案例 T-AGT-32～48、T-AUD-55～59、T-DMN-07～10、T-CFG-10～11。
 - 顯示層已實作：`audio/display.py`（MOD-0011「顯示層」，T-AUD-38～43、45 主機通過，T-AUD-44 實機未執行）。partial 只印新增的字，一句話佔一個段落；回答與 partial 不會互相插入；沒有游標控制。`frontends/cli.py` 的流式輸出不在此輪。
 - 未解問題：`requirements.md` 的 OPEN-1（說話者辨識）、OPEN-3（記憶漂移）、OPEN-5（來源可被捏造，`sources`／`fetched` 已分開存放，尚無自動比對）與 OPEN-6（檢索排序）。
 - P1.3（報告引註與回溯查詢）已實作：footer 解析、`.mind/reports/`、`memory.search`／`memory.show`、報告 renderer 與來源子句。`mind.toml` 已加 `[reports]` 與兩個工具權限，**daemon 需重啟**才生效。
 - P1.4（上下文壓縮）已實作：ADR-0022 ＋ MOD-0015。80% 觸發、背景壓縮、保留最近 8 組原句、摘要只在回合邊界換入、原文永久保留；超預算時才走安全網（先縮工具輸出）。`compression.py`、provider 的 `include_usage` 與 per-call 首字上限、`summary` 記錄、記憶只新增與稽核都在同一次變更；`[context]` 十三鍵已進 `mind.toml.example`。主機測試 564 通過、1 個 skip；`compression.py` 行與分支覆蓋 100%（`pytest-cov`）；200 回合的多輪壓縮腳本驗證摘要鏈、尾巴不變、記憶 gate 與原文可回溯。T-CTX-20（壓縮在飛時的首字延遲）待實機。
 - 下一步是語音確認（audio 前端不答 `permission.request`，語音回合遇到 `ask` 只能等 `timeout_voice_ms`）；按鍵／喚醒詞觸發排在 P2 尾端。P1.4 的實機驗證只剩 T-CTX-20。
+- macOS 支援（ADR-0023，**已實作、實機未驗**）：文字模式在 macOS 已可跑（daemon、socket、CLI、`--stop` 實測通過）；裝置層換成一個埠（`audio/player.py`、`player_miniaudio.py`、`player_alsa.py`、`capture.py`），macOS 用 miniaudio、Linux 保留 `aplay`／`arecord` 但本次沒有機器重驗。`start.sh` 可在 bash 3.2 執行、`daemon --stop` 改用 `ps` 判身分（無法確認時不送訊號）、`setup.sh` 在 macOS 拒絕 GPT-SoVITS。主機測試 604 通過、1 skip。待實機：TCC 授權、`lag_ms`／`playback_buffer_ms`、插話到喇叭真正安靜的 300 ms、熱插拔、10 分鐘觀察。
 - 實作後 `tester` 接手 `testing/`、`toolchain-engineer` 接手 `operations/`。
 
 ## 修訂記錄
@@ -168,6 +171,8 @@
 | 2026-11-27 | ADR-0019／0020／0021 實作：`reader`／`synth`／`play` 三條執行緒，clip 是「標頭 + chunk 串流」（`_StageQueues` 統一擁有 `speech`／`ready`／`idle`／`epoch`，插話靠 epoch）；聲音在回合層級決定（`voice_policy`、引擎收 `language`）；`audio/trim.py` 依 `padding_ms` 修剪頭尾靜音，實測一句 2.06 s → 1.15 s；切句移到 `audio/split.py`（`1.0`／`e.g.` 不再被切，`turn.end` 也會 flush）；`sanitize_with_truncation` 讓 400 字截斷變成看得見的 `truncated`。主機測試 464 通過（新增 T-AUD-91～101、11 個迴歸案例）。 |
 | 2026-11-27 | 狀態同步：P1.2（websearch）與 P1.3 標為已實作，ADR-0015／0017 改標已實作，「下一步」改為語音確認與 context 裁切；兩列 ADR-0019／0020／0021 的修訂記錄原本落在設計債之後，接回表格；設計債第 2 條改寫為 OPEN-2 的殘餘。 |
 | 2026-11-28 | ADR-0022：上下文壓縮（P1.4）。使用者要求「滿了就壓縮、不要丟掉舊對話；80% 觸發；背景做；保留最近幾輪」。量到三個事實：串流不回 usage（要 `stream_options.include_usage`）、中文 1.84 字元/token 與英文 4.49（單一除數低估中文 2.4 倍）、payload 沒有 `num_ctx`（伺服器視窗不是我們的）。決策：純函式估算、80% 觸發／65% 目標／最短前綴、保留 8 組原句、背景 task 且 `turn.start` 先占、摘要用 tool call 回傳並做保真檢查、`summary` 記錄追加且原文不動、只在回合邊界換入、記憶只新增。三輪 challenger 打掉的點（第三輪針對寫好的規格）：`TurnView` 沒有 `seq` 使範圍無從計算、壓縮輸入可能 2 MiB、校正倍率把上限放大、摘要可能落進保留區、記憶寫入走不到工具、`RECENT_TURNS=40` 是第二個隱形裁切點；另外兩輪打掉的點：把壓縮做成 `jobs`（會變成使用者聽到的報告回合）、沿用 1 s 首字預算（19k prefill 必失敗）、用 `prompt_tokens` 當超預算證據（它是截斷後的計數）、安全網刪訊息造成孤兒 `tool`、`update` 記憶覆蓋 provenance。需求 116→130（REQ-CTX-001～014）、案例 376→410（T-CTX-01～30、T-MEM-27～30）；新增 `ERR-LLM-005`、`ERR-MEM-009`、`ERR-CTX-001～004`；`conversation-state-machine.md` 加 §5.5 與常數，`deploy.md` 加模型視窗前提。實作與三輪測試：主機 564 通過（新增 40 個案例，含 200 回合多輪腳本）；`compression.py` 100% 行／分支覆蓋；第三輪規格審查修掉 `retained_facts` 把切斷標記當事實、最後一輪的 `playback` 不進 span、上限造成永久不壓、`fixed_tokens` 重複計算摘要、`fit` 看不到工具 schema、先占餓死壓縮。T-CTX-20 待實機。 |
+
+| 2026-12-02 | ADR-0023：macOS 對等支援。決策：播放與收音抽成裝置埠（`write`／`pause`／`abort`／`close(drain)`／`lag_ms`／`error`），macOS 用 miniaudio 1.73（pull generator、period 20 ms × 2、佇列 3 個 period；收音 32 ms = 512 samples），Linux 的 `aplay`／`arecord` 搬到埠後面、行為不動但本次不重驗。四項實測決定方向：macOS 沒有 `F_SETPIPE_SZ`（管線固定 64 KiB）、ffmpeg `audiotoolbox` 播放前先吞 116 KB（24 kHz 約 2.2 s）→ 暫停與 AEC 對齊都不成立、`pywebrtc-audio` 0.2.0 與 `sherpa-onnx` 2.0.1 的 arm64 wheel 可用（`EchoCanceller` 已在本機處理過音框）、bash 3.2 的空陣列展開讓 `./start.sh` 完全無法執行而 `daemon/main.py` 的 `/proc` 判斷在 macOS fail-open（會 SIGTERM 陌生 pid）。附帶決定：`ERR-AUD-003` 只表示裝置遺失、欠載另立 `ERR-AUD-009`；參考訊號維持寫入時推入（不搬到 callback，否則 INVARIANT 15 的順序斷掉）；校正走同一條埠；`estimate_delay` 的 0.3 s 下界要按新的 `lag_ms` 重定；GPT-SoVITS 不在 macOS 安裝（上游的 `--device MPS` 其實是 CPU，M4 的 RTF 0.526）。需求 130→132（REQ-SYS-014、REQ-VOICE-027）、案例 410→420（T-AUD-102～108、CAL-12、T-SYS-17～18）。 |
 
 ## 已知的設計債
 

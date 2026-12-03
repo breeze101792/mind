@@ -7,7 +7,7 @@ data_dir = ""                    # empty = .mind, relative to this file
 
 [llm]
 provider = "ollama"
-model = "qwen3:14b"
+model = "deepseek-v4.1-flash:cloud"
 base_url = "http://127.0.0.1:11434"
 first_token_budget_ms = 1000
 request_timeout_ms = 120000
@@ -87,7 +87,8 @@ allowed_commands = ["fs_list", "fs_read", "fs_find", "grep"]
 
 [audio]
 enabled = false                   # P2; needs the models below and a microphone
-asr_model_dir = ".mind/models/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+player = "auto"                   # auto | miniaudio | alsa; auto = miniaudio on macOS, alsa on Linux
+asr_model_dir = ".mind/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 tts_model_dir = ".mind/models/kokoro-multi-lang-v1_0"
 sample_rate = 16000
 frame_ms = 32
@@ -116,7 +117,8 @@ edge_pad_lead_ms = 200           # measured silence before the first word, per v
 edge_pad_tail_ms = 900           # measured silence after the last word; only real silence is cut
 
 # Second engine, off by default. Start a GPT-SoVITS api_v2 server first, then
-# set tts_engine = "gpt_sovits".
+# set tts_engine = "gpt_sovits". scripts/setup.sh does not install it on macOS
+# (upstream ships CUDA and CPU builds only); point gpt_sovits_url at another machine.
 gpt_sovits_url = "http://127.0.0.1:9880"
 gpt_sovits_ref_audio = ""
 gpt_sovits_prompt_text = ""
@@ -131,5 +133,6 @@ aec_delay_ms = 0
 playback_margin_ms = 200        # extra hold before the microphone reopens
 speech_queue_max = 8            # sentences waiting to be spoken; extra ones are dropped, not queued
 trigger = "continuous"            # continuous | ptt
-input_device = ""                 # empty = ALSA default
+input_device = ""                 # platform selector; empty = system default.
+                                  #   Linux: ALSA device name. macOS: index or name from `mind-audio devices`.
 output_device = ""

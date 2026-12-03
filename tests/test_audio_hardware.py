@@ -12,7 +12,7 @@ import pytest
 
 from mind.audio.aec import AEC_FRAME_SAMPLES, EchoCanceller
 from mind.audio.calibrate import PLAYBACK_RATE, measure_playback_buffer
-from mind.audio.devices import Speaker
+from mind.audio.player_alsa import Speaker
 from mind.audio.wavfile import read_wav, write_wav
 
 pytestmark = [pytest.mark.hardware, pytest.mark.slow]
@@ -129,7 +129,7 @@ def test_measure_room_erle(cfg):
         window_candidate = slice(
             candidate, min(candidate + int(STIMULUS_S * RATE), len(cleaned_candidate))
         )
-        erle_candidate = 10 * math.log10(
+        erle_candidate = 20 * math.log10(
             max(rms(near[window_candidate]), 1e-9) / max(rms(cleaned_candidate[window_candidate]), 1e-9)
         )
         if best is None or erle_candidate > best[0]:
@@ -137,7 +137,7 @@ def test_measure_room_erle(cfg):
     erle, delay, cleaned, window = best
     echo_level = rms(near[window])
     floor = rms(near[-RATE // 2 :]) or 1e-9
-    erle = 10 * math.log10(max(echo_level, 1e-9) / max(rms(cleaned[window]), 1e-9))
+    erle = 20 * math.log10(max(echo_level, 1e-9) / max(rms(cleaned[window]), 1e-9))
     blocks = [rms(near[index : index + RATE // 2]) for index in range(0, len(near), RATE // 2)]
     print("\nblock rms:", " ".join(f"{value:.3f}" for value in blocks[:12]))
     print(
@@ -183,7 +183,7 @@ def test_loopback_reference_alignment(cfg):
     delay = estimate_delay(far, near)
     cleaned = run_aec(far, near, delay)
     window = slice(delay, min(delay + int(1.5 * RATE), len(cleaned)))
-    erle = 10 * math.log10(max(rms(near[window]), 1e-9) / max(rms(cleaned[window]), 1e-9))
+    erle = 20 * math.log10(max(rms(near[window]), 1e-9) / max(rms(cleaned[window]), 1e-9))
     print(f"\nloopback delay={delay * 1000 / RATE:.0f} ms ERLE={erle:.1f} dB")
     assert 400 <= delay * 1000 / RATE <= 1200, f"delay estimate {delay * 1000 / RATE:.0f} ms is implausible"
     # Cancellation is *not* asserted: the loopback goes through two resamplers
@@ -223,7 +223,7 @@ def test_measure_room_erle_with_speech(cfg):
         start = candidate + int(0.5 * RATE)
         window = slice(start, min(start + int(1.5 * RATE), len(cleaned)))
         echo = rms(near[window])
-        value = 10 * math.log10(max(echo, 1e-9) / max(rms(cleaned[window]), 1e-9))
+        value = 20 * math.log10(max(echo, 1e-9) / max(rms(cleaned[window]), 1e-9))
         print(
             f"  delay={candidate * 1000 / RATE:6.0f} ms echo={echo:.4f} ERLE={value:6.1f} dB"
         )

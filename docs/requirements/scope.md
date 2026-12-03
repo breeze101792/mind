@@ -1,6 +1,6 @@
 # 範圍與 MVP 線
 
-狀態：draft · 更新：2026-11-27 · 需求編號見 `requirements.md`
+狀態：draft · 更新：2026-12-02（ADR-0023：A-3 納入 macOS）· 需求編號見 `requirements.md`
 
 ## 產品定位
 
@@ -77,7 +77,7 @@ MVP = P1。判定標準（對應 `testing/trace.md` 的 REQ-TEXT-*）：
 | --- | --- | --- |
 | A-1 | 使用者機器可連到一個可用的線上 LLM（Ollama 端點） | 介面已抽象，換 provider 只寫一個 adapter |
 | A-2 | 單一使用者同時只開一個前端 | 協議允許多連線，但 session 所有權以單一前端為前提 |
-| A-3 | 語音階段在裝有麥克風與喇叭的 x86 Linux 上跑 | CPU 預算與 AEC 參數需重估，見 `research/voice-agent-cpu-zh-en.md` |
+| A-3 | 語音階段在裝有麥克風與喇叭的機器上跑；平台是 macOS arm64 或 x86 Linux，兩者能力對等（ADR-0023） | macOS 的音訊延遲、AEC 參數與裝置選擇子需各自量測，不得沿用另一平台的數字；CPU 預算見 `research/voice-agent-cpu-zh-en.md` |
 | A-4 | 使用者接受雲端模型看到 session 內容 | 需改成本地模型或加上內容過濾，屬政策變更 |
 | A-5 | 使用者接受助理自主寫入永久記憶、不逐筆審核 | 若改為需審核，寫入路徑需加確認流程 |
 

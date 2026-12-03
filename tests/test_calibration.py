@@ -5,7 +5,7 @@ import tomllib
 import pytest
 
 from mind.audio.calibrate import (
-    BARGE_IN_MARGIN,
+    DOOR_RESIDUAL_MARGIN,
     ERLE_AEC_DB,
     STEP_BUFFER,
     STEP_ECHO,
@@ -29,7 +29,7 @@ def test_headphones_need_no_echo_cancellation():
 
 
 def test_barge_in_decision_follows_measured_erle():
-    assert decide_barge_in(25.0) == "aec"
+    assert decide_barge_in(ERLE_AEC_DB + 5.0) == "aec"
     assert decide_barge_in(ERLE_AEC_DB) == "aec"
     # Below the residual gate the echo is still measurable, so level alone decides.
     assert decide_barge_in(10.0) == "door"
@@ -58,12 +58,13 @@ def test_steps_are_accepted_by_number_and_name():
         resolve_steps(["4"])
 
 
-def test_the_barge_in_door_is_the_echo_times_its_margin():
-    door = barge_in_door({"speech_level_rms": 0.045623})
-    assert door == pytest.approx(0.045623 * BARGE_IN_MARGIN, rel=1e-6)
-    # Without an echo there is nothing to clear.
+def test_the_barge_in_door_is_the_residual_times_its_margin():
+    door = barge_in_door({"echo_residual_rms": 0.011406})
+    assert door == pytest.approx(0.011406 * DOOR_RESIDUAL_MARGIN, rel=1e-6)
+    # Without a residual there is nothing to clear.
     assert barge_in_door({}) is None
-    assert barge_in_door({"noise_floor_rms": 0.001}) is None
+    assert barge_in_door({"speech_level_rms": 0.045623}) is None
+    assert barge_in_door({"echo_residual_rms": 0.0}) is None
 
 
 def test_a_partial_run_keeps_the_fields_it_did_not_measure(tmp_path):
@@ -71,7 +72,7 @@ def test_a_partial_run_keeps_the_fields_it_did_not_measure(tmp_path):
         {
             "noise_floor_rms": 0.00102,
             "speech_level_rms": 0.045623,
-            "echo_erle_db": 21.34,
+            "echo_erle_db": 42.68,
             "delay_ms": 1153,
             "vad_threshold": 0.0061,
             "barge_in": "half-duplex",
@@ -105,18 +106,25 @@ def test_derived_values_are_skipped_when_an_input_is_missing():
 
 
 def test_derived_values_follow_the_measurements():
-    derived = derive({"noise_floor_rms": 0.00102, "speech_level_rms": 0.045623, "echo_erle_db": 1.7})
+    derived = derive(
+        {
+            "noise_floor_rms": 0.00102,
+            "speech_level_rms": 0.045623,
+            "echo_residual_rms": 0.011406,
+            "echo_erle_db": 1.7,
+        }
+    )
     assert derived["echo_path"] is True
     assert derived["vad_threshold"] == decide_vad_threshold(0.00102, 0.045623)
     assert derived["barge_in"] == "door"
-    assert derived["barge_in_door"] == barge_in_door({"speech_level_rms": 0.045623})
+    assert derived["barge_in_door"] == barge_in_door({"echo_residual_rms": 0.011406})
 
 
 def test_a_hand_judged_barge_in_mode_survives_an_unrelated_step():
     values = {
         "noise_floor_rms": 0.00102,
         "speech_level_rms": 0.045623,
-        "echo_erle_db": 21.34,
+        "echo_erle_db": 42.68,
         "barge_in": "half-duplex",
     }
     # Step 1 alone must not re-enable barge-in from a stale ERLE.
@@ -130,6 +138,14 @@ def test_a_fresh_speech_level_moves_the_threshold_to_the_new_ceiling():
     # A quieter measurement of the same voice must lower it, or the VAD goes deaf.
     values = {"noise_floor_rms": 0.003, "speech_level_rms": 0.03, "vad_threshold": 0.018}
     assert derive(values, fresh=frozenset({"speech_level_rms"}))["vad_threshold"] == 0.012
+
+
+def test_a_fresh_residual_moves_the_door():
+    values = {"echo_residual_rms": 0.02, "barge_in_door": 0.04}
+    assert "barge_in_door" not in derive(values, fresh=frozenset({"speech_level_rms"}))
+    assert derive(values, fresh=frozenset({"echo_residual_rms"}))["barge_in_door"] == pytest.approx(
+        0.02 * DOOR_RESIDUAL_MARGIN
+    )
 
 
 def test_echo_path_follows_the_same_refresh_rule():
@@ -192,7 +208,8 @@ aec_delay_ms = 100
     data = tmp_path / ".mind"
     data.mkdir()
     (data / "calibration.toml").write_text(
-        'schema_version = 1\nvad_threshold = 0.012\ndelay_ms = 1234\nbarge_in = "door"\nbarge_in_door = 0.07\n',
+        'schema_version = 1\nvad_threshold = 0.012\ndelay_ms = 1234\n'
+        'barge_in = "door"\necho_residual_rms = 0.035\nbarge_in_door = 0.07\n',
         encoding="utf-8",
     )
     cfg = config_module.load(tmp_path / "mind.toml")
@@ -200,6 +217,7 @@ aec_delay_ms = 100
     assert cfg.audio.aec_delay_ms == 1234
     assert cfg.barge_in == "door"
     assert cfg.barge_in_door == pytest.approx(0.07)
+    assert cfg.echo_residual_rms == pytest.approx(0.035)
 
 
 # T-AUD-32
@@ -221,6 +239,22 @@ def test_door_without_a_usable_threshold_falls_back_to_half_duplex(tmp_path, cap
 
 
 # T-AUD-33
+def test_door_written_before_the_residual_falls_back_to_half_duplex(tmp_path, caplog):
+    """An older file has a threshold but no residual; the gate cannot judge it."""
+    mind = _write_minimal_config(tmp_path)
+    data = tmp_path / ".mind"
+    data.mkdir(exist_ok=True)
+    (data / "calibration.toml").write_text(
+        'schema_version = 1\nbarge_in = "door"\nbarge_in_door = 0.16\n',
+        encoding="utf-8",
+    )
+    with caplog.at_level("WARNING"):
+        cfg = config_module.load(mind)
+    assert cfg.barge_in == "half-duplex"
+    assert "without echo_residual_rms" in caplog.text
+    assert cfg.echo_residual_rms == 0.0
+
+
 def test_a_removed_mode_falls_back_to_half_duplex(tmp_path, caplog):
     mind = _write_minimal_config(tmp_path)
     data = tmp_path / ".mind"
@@ -289,3 +323,33 @@ vad_threshold = 0.05
     cfg = config_module.load(tmp_path / "mind.toml")
     assert cfg.audio.vad_threshold == 0.05
     assert cfg.barge_in == "half-duplex"
+
+
+def test_the_stored_delay_leaves_out_the_measurement_lead(tmp_path):
+    """The capture starts LEAD_SECONDS before the stimulus; that is not the session's delay."""
+    import numpy as np
+
+    from mind.audio.calibrate import LEAD_SECONDS, Ports, live_delay_samples, measure_echo
+    from mind.audio.wavfile import write_wav
+
+    rate = 16000
+    t = np.arange(int(1.5 * rate)) / rate
+    far = ((0.6 * np.sin(2 * np.pi * 190 * t) + 0.3 * np.sin(2 * np.pi * 640 * t)) * (np.sin(2 * np.pi * 2.2 * t) > -0.3)).astype(np.float32)
+    path = tmp_path / "stimulus.wav"
+    write_wav(path, [float(v) for v in far], rate)
+
+    air = 0.2
+    near = np.concatenate([np.zeros(int((LEAD_SECONDS + air) * rate)), far, np.zeros(rate // 2)]).astype(np.float32)
+    ports = Ports(
+        capture=lambda seconds: np.zeros(rate, dtype=np.float32),
+        play_and_capture=lambda stimulus: near,
+        open_speaker=lambda: (_ for _ in ()).throw(AssertionError("measure_echo must not open a player")),
+    )
+
+    measured = measure_echo(path, ports)
+    assert 160 <= measured["delay_ms"] <= 240, measured["delay_ms"]
+    # The residual and the ERLE come from one canceller run over one window:
+    # residual = near / 10^(ERLE/20), within the rounding of both numbers.
+    expected = measured["speech_level_rms"] / 10 ** (measured["echo_erle_db"] / 20)
+    assert measured["echo_residual_rms"] == pytest.approx(expected, rel=0.01)
+    assert live_delay_samples(int(0.5 * rate)) == 0, "a peak inside the lead cannot produce a negative delay"

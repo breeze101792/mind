@@ -1,6 +1,6 @@
 # 訊息與設定 schema
 
-狀態：draft · 更新：2026-11-20 · 傳輸細節見 `protocols.md`
+狀態：draft · 更新：2026-12-02（ADR-0023：`[audio]` 與平台後端）· 傳輸細節見 `protocols.md`
 
 所有訊息為單行 JSON。必填欄位缺漏或型別錯誤即回 `error`（`code = "bad_request"`）。未列出的欄位一律忽略，以保留向前相容。
 
@@ -168,7 +168,7 @@ data_dir = ""                    # 空字串 = .mind（相對設定檔所在目�
 
 [llm]
 provider = "ollama"
-model = "qwen3:14b"
+model = "deepseek-v4.1-flash:cloud"
 base_url = "http://127.0.0.1:11434"
 first_token_budget_ms = 1000
 request_timeout_ms = 120000
@@ -225,6 +225,23 @@ token_budget = 100000
 [reports]
 max_chars = 4096                 # 報告回合可見的摘要上限；也約束 JobResult.summary（MOD-0005）
 
+[audio]                          # P2；完整鍵集見 mind.toml.example（同一份契約）
+enabled = false
+player = "auto"                  # auto | miniaudio | alsa（ADR-0023）
+input_device = ""                # 平台選擇子；空 = 系統預設
+output_device = ""               # Linux：ALSA 裝置名；macOS：miniaudio device_id
+sample_rate = 16000
+frame_ms = 32
+aec = true
+aec_delay_ms = 0                 # 由 calibrate 第 2 步寫入
+playback_margin_ms = 200
+speech_queue_max = 8
+trigger = "continuous"           # continuous | ptt
+voice_policy = "zh"              # zh | auto_turn（ADR-0020）
+tts_engine = "edge"              # edge | kokoro | gpt_sovits
+asr_engine = "sherpa"
+tts_timeout_ms = 15000
+
 # `mind.toml.example` 必須同步此區塊：未知鍵視為錯誤，缺區塊則用預設值。
 
 [permissions.rules]
@@ -263,6 +280,9 @@ quiet_hours = ["23:00-08:00"]    # 由 narration 讀取（不只語音使用）
 - 權限規則在 `[permissions.rules]` 下以 `"<server>.<tool>"` 為鍵，值為 `allow`/`ask`/`deny`，可選 `arg_match` 做參數比對；最後符合者勝出。
 - `[context]`：`0 < resume_below < compress_at <= 1`；`compress_first_token_ms < summary_timeout_ms`；`0 <= fidelity_min <= 1`；`memory_ops_max >= 0`；`min_compress_turns >= 1`；`max_compress_tokens > 0`。違反 → `ERR-CFG-004`，訊息含完整鍵名。
 - **壓縮不新增任何 bus 事件、前端訊息或 MCP 工具。** 它只產生 session 的 `summary` 記錄（`architecture/data-model.md`），所以事件 schema 不變；`save_summary` 工具只存在於壓縮請求內，不進 gateway 的工具清單。
+- `[audio] player` 只能是 `auto`／`miniaudio`／`alsa`。指名本平台沒有的後端 → `ERR-CFG-004`，不得靜默回退（ADR-0023）。`auto` 在 Linux 解析為 `alsa`、macOS 解析為 `miniaudio`。
+- `[audio] input_device`／`output_device` 是**平台選擇子**，不是統一名稱：Linux 是 ALSA 裝置名，macOS 是 miniaudio 的 `device_id`；空字串一律代表系統預設。`mind-audio devices` 列出目前後端看得到的裝置（`contracts/cli.md`）。
+- `gpt_sovits` 引擎只透過 `gpt_sovits_url` 呼叫外部服務，因此**不受平台限制**：macOS 可以指向另一台機器。`./setup.sh` 不在 macOS 上安裝它（上游只有 CUDA 與 CPU 建置，ADR-0023）。
 
 ## 4. 事件不變量
 

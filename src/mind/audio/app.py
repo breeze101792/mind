@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import queue
 import socket
@@ -21,10 +20,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..core import config as config_module
+from .asr import ModelMissing
 from .aec import DoorGate, EchoCanceller, EchoGate, ReferenceBuffer, apply_to_chunk
-from .devices import Speaker, microphone_frames, play, wav_frames
+from .capture import open_capture
+from .devices import wav_frames
 from .display import terminal
 from .pipeline import Utterance, VoicePipeline
+from .player import Speaker, open_speaker, select_backend
 from .sanitize import sanitize_with_truncation
 from .split import sentence_end
 from .trim import NO_PADDING, SilenceTrimmer
@@ -78,6 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--out", type=Path, default=Path("/tmp/opencode/tts-compare"), help="directory for the wav files")
     compare.add_argument("--engines", default="", help="comma separated engine names; default: every registered engine")
 
+    sub.add_parser("devices", help="list the devices the configured audio backend can see (read-only)")
+
     session = sub.add_parser("session", help="talk to the daemon through the microphone and speakers")
     session.add_argument("--headphones", action="store_true", help="no echo path: allow interrupting while speaking")
     session.add_argument("--wav", type=Path, default=None, help="feed a wav instead of the microphone (testing)")
@@ -100,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     except config_module.ConfigError as exc:
         print(f"{exc.code} {exc.field}: {exc.reason}", file=sys.stderr)
         return 4
-    if not cfg.audio.enabled and args.command != "say":
+    if not cfg.audio.enabled and args.command not in ("say", "devices"):
         print("audio is disabled in mind.toml: set [audio] enabled = true", file=sys.stderr)
         return 4
 
@@ -110,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
         return _transcribe(cfg, args.wav)
     if args.command == "listen":
         return _listen(cfg, args.wav, args.realtime)
+    if args.command == "devices":
+        return _devices(cfg)
     if args.command == "calibrate":
         return _calibrate(cfg, yes=args.yes, dry_run=args.dry_run, steps=args.steps)
     if args.command == "compare":
@@ -269,7 +275,6 @@ def _compare(cfg, out: Path, engine_list: str) -> int:
 
 def _calibrate(cfg, *, yes: bool, dry_run: bool, steps: list[str]) -> int:
     from . import calibrate as cal
-    from .devices import Speaker
 
     try:
         selected = cal.resolve_steps(steps)
@@ -279,7 +284,13 @@ def _calibrate(cfg, *, yes: bool, dry_run: bool, steps: list[str]) -> int:
     if not yes:
         print("This plays audio through the speakers. Re-run with --yes.", file=sys.stderr)
         return 2
+    needs_capture = cal.STEP_NOISE in selected or cal.STEP_ECHO in selected
+    failure = _probe_audio(cfg, speaker=True, capture=needs_capture)
+    if failure is not None:
+        print(f"{ERR_AUD_001} {failure}", file=sys.stderr)
+        return 1
 
+    ports = cal.open_ports(cfg)
     out_dir = cfg.data_dir / "calibration"
     values = cal.load_calibration(cal.calibration_path(cfg.data_dir))
     measured: set[str] = set()
@@ -288,19 +299,18 @@ def _calibrate(cfg, *, yes: bool, dry_run: bool, steps: list[str]) -> int:
     for step in selected:
         print(f"[{cal.STEPS.index(step) + 1}/{len(cal.STEPS)} {step}] {cal.STEP_TITLES[step]}")
         if step == cal.STEP_NOISE:
-            result = cal.measure_noise()
+            result = cal.measure_noise(ports)
         elif step == cal.STEP_ECHO:
             result = cal.measure_echo(
                 cal.build_stimulus(
                     _tts(cfg),
                     out_dir,
                     language=_language_for(cfg.audio.voice_policy, cal.STIMULUS_SENTENCE),
-                )
+                ),
+                ports,
             )
         else:
-            result = cal.measure_buffer(
-                lambda: Speaker(cal.PLAYBACK_RATE, device=cfg.audio.output_device)
-            )
+            result = cal.measure_buffer(ports)
         values.update(result)
         measured.update(result)
         _print_measurement(step, result)
@@ -316,6 +326,25 @@ def _calibrate(cfg, *, yes: bool, dry_run: bool, steps: list[str]) -> int:
     return 0
 
 
+def _devices(cfg) -> int:
+    """List what the configured backend can see; read-only and never opens a device."""
+    from .player import list_devices, select_backend
+
+    backend = select_backend(cfg.audio.player)
+    try:
+        outputs, inputs = list_devices(cfg.audio.player)
+    except Exception as exc:  # noqa: BLE001 - the message is the whole output
+        print(f"{ERR_AUD_001} cannot list {backend} devices: {exc}", file=sys.stderr)
+        return 1
+    if not outputs and not inputs:
+        print(f"no audio devices: the {backend} backend reported none", file=sys.stderr)
+        return 1
+    for device in (*outputs, *inputs):
+        mark = " (default)" if device.default else ""
+        print(f"{device.kind} {device.index}: {device.name}{mark}")
+    return 0
+
+
 def _print_measurement(step: str, values: dict[str, object]) -> None:
     from . import calibrate as cal
 
@@ -324,12 +353,16 @@ def _print_measurement(step: str, values: dict[str, object]) -> None:
     elif step == cal.STEP_ECHO:
         print(f"  delay        : {int(values['delay_ms'])} ms")
         print(f"  speech level : {float(values['speech_level_rms']):.5f}  (my voice at your microphone)")
+        print(
+            f"  echo residual: {float(values['echo_residual_rms']):.5f}  "
+            "(what my voice leaves after echo cancellation)"
+        )
         print(f"  ERLE         : {float(values['echo_erle_db']):.2f} dB  (a real sentence, not a tone)")
         door = cal.barge_in_door(values)
         if door is not None:
             print(
-                f"  barge-in door: {door:.5f}  (my echo + "
-                f"{20 * math.log10(cal.BARGE_IN_MARGIN):.0f} dB; you must be louder than this at the microphone)"
+                f"  barge-in door: {door:.5f}  (what is left of my voice after AEC, "
+                f"x{cal.DOOR_RESIDUAL_MARGIN:g}; you must be louder than this at the microphone)"
             )
     else:
         print(f"  buffer       : {int(values['playback_buffer_ms']) / 1000:.2f} s")
@@ -386,10 +419,54 @@ def headphones_mode(cfg):
 
 
 def door_mode(cfg):
-    """The door gate judges the raw capture, so AEC has nothing left to do."""
+    """The door gate judges the AEC residual, so the canceller must run."""
     from dataclasses import replace as _replace
 
-    return _replace(cfg, audio=_replace(cfg.audio, aec=False))
+    return _replace(cfg, audio=_replace(cfg.audio, aec=True))
+
+
+def _open_player(rate: int, device: str = "", *, player: str, margin_ms: int) -> Speaker:
+    """The only place the play thread asks for a player, so tests can patch one name."""
+    return open_speaker(rate, device=device, player=player, margin_ms=margin_ms)
+
+
+def _probe_audio(cfg, *, speaker: bool, capture: bool) -> str | None:
+    """Open and close each device the command will use; the first failure is the message.
+
+    A missing device is an ordinary condition (no microphone, headphones
+    unplugged), so it is reported as ERR-AUD-001 with the backend and the
+    selector the user configured, not as a traceback.
+    """
+    backend = select_backend(cfg.audio.player)
+    if speaker:
+        try:
+            player = _open_player(
+                CONVERT_RATE,
+                cfg.audio.output_device,
+                player=backend,
+                margin_ms=cfg.audio.playback_margin_ms,
+            )
+            player.close(drain=False)
+        except (OSError, config_module.ConfigError) as exc:
+            return (
+                f"cannot open the {backend} output device "
+                f"{cfg.audio.output_device or 'default'}: {exc}"
+            )
+    if capture:
+        try:
+            port = open_capture(
+                rate=cfg.audio.sample_rate,
+                frame_samples=int(cfg.audio.sample_rate * cfg.audio.frame_ms / 1000),
+                device=cfg.audio.input_device,
+                backend=backend,
+            )
+            port.close()
+        except (OSError, config_module.ConfigError) as exc:
+            return (
+                f"cannot open the {backend} input device "
+                f"{cfg.audio.input_device or 'default'}: {exc}"
+            )
+    return None
 
 
 def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphones: bool = False) -> int:
@@ -407,6 +484,10 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             f"door mode: speak above {cfg.barge_in_door:.4f} to interrupt while I talk",
             err=True,
         )
+    failure = _probe_audio(cfg, speaker=out is None, capture=wav is None)
+    if failure is not None:
+        terminal.line(f"{ERR_AUD_001} {failure}", err=True)
+        return 1
     supervisor = _supervise(cfg)
     if wav is None and supervisor.managed:
         terminal.line(CUE_STARTING, err=True)
@@ -455,6 +536,13 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     # Opened before the speak thread starts: the thread owns resetting the
     # canceller when playback drains.
     aec = _open_aec(cfg)
+    barge_in_mode = [cfg.barge_in]
+    if barge_in_mode[0] in (BARGE_IN_AEC, BARGE_IN_DOOR) and aec is None and cfg.audio.aec:
+        # `_open_aec` has said why it failed. The door has no other threshold:
+        # without the residual it has nothing to judge, so it must not run.
+        _warn(f"{ERR_AUD_007} {_aec_off_note(barge_in_mode[0])}")
+        if barge_in_mode[0] == BARGE_IN_DOOR:
+            barge_in_mode[0] = HALF_DUPLEX_MODE
     far_active = threading.Event()
     finished = threading.Event()
     idle = threading.Event()
@@ -502,9 +590,17 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     def _partial(text: str) -> None:
         terminal.stream(f"you › {text}")
 
+    # ERR-AUD-002: a fresh checkout has no ASR model. Name the missing file
+    # instead of letting ModelMissing reach the user as a traceback.
+    try:
+        asr = _asr(cfg)
+    except (ModelMissing, FileNotFoundError) as exc:
+        terminal.line(f"{ERR_AUD_002} {exc}", err=True)
+        return 1
+
     pipeline = VoicePipeline(
         vad=vad,
-        asr=_asr(cfg),
+        asr=asr,
         on_partial=_partial,
         on_speech_start=_speech_started,
         trigger=cfg.audio.trigger,
@@ -533,21 +629,33 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
         except OSError:
             return
 
-    if wav is not None:
-        stream = wav_frames(wav, vad.frame_samples, realtime=False, rate=cfg.audio.sample_rate)
-    else:
-        stream = microphone_frames(
-            rate=cfg.audio.sample_rate,
-            frame_samples=vad.frame_samples,
-            device=cfg.audio.input_device,
-        )
-
-    echo_gate = EchoGate() if cfg.barge_in == BARGE_IN_AEC else None
-    door_gate = DoorGate(threshold=cfg.barge_in_door) if cfg.barge_in == BARGE_IN_DOOR else None
-    barge_in_mode = [cfg.barge_in]
+    echo_gate = EchoGate() if barge_in_mode[0] == BARGE_IN_AEC else None
+    door_gate = DoorGate(threshold=cfg.barge_in_door) if barge_in_mode[0] == BARGE_IN_DOOR else None
     arbiter = BargeInArbiter(frame_ms=cfg.audio.frame_ms)
+    dropped_periods = [0]
     ready = False
+    capture_port = None
     try:
+        if wav is not None:
+            stream = wav_frames(wav, vad.frame_samples, realtime=False, rate=cfg.audio.sample_rate)
+        else:
+            try:
+                capture_port = open_capture(
+                    rate=cfg.audio.sample_rate,
+                    frame_samples=vad.frame_samples,
+                    device=cfg.audio.input_device,
+                    backend=cfg.audio.player,
+                )
+            except (OSError, config_module.ConfigError) as exc:
+                # ERR-AUD-001: nothing to listen through. The finally below still
+                # owns the socket, the reader and the engines.
+                terminal.line(
+                    f"{ERR_AUD_001} cannot open the {select_backend(cfg.audio.player)} "
+                    f"input device {cfg.audio.input_device or 'default'}: {exc}",
+                    err=True,
+                )
+                return 1
+            stream = capture_port.frames()
         for chunk in stream:
             if not ready:
                 # The device opens on the first frame, so this is the honest
@@ -559,11 +667,16 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
             # This thread is the only one that writes the socket, so it is also
             # the only one that sends speech.report and input.state.
             _emit_reports(connection, ledger, idle)
+            if capture_port is not None and capture_port.dropped != dropped_periods[0]:
+                # Dropping is a symptom: the consumer could not keep up and the
+                # recogniser is missing audio. Counted by the bridge, printed here.
+                dropped_periods[0] = capture_port.dropped
+                _dbg(f"capture dropped {dropped_periods[0]} periods (queue full)")
             # Before every branch that can `continue`: the half-duplex drop and
             # the door gate below would otherwise miss the frame.
             _sync_capture_state(pipeline.capturing if continuous else False)
             if aec_fault.is_set() and aec is not None:
-                _warn(f"{ERR_AUD_007} the reference signal is unusable; half-duplex for this session")
+                _warn(f"{ERR_AUD_007} the reference signal is unusable; {_aec_off_note(barge_in_mode[0])}")
                 aec = None
                 barge_in_mode[0] = HALF_DUPLEX_MODE
                 # A tentative pause would otherwise keep the watchdog holding the
@@ -591,7 +704,7 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     # the gate would be judging our own echo. Stop listening.
                     _warn(
                         f"{ERR_AUD_007} echo cancellation failed during playback ({exc}); "
-                        "half-duplex for this session, recalibrate before using aec"
+                        f"{_aec_off_note(barge_in_mode[0])}"
                     )
                     aec = None
                     barge_in_mode[0] = HALF_DUPLEX_MODE
@@ -603,24 +716,30 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                     arbiter.reset()
                     continue
                 aec_ran = True
+            residual_rms = rms(residual)
             if far and aec_ran and echo_gate is not None:
                 # Double talk, judged on the residual only: the near signal is
-                # our own echo, which is exactly what AEC removed.
-                user_speech = echo_gate.is_user_speech(
-                    near_rms=near_rms, residual_rms=rms(residual), far_active=True
-                )
+                # our own echo, which is exactly what AEC removed. Once the
+                # writer is paused the user is already talking over us, so the
+                # ratio gate would reject a quiet voice (residual/near stays
+                # low while our tail plays); the plain level applies instead,
+                # the same rule ADR-0016 gave the door.
+                if pause.is_set():
+                    user_speech = residual_rms > cfg.audio.vad_threshold
+                else:
+                    user_speech = echo_gate.is_user_speech(
+                        near_rms=near_rms, residual_rms=residual_rms, far_active=True
+                    )
             elif far and door_gate is not None:
-                # The door is measured on the raw capture, so it is judged there.
-                # It exists to keep our own echo from starting an interruption.
-                # Once the writer is paused the user is already louder than the
-                # buffered tail, so the normal threshold applies to both the
+                # The door is measured on the residual, so it is judged there.
+                # It exists to keep what is left of our own echo from starting an
+                # interruption. Once the writer is paused the user is already
+                # talking over us, so the normal threshold applies to both the
                 # counter and the recogniser from that instant (ADR-0016).
                 if pause.is_set():
-                    user_speech = near_rms > cfg.audio.vad_threshold
+                    user_speech = residual_rms > cfg.audio.vad_threshold
                 else:
-                    user_speech = door_gate.is_user_speech(
-                        near_rms=near_rms, residual_rms=rms(residual), far_active=True
-                    )
+                    user_speech = door_gate.is_user_speech(residual_rms=residual_rms)
             else:
                 user_speech = near_rms > cfg.audio.vad_threshold
             if far and barge_in_mode[0] != HALF_DUPLEX_MODE:
@@ -644,15 +763,19 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
                 # there it ends an utterance of its own and a stray syllable
                 # becomes a turn once playback stops.
                 pipeline.discard()
+                if capture_port is not None:
+                    # Frames captured while paused were never played with: left
+                    # queued they would arrive after playback ends.
+                    capture_port.discard()
                 _dbg("barge-in: false alarm, playback resumes")
             # "ready" needs no action: it only says the burst was long enough
             # for words to count. The recogniser decides.
             if far and door_gate is not None and not pause.is_set() and not user_speech:
-                # Before the pause only above-door frames may enter: the rest is
-                # our own echo. Once paused the user is talking over us, and the
-                # whole segment belongs to the utterance.
-                if reference is not None:
-                    reference.read(len(chunk))
+                # Before the pause only residual frames above the door may enter:
+                # the rest is what is left of our own echo. The canceller has
+                # already consumed the reference for this frame, so there is
+                # nothing to read here. Once paused the user is talking over us,
+                # and the whole segment belongs to the utterance.
                 continue
             utter = pipeline.feed(residual)
             if utter is not None and pause.is_set():
@@ -704,6 +827,8 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
         stop.set()
         # The loop can also end mid-utterance; the release must still go out.
         _sync_capture_state(False)
+        if capture_port is not None:
+            capture_port.close()
         connection.close()
         # The reader is the only thread that opens a streamed answer line;
         # joining it makes terminal.close() the last writer.
@@ -715,6 +840,13 @@ def _session(cfg, wav: Path | None = None, out: Path | None = None, *, headphone
     return 0
 
 
+def _aec_off_note(mode: str) -> str:
+    """Why losing the canceller changes this mode, in the user's terms."""
+    if mode == BARGE_IN_DOOR:
+        return "door mode has no threshold without echo cancellation; half-duplex for this session"
+    return "half-duplex for this session, recalibrate before using aec"
+
+
 def _open_aec(cfg) -> EchoCanceller | None:
     """Echo cancellation, or None with a warning: the session still has to run."""
     if not cfg.audio.aec:
@@ -722,7 +854,7 @@ def _open_aec(cfg) -> EchoCanceller | None:
     try:
         return EchoCanceller(sample_rate=cfg.audio.sample_rate, delay_ms=cfg.audio.aec_delay_ms)
     except Exception as exc:  # noqa: BLE001 - a missing binding must not stop the session
-        _warn(f"{ERR_AUD_007} echo cancellation unavailable ({exc}); half-duplex for this session, calibrate again")
+        _warn(f"{ERR_AUD_007} echo cancellation unavailable ({exc})")
         return None
 
 
@@ -849,9 +981,12 @@ REPORTED_TURNS_MEMORY = 16
 TRUSTED_TURNS_MEMORY = 16
 TRACKED_TURNS_MAX = 16
 SOCKET_ID = "audio"
+ERR_AUD_001 = "ERR-AUD-001"
+ERR_AUD_002 = "ERR-AUD-002"
 ERR_AUD_003 = "ERR-AUD-003"
 ERR_AUD_007 = "ERR-AUD-007"
 ERR_AUD_008 = "ERR-AUD-008"
+ERR_AUD_009 = "ERR-AUD-009"
 DEBUG = bool(os.environ.get("MIND_AUDIO_DEBUG"))
 CUE_STARTING = "starting voice engine..."
 CUE_READY = "listening - talk now (Ctrl-C to quit)"
@@ -1558,10 +1693,12 @@ class _SpeakerSlot:
     watchdog and the interrupt path cannot abort the same process twice.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, backend: str = "auto", margin_ms: int = 0) -> None:
         self._lock = threading.Lock()
         self._speaker: Speaker | None = None
         self._cut = False
+        self._backend = backend
+        self._margin_ms = margin_ms
 
     def open(self, rate: int, device: str = "") -> Speaker:
         """The player at this rate, replacing one that speaks at another."""
@@ -1571,8 +1708,8 @@ class _SpeakerSlot:
                 return current
             self._speaker = None
         if current is not None:
-            current.close()
-        player = Speaker(rate, device=device)
+            current.close(drain=True)
+        player = _open_player(rate, device, player=self._backend, margin_ms=self._margin_ms)
         with self._lock:
             self._speaker = player
         return player
@@ -1595,15 +1732,20 @@ class _SpeakerSlot:
             self._speaker = None
         try:
             player.abort()
+            player.close(drain=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             _warn(f"could not stop the player cleanly: {exc}")
 
     def mute(self, *, playing: bool) -> bool:
-        """Abort the live player. Returns whether there was one to abort.
+        """Abort and close the live player. Returns whether there was one.
 
         `playing` records whether audio was still buffered at this moment. The
         interrupt handler can run after the gate's own deadline has passed, so
         the kill itself is the only reliable trace that a sentence was cut.
+
+        The player is taken out of the slot, so nothing will close it later: it
+        is closed here. `abort()` is terminal (ADR-0023), and a miniaudio device
+        would otherwise keep pulling silence until the cyclic GC got to it.
         """
         player = self.take()
         if player is None:
@@ -1613,6 +1755,7 @@ class _SpeakerSlot:
                 self._cut = True
         try:
             player.abort()
+            player.close(drain=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             _warn(f"could not stop the player cleanly: {exc}")
         return True
@@ -1626,7 +1769,7 @@ class _SpeakerSlot:
     def close(self) -> None:
         player = self.take()
         if player is not None:
-            player.close()
+            player.close(drain=True)
 
 
 def _write(
@@ -1662,8 +1805,10 @@ def _handle_interrupt(
 
     The order is load-bearing. The epoch moves first: queue clearing has a race
     (the synthesizer can push the clip in its hand just after the clear), and
-    the epoch is what makes "anything synthesized from now on" stale. Killing
-    `aplay` is what silences the room, so it comes next; the gate, the queues
+    the epoch is what makes "anything synthesized from now on" stale. Aborting
+    the player is what silences the room — on Linux `aplay` dies with its
+    buffer, on macOS the queued audio is dropped and the device stops — so it
+    comes next; the gate, the queues
     and `idle` follow, because they are what reopens the microphone and tells
     the user it is their turn; the report comes next, while the cut point is
     still the current one. Only then is the flag cleared.
@@ -1673,13 +1818,16 @@ def _handle_interrupt(
     sees `interrupt` and the epoch, and closes it in its own thread.
 
     `speaker` is whatever `_SpeakerSlot.take()` returned, so None means the mute
-    watchdog already killed it: there is nothing left to abort.
+    watchdog already aborted and closed it: there is nothing left to stop.
     """
     audio_cut = muted_mid_clip or (gate is not None and gate.active)
     stages.commit()
     if speaker is not None:
+        # Abort is terminal: take it out of service entirely, or a miniaudio
+        # device keeps pulling silence until the GC reclaims it.
         try:
             speaker.abort()
+            speaker.close(drain=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             _warn(f"could not stop the player cleanly: {exc}")
     if gate is not None:
@@ -2173,7 +2321,7 @@ def _speak_loop(
     from .wavfile import write_wav
 
     index = 0
-    players = _SpeakerSlot()
+    players = _SpeakerSlot(cfg.audio.player, cfg.audio.playback_margin_ms)
     gate = (
         PlaybackGate(far_active, margin_s=cfg.audio.playback_margin_ms / 1000)
         if far_active is not None
@@ -2183,6 +2331,7 @@ def _speak_loop(
     ledger = ledger if ledger is not None else PlaybackLedger()
     stages = _StageQueues(speech, idle)
     playing_turn: str | None = None
+    underrun_warned = [False]
     threading.Thread(
         target=_synth_loop,
         args=(cfg, stages, stop, cancel, capture_active, ledger),
@@ -2266,7 +2415,19 @@ def _speak_loop(
         ended_at: float | None = None
         written = 0
         spoken: list[float] = []
-        player = players.open(clip.rate, cfg.audio.output_device) if out is None else None
+        player = None
+        if out is None:
+            try:
+                player = players.open(clip.rate, cfg.audio.output_device)
+            except (OSError, config_module.ConfigError, subprocess.TimeoutExpired) as exc:
+                # ERR-AUD-001: the device could not be opened at all. Drop this
+                # sentence and keep the thread alive; the next one retries.
+                _warn(
+                    f"{ERR_AUD_001} could not open the {select_backend(cfg.audio.player)} "
+                    f"output device {cfg.audio.output_device or 'default'}: {exc}"
+                )
+                stages.finish(clip.epoch)
+                continue
         while True:
             try:
                 chunk = clip.chunks.get(timeout=SPEECH_GET_TIMEOUT_S)
@@ -2309,11 +2470,20 @@ def _speak_loop(
                     gate_reported = True
             count = _write(player, chunk, cancel, pause)
             written += count
+            if player is not None and player.take_underrun() and not underrun_warned[0]:
+                # ERR-AUD-009: the device starved once and the port padded
+                # silence. The player stays; only the first one is worth a warning.
+                underrun_warned[0] = True
+                _warn(ERR_AUD_009 + " playback starved; padded the gap with silence")
+            if player is not None and player.error is not None:
+                # ERR-AUD-003: the device is gone. The rest of this sentence is
+                # dropped, not replayed, and the next one reopens the device.
+                failed_player = player
+                clip.aborted.set()
+                break
             if count < len(chunk):
-                # The watchdog muted the player, or the player died. Only the
-                # first case is a barge-in; neither one is playing. Telling the
-                # worker stops it filling a queue nobody will drain.
-                failed_player = None if cancel.is_set() else player
+                # A short write is a cancel or a mute, never a dead device: the
+                # port reports device loss through `error` alone.
                 clip.aborted.set()
                 break
         if out is not None and spoken and not clip.aborted.is_set() and clip.epoch == stages.epoch:
@@ -2328,7 +2498,10 @@ def _speak_loop(
         if failed_player is not None:
             # ERR-AUD-003: do not claim the sentence was heard, do not replay
             # it, and do not hand the dead player to the next sentence.
-            _warn(ERR_AUD_003 + " the player stopped accepting audio; the rest of the sentence was dropped")
+            _warn(
+                ERR_AUD_003
+                + f" the player lost its device ({failed_player.error}); the rest of the sentence was dropped"
+            )
             players.discard(failed_player)
         elif ended_at is not None and item.cum_chars is not None and written:
             ledger.record(item.turn_id, cum_chars=item.cum_chars, end_monotonic=ended_at)

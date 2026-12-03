@@ -29,7 +29,8 @@ from mind.audio.app import (
     _read_events,
     _speak_loop,
 )
-from mind.audio.devices import Speaker, write_slice_samples
+from mind.audio.player import write_slice_samples
+from mind.audio.player_alsa import Speaker
 
 RATE = 16000
 PLAY_RATE = app.CONVERT_RATE
@@ -107,6 +108,7 @@ class FakePlayer:
         self.hold: threading.Event | None = None
         self.observe = None
         self.dead = False
+        self.error: Exception | None = None
 
     def write(self, samples, *, cancel=None, pause=None) -> int:
         self.entered.set()
@@ -116,7 +118,9 @@ class FakePlayer:
         if self.hold is not None:
             self.hold.wait(timeout=WAIT_S)
         if self.dead:
-            # ERR-AUD-003: the process is gone; nothing more is accepted.
+            # ERR-AUD-003: the device is gone. A short write is not how the port
+            # says that, `error` is.
+            self.error = OSError("device lost")
             return 0
         if cancel is not None and cancel.is_set():
             return 0
@@ -129,8 +133,11 @@ class FakePlayer:
         self.aborted += 1
         self.abort_at = time.monotonic()
 
-    def close(self) -> None:
+    def close(self, drain: bool = True) -> None:
         self.closed += 1
+
+    def take_underrun(self) -> bool:
+        return False
 
 
 class FakeTTS:
@@ -291,7 +298,7 @@ class SpeakRig:
         self._gate_next = False
         self._player_hook = player_hook
 
-        def make_player(rate: int, device: str = "") -> FakePlayer:
+        def make_player(rate: int, device: str = "", *, player: str = "auto", margin_ms: int = 0) -> FakePlayer:
             player = FakePlayer(rate, device, trace=self._trace)
             if self.reference is not None:
                 player.observe = lambda: len(self.reference)
@@ -303,7 +310,7 @@ class SpeakRig:
             self.players.append(player)
             return player
 
-        monkeypatch.setattr(app, "Speaker", make_player)
+        monkeypatch.setattr(app, "_open_player", make_player)
         monkeypatch.setattr(app, "_tts", lambda loaded: tts)
         self.idle.set()
         tuning = replace(cfg, audio=replace(cfg.audio, playback_margin_ms=margin_ms))
@@ -1080,7 +1087,7 @@ class _RecordingSink:
 
 
 def test_pausing_the_writer_stops_between_slices_and_resumes_without_repeating():
-    from mind.audio.devices import write_slice_samples, write_slices
+    from mind.audio.player import write_slice_samples, write_slices
 
     rate = 16000
     step = write_slice_samples(rate)
@@ -1105,7 +1112,7 @@ def test_pausing_the_writer_stops_between_slices_and_resumes_without_repeating()
 
 
 def test_a_committed_interrupt_wins_over_a_pause():
-    from mind.audio.devices import write_slices
+    from mind.audio.player import write_slices
 
     sink = _RecordingSink()
     pause = threading.Event()
@@ -1117,16 +1124,16 @@ def test_a_committed_interrupt_wins_over_a_pause():
 
 
 def test_a_kernel_that_will_not_shrink_the_pipe_still_plays(monkeypatch, caplog):
-    from mind.audio import devices
+    from mind.audio import player_alsa
 
     def refuse(*args):
         raise OSError(22, "Invalid argument")
 
-    monkeypatch.setattr(devices.fcntl, "fcntl", refuse)
+    monkeypatch.setattr(player_alsa.fcntl, "fcntl", refuse)
     with caplog.at_level("WARNING"):
-        devices._cap_pipe(SimpleNamespace(fileno=lambda: 0))
+        player_alsa._cap_pipe(SimpleNamespace(fileno=lambda: 0))
     assert "could not cap the playback pipe" in caplog.text
-    devices._cap_pipe(None)  # no player, no warning, no crash
+    player_alsa._cap_pipe(None)  # no player, no warning, no crash
 
 
 def test_a_held_gate_keeps_the_microphone_closed_until_it_resumes():

@@ -97,8 +97,15 @@ def main(argv: list[str] | None = None) -> int:
 def _status(cfg: config_module.Config) -> int:
     print(f"config      {cfg.path}")
     print(f"data        {cfg.data_dir}")
-    pid = daemon_main.running_pid(cfg)
-    print(f"pid         {pid if pid is not None else '(not running)'}")
+    pid, identity = daemon_main.pid_status(cfg)
+    if pid is None:
+        print("pid         (not running)")
+    elif identity is True:
+        print(f"pid         {pid}")
+    elif identity is None:
+        print(f"pid         {pid} (cannot verify)")
+    else:
+        print(f"pid         {pid} (not mind)")
     print(f"socket      {cfg.socket_path} ({'present' if cfg.socket_path.exists() else 'absent'})")
     print(f"model       {cfg.llm.provider}/{cfg.llm.model}")
     print(f"servers     {', '.join(server.name for server in cfg.servers) or '(none)'}")

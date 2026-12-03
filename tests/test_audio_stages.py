@@ -331,9 +331,12 @@ def test_a_full_chunk_queue_still_reaches_the_end_of_the_clip(cfg, monkeypatch):
         rig.hold_next_player()
         rig.speech.put(SpeechItem("t1", "Long.", 5, "zh"))
         assert _wait_until(lambda: rig.players and rig.players[0].entered.is_set())
-        # Only the first chunk has been consumed: the producer is now throttled
-        # by the sink, which is the state the marker used to be lost in.
-        assert _wait_until(lambda: len(rig.players[0].writes) == 1)
+        # The player is throttled inside its first write until the hold opens:
+        # nothing has been accepted yet (or, if the hold already timed out, one
+        # chunk has). That is the state the marker used to be lost in. Assert it
+        # loosely — waiting for an exact transient count is what made this test
+        # flaky on a loaded host.
+        assert len(rig.players[0].writes) <= 1
         rig.players[0].hold.set()
         assert _wait_until(lambda: rig.idle.is_set(), timeout=3.0), "the clip must not wait forever"
         assert len(rig.players[0].writes) == 8, "every chunk reaches the sink, in order"

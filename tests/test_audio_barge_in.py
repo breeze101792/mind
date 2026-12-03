@@ -110,6 +110,26 @@ class _StubCanceller:
         return [sample * self.residual_gain for sample in chunk]
 
 
+class _ScheduledCanceller(_StubCanceller):
+    """Perfect on the onset frames, heavy afterwards.
+
+    Models the real case the ratio gate mishandles: once the writer is paused the
+    user's voice is the only thing left, but it is quieter than the tail we were
+    playing, so `residual / near` stays low even though the residual is real speech.
+    """
+
+    def __init__(self, *, onset_calls: int, onset_gain: float = 1.0, after_gain: float = 0.1) -> None:
+        super().__init__(residual_gain=onset_gain)
+        self._onset_calls = onset_calls
+        self._after_gain = after_gain
+        self._calls = 0
+
+    def process_chunk(self, chunk, reference):
+        gain = self.residual_gain if self._calls < self._onset_calls else self._after_gain
+        self._calls += 1
+        return [sample * gain for sample in chunk]
+
+
 class _RaisingCanceller(_StubCanceller):
     """Double talk until the given call, then the native canceller fails."""
 
@@ -131,6 +151,7 @@ class _SessionPlayer:
         self.state = state
         self.writes: list[int] = []
         self.aborted = 0
+        self.error: Exception | None = None
 
     def write(self, samples, *, cancel=None, pause=None) -> int:
         self.writes.append(len(samples))
@@ -142,8 +163,11 @@ class _SessionPlayer:
         self.state.aborts += 1
         self.state.abort_at = time.monotonic()
 
-    def close(self) -> None:
+    def close(self, drain: bool = True) -> None:
         pass
+
+    def take_underrun(self) -> bool:
+        return False
 
 
 class _SessionTTS:
@@ -184,6 +208,7 @@ def _run_session(
     *,
     frames,
     canceller=None,
+    no_aec=False,
     reference_factory=None,
     events=(),
     barge_in="aec",
@@ -199,7 +224,7 @@ def _run_session(
         rig.ledger = _RecordingLedger()
         return rig.ledger
 
-    def make_player(rate: int, device: str = "") -> _SessionPlayer:
+    def make_player(rate: int, device: str = "", *, player: str = "auto", margin_ms: int = 0) -> _SessionPlayer:
         rig.player = _SessionPlayer(rate, device, state=rig)
         return rig.player
 
@@ -213,9 +238,17 @@ def _run_session(
     monkeypatch.setattr(app, "_asr", lambda loaded: asr if asr is not None else _SilentASR())
     monkeypatch.setattr(app, "_tts", lambda loaded: tts if tts is not None else _SessionTTS())
     monkeypatch.setattr(app, "wav_frames", lambda *args, **kwargs: frames(rig))
-    monkeypatch.setattr(app, "Speaker", make_player)
-    if canceller is not None:
+    monkeypatch.setattr(app, "_open_player", make_player)
+    monkeypatch.setattr(app, "_probe_audio", lambda cfg, **kwargs: None)
+    if no_aec:
+        monkeypatch.setattr(app, "_open_aec", lambda loaded: None)
+    elif canceller is not None:
         monkeypatch.setattr(app, "_open_aec", lambda loaded: canceller)
+    elif barge_in == "door":
+        # Door mode needs the canceller; this stand-in leaves the near end
+        # untouched, which is double talk without an echo path.
+        pass_through = _StubCanceller(residual_gain=1.0)
+        monkeypatch.setattr(app, "_open_aec", lambda loaded: pass_through)
     if reference_factory is not None:
         monkeypatch.setattr(app, "ReferenceBuffer", reference_factory)
 
@@ -343,6 +376,43 @@ def test_door_mode_never_feeds_the_recogniser_below_the_threshold(cfg, monkeypat
     assert _SpyPipeline.fed == []
 
 
+# T-AUD-30b
+def test_raw_capture_above_the_old_threshold_does_not_count_when_the_residual_is_low(
+    cfg, monkeypatch
+):
+    """The laptop case: our own echo is as loud as the user, so the raw frame lies."""
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+    # The calibration pair would have put the old raw threshold at 0.24, so a
+    # 0.3 near frame passed it. AEC leaves 1% of that, well under the door.
+    canceller = _StubCanceller(residual_gain=0.01)
+
+    def frames(rig):
+        rig.playing.wait(timeout=WAIT_S)
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES)]
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch,
+        cfg,
+        frames=frames,
+        canceller=canceller,
+        events=PLAYING_EVENTS,
+        barge_in="door",
+        door=DOOR,
+        asr=_WordASR(),
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.aborts == 0
+    assert [m for m in connection.sent if m.get("type") in (
+        "turn.cancel", "input.text"
+    )] == []
+    assert canceller.residual_gain == 0.01
+    assert _SpyPipeline.fed == [], "the residual is the frame the door judges"
+
+
 # T-AUD-31
 def test_a_burst_under_the_pause_threshold_does_nothing(cfg, monkeypatch):
     _SpyPipeline.fed = []
@@ -447,14 +517,40 @@ def test_speech_that_resumes_after_a_pause_still_commits(cfg, monkeypatch):
     assert len([m for m in connection.sent if m.get("type") == "turn.cancel"]) == 1
 
 
-def test_door_mode_turns_echo_cancellation_off(cfg):
+def test_door_mode_keeps_echo_cancellation_on(cfg):
     from dataclasses import replace
 
     tuned = replace(cfg, barge_in="door", barge_in_door=0.2, audio=replace(cfg.audio, aec=True))
-    assert app.door_mode(tuned).audio.aec is False
+    assert app.door_mode(tuned).audio.aec is True
     # The mode itself and the threshold must survive: the session prints both.
     assert app.door_mode(tuned).barge_in == "door"
     assert app.door_mode(tuned).barge_in_door == 0.2
+
+
+def test_door_without_the_canceller_degrades_to_half_duplex(cfg, monkeypatch, capsys):
+    """The door now judges the residual; with no canceller it has no threshold."""
+    def frames(rig):
+        rig.playing.wait(timeout=WAIT_S)
+        yield from _loud_frames(COMMIT_FRAMES)
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch,
+        cfg,
+        frames=frames,
+        no_aec=True,
+        events=PLAYING_EVENTS,
+        barge_in="door",
+        door=DOOR,
+        asr=_WordASR(),
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    err = capsys.readouterr().err
+    assert "ERR-AUD-007" in err
+    assert "door mode has no threshold without echo cancellation" in err
+    assert rig.aborts == 0, "a door with no residual must not judge barge-in"
+    assert [m for m in connection.sent if m.get("type") in ("turn.cancel", "input.text")] == []
 
 
 def test_headphones_still_override_the_mode_and_turn_aec_off(cfg):
@@ -708,6 +804,38 @@ def test_a_cough_plus_the_buffered_echo_stays_under_the_floor(cfg, monkeypatch):
     assert any(abs(level - QUIET) < 1e-9 for level in _SpyPipeline.fed), (
         "the paused segment now reaches the recogniser"
     )
+
+
+# T-AUD-118
+def test_aec_mode_counts_the_quiet_continuation_after_the_pause(cfg, monkeypatch):
+    """After the pause the ratio gate would drop a quiet voice; the level gate must not."""
+    _SpyPipeline.fed = []
+    monkeypatch.setattr(app, "VoicePipeline", _SpyPipeline)
+
+    def frames(rig):
+        rig.playing.wait(timeout=WAIT_S)
+        yield from [[LOUD_VOICE] * FRAME_SAMPLES for _ in range(PAUSE_FRAMES)]
+        # Residual 0.03: above vad_threshold (0.02), below 0.35 * near (0.07).
+        # The voice is quieter than the tail we were playing, which is exactly
+        # what the ratio gate would reject.
+        yield from [[0.2] * FRAME_SAMPLES for _ in range(COMMIT_FRAMES + 4)]
+        yield from [[0.0] * FRAME_SAMPLES for _ in range(45)]
+        _wait_until(lambda: rig.aborts >= 1, timeout=1.0)
+        yield [0.0] * FRAME_SAMPLES
+
+    rig, connection, thread, finished = _run_session(
+        monkeypatch,
+        cfg,
+        frames=frames,
+        canceller=_ScheduledCanceller(onset_calls=PAUSE_FRAMES, after_gain=0.15),
+        events=PLAYING_EVENTS,
+        asr=_WordASR(),
+    )
+    assert finished.wait(timeout=WAIT_S), "the session must finish"
+    thread.join(timeout=WAIT_S)
+
+    assert rig.aborts == 1, "a quiet but real continuation must still interrupt"
+    assert len([m for m in connection.sent if m.get("type") == "turn.cancel"]) == 1
 
 
 # --- ADR-0017: the rest of a cut turn is silent ---------------------------------

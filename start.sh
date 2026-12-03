@@ -8,9 +8,10 @@
 #   ./start.sh voice                  mind-audio session
 #   ./start.sh calibrate --yes        mind-audio calibrate --yes
 #   ./start.sh audio compare --out D  mind-audio compare --out D
+#   ./start.sh audio devices          mind-audio devices
 #   ./start.sh status                 mind status
 #   ./start.sh test -q                python -m pytest -q
-#   ./start.sh init                   create .venv_<host>
+#   ./setup.sh                        one-time: deps, models, mind.toml
 #
 #   --config PATH may be given before the target.
 set -euo pipefail
@@ -48,21 +49,23 @@ if [ ! -x "$ENV_DIR/bin/python" ]; then
   "$VENV" init
 fi
 
+# macOS ships bash 3.2, where set -u rejects an empty "${ARR[@]}"; expand
+# through the +alternate form instead.
 CONFIG_ARGS=()
 [ -n "$CONFIG" ] && CONFIG_ARGS=(--config "$CONFIG")
 
 mind() {
   local sub="$1"; shift
-  "$VENV" run python -m mind "${CONFIG_ARGS[@]}" "$sub" "$@"
+  "$VENV" run python -m mind ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} "$sub" "$@"
 }
 
 mind_chat() {
-  "$VENV" run python -m mind "${CONFIG_ARGS[@]}" "$@"
+  "$VENV" run python -m mind ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} "$@"
 }
 
 mind_audio() {
   local sub="$1"; shift
-  "$VENV" run python -m mind.audio "${CONFIG_ARGS[@]}" "$sub" "$@"
+  "$VENV" run python -m mind.audio ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} "$sub" "$@"
 }
 
 case "$TARGET" in
@@ -71,14 +74,13 @@ case "$TARGET" in
   voice|session) mind_audio session "$@" ;;
   calibrate) mind_audio calibrate "$@" ;;
   audio)
-    [ "$#" -gt 0 ] || { echo "audio needs a subcommand: say, transcribe, listen, calibrate, compare, session" >&2; exit 2; }
+    [ "$#" -gt 0 ] || { echo "audio needs a subcommand: say, transcribe, listen, calibrate, compare, session, devices" >&2; exit 2; }
     sub="$1"; shift
     mind_audio "$sub" "$@" ;;
   status|sessions|tools|version) mind "$TARGET" "$@" ;;
   test) "$VENV" run python -m pytest "$@" ;;
-  init) "$VENV" init ;;
   *)
-    echo "unknown target: $TARGET" >&2
+    echo "unknown target: $TARGET (one-time setup: ./setup.sh)" >&2
     usage >&2
     exit 2 ;;
 esac

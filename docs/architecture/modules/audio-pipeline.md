@@ -26,7 +26,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 核心 ──► assistant.delta / narration ──► reader：逐句切分 ──► speech 佇列（句）
                                      ──► 合成階段：sanitize → TTS 串流 → 頭尾修剪
                                      ──► ready 佇列（clip，深度 1）
-                                     ──► 播放階段：20 ms 切片寫入 aplay（可中斷）
+                                     ──► 播放階段：20 ms 切片經裝置埠寫入（可中斷）
                                      ──► 參考緩衝（重採樣到擷取率，AEC 用）
                                      ──► speech.report（已播完的字元數）
 ```
@@ -69,7 +69,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 | 用途 | 選型 | 理由 |
 | --- | --- | --- |
-| AEC | WebRTC AEC3（`pywebrtc-audio`） | 有 Linux x86_64 wheel、釋放 GIL、100 ms 音框 622 µs |
+| AEC | WebRTC AEC3（`pywebrtc-audio`） | 有 Linux x86_64 與 macOS arm64 wheel（後者 2026-12-02 在本機建構並處理過音框）、釋放 GIL、100 ms 音框 622 µs |
 | VAD | 能量式（`audio/vad.py`）；Silero 為後續升級 | 目前只判斷「開始」；Silero 需 onnxruntime 與模型 |
 | 串流 ASR | sherpa-onnx streaming Zipformer（單趟，partials＋定稿） | 唯一在 CPU 可用成本下提供 partials |
 | TTS | Kokoro-82M／Edge／GPT-SoVITS，經 registry 抽換 | Apache-2.0、CPU RTF < 1；Edge 免註冊 |
@@ -107,6 +107,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 17. **「播放排空」是三個條件同時成立**：`speech` 空、`ready` 空、合成器手上沒有 item。`truncated` 回報只在此時送出（REQ-VOICE-024）。今天的 `idle.set()` 只看 `speech.empty()`，拆成兩階段之後會提早為真。
 18. **聲音是回合的屬性**，在該回合第一次合成前決定一次；引擎不得自行看文字換聲音（ADR-0020、REQ-VOICE-020）。
 19. **每一次合成有截止時間**（`tts_timeout_ms`）；逾時或例外只丟該句、`mark_truncated()`、`ERR-AUD-008`，不得終止合成或播放執行緒（REQ-VOICE-023）。
+20. **播放與收音只經裝置埠**（ADR-0023）。埠只擁有「把樣本送到裝置」；時間軸、參考緩衝、記帳、切點留在播放側。`write` 回報真正被接受的樣本數，短寫不得被解讀成裝置遺失（那是 `error`）；`pause` 不消耗佇列；`abort` 必須讓被阻塞的 `write` 返回；generator 內不得做重採樣、浮點轉整數或 sanitize。
 
 ## 資源與延遲預算（CPU 參考機）
 
@@ -146,6 +147,35 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **合成器的兩條生存規則**：任何例外都不得逸出（今天的逸出會殺掉唯一的 speak thread，響亮地失敗；拆開之後會讓播放器無聲地等一個永遠不來的 clip）；每次合成都有截止時間（`tts_timeout_ms`，預設 15000）。`tts_edge.stream()` 目前完全沒有逾時 —— 只有 `synthesize()` 有（`tts_edge.py:48`）—— 卡住的 websocket 會讓播放無聲停住，同時違反 REQ-SYS-010。
 
+## 裝置埠（平台後端，ADR-0023）
+
+播放與收音各自是一個埠，平台只是實作。埠**只擁有「把樣本送到裝置」**：時間軸、參考緩衝、記帳、切點全部留在播放側，`trim → reference.push → gate.mark → write` 的順序不因為換後端而改變（INVARIANT 15）。
+
+| 方法 | 契約 |
+| --- | --- |
+| `write(samples, cancel, pause) -> int` | 阻塞到被接受；回傳一次呼叫真正被接受的樣本數；短寫只回報較小的數，**不得**被解讀成裝置死亡；每 20 ms 切片檢查 `cancel`，`pause` 成立時停在切片邊界 |
+| `pause` | 停止消耗佇列；樣本留在埠內，恢復時從同一個樣本繼續（不重播、不跳過） |
+| `abort()` | 清空佇列並立即餵靜音；必須讓被阻塞的 `write` 返回，否則 `_handle_interrupt()` 永遠跑不到。**終止性**：呼叫之後這個播放器不再使用（呼叫端要 `close(drain=False)`） |
+| `close(drain)` | `drain=True` 先播完手上已有的樣本（上限 `lag_ms + playback_margin_ms`），`False` 直接關。速率切換與 session 結束用 `drain=True`，插話走 `abort()` 再 `close(drain=False)` |
+| `lag_ms` | 已接受但還沒被聽到的時間（佇列＋裝置緩衝），由後端的常數推得（macOS 3×20 ms ＋ 2×20 ms），`playback_buffer_ms` 是它的實測值；只給人看，**不進** `gate.mark()` |
+| `error` | 裝置遺失時非 None（`MiniaudioError`、裝置停止、`STALL_TIMEOUT_S` 內沒有進展），下一句重開（`ERR-AUD-003`） |
+| `take_underrun()` | 取走「上次檢查之後發生過欠載」的旗標（`ERR-AUD-009`）。單次欠載只記錄、不丟棄播放器；`alsa` 後端永遠回 False |
+
+| 平台 | 播放 | 收音 | 狀態 |
+| --- | --- | --- | --- |
+| macOS | `miniaudio` 1.73：`PlaybackDevice` + generator（pull），period 20 ms、`callback_periods=2`、佇列 3 個 period | `miniaudio` `CaptureDevice`，period 32 ms（512 samples @ 16 kHz，等於一個 VAD 音框），佇列 4 個 period | 本次實作 |
+| Linux | 現有 `aplay`：4 KiB 管線（`F_SETPIPE_SZ`）＋ 150 ms 緩衝，20 ms 切片 | 現有 `arecord`：阻塞讀固定音框 | 搬到埠後面，**行為不變；本次沒有 Linux 機器，未重驗** |
+
+`miniaudio` 的 generator 由音訊執行緒呼叫，必須拿 GIL 才搬得動樣本。因此**埠內不做重採樣、浮點轉整數、sanitize、參考推入**：那些留在播放執行緒，generator 只做「從佇列取已編碼的 bytes、複製」。這條是硬性的（RISK-0005 的延伸）。
+
+`[audio] player` 選後端：`auto`（預設，macOS → `miniaudio`、Linux → `alsa`）、`miniaudio`、`alsa`。指名一個本平台沒有的後端時拒絕啟動（`ERR-CFG-004`），不得靜默回退。
+
+裝置選擇：`[audio] input_device`／`output_device` 的內容是**平台選擇子**，不是統一名稱。Linux 填 ALSA 裝置名（空 = 預設）；macOS 填 miniaudio 的 `device_id`（空 = 系統預設），用 `mind-audio devices` 列出（`contracts/cli.md` §7）。
+
+檔案切法：`audio/player.py` 是埠（`Speaker` protocol、`write_slices`、`write_slice_samples`、`_encode`、`open_speaker()` 工廠）——名字維持 `Speaker`，避免 `app.py` 與既有測試的大規模改名；`audio/player_alsa.py` 是本來的 `aplay` 實作（含 `_cap_pipe`）；`audio/player_miniaudio.py` 是新增的；`audio/capture.py` 是收音埠與兩個實作（含 carry 橋接與 `discard()`）。`audio/devices.py` 只留音框工具（`wav_frames`、`microphone_frames`、`_decode`）；沒有人呼叫的 `play()` 刪除（它被埠取代）。
+
+收音埠輸出固定長度的音框：橋接層持有 carry，把裝置週期切成 `frame_samples`，與 `arecord` 路徑的語意一致；`discard()` 清空佇列與 carry。誤判插話的恢復路徑必須呼叫它，否則暫停期間的音框會在播放結束後補完（見「恢復也要把那句話丟掉」）。佇列深度 4 個 period 只吸收抖動；滿了就丟最舊並計數（`session --debug` 印出），不得靜默丟棄。
+
 ## 播放：可搶佔的寫入
 
 `Speaker.write()` 現在是一次阻塞寫入，寫完才返回；插話旗標只在**下一次取出佇列項目**時才被看到，所以合成中的那一句一定講完。要達到 INVARIANT 3，寫入本身必須可中斷，而且**必須有人在佇列空了的時候仍然處理插話**。
@@ -155,7 +185,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 決定 | 內容 |
 | --- | --- |
 | 切片 | `Speaker.write(samples, *, cancel)` 以 `WRITE_SLICE_SAMPLES = rate × 20 ms` 為單位寫入，每片之前檢查 `cancel`；返回實際寫入的樣本數 |
-| 停止 | 偵測到取消 → `speaker.abort()`（kill `aplay`）。`aplay` 的行程內緩衝隨行程消失，這是「立即靜音」的來源，不是靠把佇列排空 |
+| 停止 | 偵測到取消 → `speaker.abort()`。埠的 `abort()` 清佇列並餵靜音，被阻塞的 `write` 立刻返回；Linux 後端另殺掉 `aplay`，macOS 後端沒有行程可殺（ADR-0023） |
 | 取佇列 | 逾時從 500 ms 降到 50 ms。逾時分支不是 `continue`，而是呼叫 `_handle_interrupt()`：最常見的插話發生在最後一句還在前述 0.17 s 緩衝裡播放、佇列已空的時候 |
 | 單一處理點 | `_handle_interrupt()` 是唯一會 abort、`gate.release()`、清空佇列、`idle.set()`、清除 `interrupt`、送 `speech.report` 的地方。三個入口共用它：取到項目時、取佇列逾時時、`write()` 提前返回時 |
 | 合成器 | 關閉 `tts.stream()` 產生器要包 `try/except`：`tts_edge.stream` 的 `finally` 會 `wait(timeout=10)`，打斷時可以拋 `TimeoutExpired` 並殺掉整個 speak thread |
@@ -171,7 +201,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **成立之後，該回合的其餘輸出全部靜音（ADR-0017）。** `_handle_interrupt()` 只清一次待播佇列；`turn.cancel` 之後 daemon 還要最多 1 秒才關掉舊串流，期間的 `assistant.delta`、`assistant.end` 的尾句與同回合的 `narration`（帶 `turn_id` 的 `ack`）會再被排入，然後在播放閘門放開時播出來。因此 `_commit_barge_in()` 要在 `interrupt.set()` 之前記下 `active_turn`（`turn.cancel` 送的 id）；`_read_events()` 對它只做記帳：不顯示、不進佇列，但 `shown`／`pending`／`consumed`／`first_delta` 照常更新與重設，`assistant.end` 的 prefix 檢查與 `ledger.resolve()` 照做，否則 `take_ready()` 會因為 `trusted is False` 把切點回報丟掉。該回合的 `turn.end` 到達時清除；若 `turn.end` 已經先到（切的是最後一句的音訊），這格留著無害，id 唯一，下一次插話會覆蓋。
 
-300 ms 的預算分配：最多 50 ms 偵測 + 20 ms 切片 + `aplay` 終止（實測 < 100 ms）+ 排程抖動。超過就是 bug，不是調校問題。
+300 ms 的預算分配：最多 50 ms 偵測 + 20 ms 切片 + 埠的殘量（Linux：`aplay` 終止實測 < 100 ms；macOS：佇列 60 ms + 裝置緩衝 40 ms，上界 100 ms）+ 排程抖動。超過就是 bug，不是調校問題。
 
 ## 頭尾靜音修剪（ADR-0021）
 
@@ -199,7 +229,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 實測（2026-11-27，`zh-CN-YunxiNeural`，+20%，「我先查一下建置紀錄。」）：原始 2.06 s → 修剪後 1.15 s，一句省 0.91 s。
 
-**副作用要量**：尾巴那 0.8 s 原本是吸收合成抖動的紅利，剪掉之後 `aplay` 管線只剩約 0.17 s。若句界出現斷音，照 `audio-pipeline.md` 播放章的先例把 OS 管線放到 8 KiB 再量，並回頭確認 T-AUD-02 的 300 ms。
+**副作用要量**：尾巴那 0.8 s 原本是吸收合成抖動的紅利，剪掉之後埠只剩約 0.17 s（Linux）／約 0.1 s（macOS）的餘裕。若句界出現斷音，先調大佇列深度再量，並回頭確認 T-AUD-02 的 300 ms。
 
 ## 說話中不開播（ADR-0015）
 
@@ -234,7 +264,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **為什麼暫停是「停止寫入」而不是殺掉播放器。** 殺掉就丟掉緩衝裡的音訊，恢復只能重播或從猜的位置接（重播聽起來像機器人，用猜的會從字中間開始）。停止寫入則完全不丟資料：管線裡的樣本留在玩家的緩衝裡，恢復時從下一個切片繼續，聽起來就是「停一下、接著講」。
 
-**這只有在緩衝夠小時才成立。** 停止寫入到真的安靜，等於「管線裡積著的音訊」：預設管線約 1.88 s，太大。`Speaker` 因此把 OS 管線縮到 4 KiB 並把 `aplay` 的緩衝設成 150 ms，本機實測從 1.88 s 降到 **0.17 s**（`playback_buffer_ms` 會量到這個值）。代價是句子之間只剩約 0.17 s 的餘裕吸收合成延遲；若實機聽到句子接縫有斷音，先把它放大到 8 KiB 再量。
+**這只有在緩衝夠小時才成立。** 停止寫入到真的安靜，等於「埠裡積著的音訊」。Linux 的做法是把 OS 管線縮到 4 KiB 並把 `aplay` 的緩衝設成 150 ms，本機實測從 1.88 s 降到 **0.17 s**；macOS 沒有 `F_SETPIPE_SZ`（管線固定 64 KiB，見 ADR-0023），所以改用 miniaudio 的 pull 模型：佇列 3 個 20 ms period ＋ 裝置緩衝 40 ms，上界約 100 ms。兩者都由 `playback_buffer_ms` 量出來，不是假設。代價是句子之間只剩約 0.1–0.2 s 的餘裕吸收合成延遲；若實機聽到句子接縫有斷音，先調大佇列深度再量。
 
 **播放時間軸要一起暫停。** `PlaybackGate.hold()` / `resume()` 把截止時間凍結再平移，否則暫停 1.5 s 之後麥克風會提早開，把答案的尾巴收進去。
 
@@ -261,17 +291,34 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 模式 | 播放中收音 | 判定依據 | 餵給辨識 | 成立條件 |
 | --- | --- | --- | --- | --- |
 | `half-duplex` | 不收音，整段丟棄 | 無 | 無 | 任何環境（預設） |
-| `aec` | 收音 | AEC 後殘餘的比值：`EchoGate`（`residual_ratio=0.35`、`floor=0.01`） | 全部（殘餘已乾淨） | 沒有回音路徑，或校正 ERLE ≥ 15 dB |
-| `door` | 收音 | 原始音框能量 > `barge_in_door`（校正量到的「我的回音 × 2」） | **只有超過門檻的音框** | 有回音路徑但 ERLE < 15 dB |
+| `aec` | 收音 | AEC 後殘餘的比值：`EchoGate`（`residual_ratio=0.35`、`floor=0.01`） | 全部（殘餘已乾淨） | 沒有回音路徑，或校正 ERLE ≥ 30 dB |
+| `door` | 收音 | AEC 殘餘 > `barge_in_door`（校正量到的「殘餘回音 × 2」，+6 dB） | **只有超過門檻的音框** | 有回音路徑但 ERLE < 30 dB |
+
+**每一種狀態判哪條訊號、門檻是多少**（這張表是權威；前面的模式表只說「用哪個 gate」）：
+
+| 狀態 | 判哪條訊號 | 門檻 | 低於門檻時 |
+| --- | --- | --- | --- |
+| 沒在播放（一般對話） | 原始 `near_rms` | `vad_threshold` | 不算語音；端點用低能量 1200 ms ＋ 文字穩定 300 ms |
+| `half-duplex`，播放中 | 不判 | — | 整個音框丟棄，不進辨識 |
+| `aec`，播放中、未暫停 | AEC 殘餘 | 殘餘 > `EchoGate.floor`（0.01）**且** > `near_rms × 0.35` | 丟棄；不進辨識 |
+| `aec`，暫停後 | AEC 殘餘 | `vad_threshold` | 丟棄 |
+| `door`，播放中、未暫停 | AEC 殘餘 | `barge_in_door` | **不進辨識**（ADR-0016 的「不餵」） |
+| `door`，暫停後 | AEC 殘餘 | `vad_threshold` | 進辨識但不計數 |
+| `--headphones`（`aec=false`） | 原始 `near_rms` | `vad_threshold` | 丟棄 |
+| `--wav` 檔輸入 | 不判 | — | 全部進 |
+
+兩個模式的**暫停後**都改用 `vad_threshold`（2026-12-03 起 `aec` 也比照）：暫停成立代表使用者已經在講，比值 gate 會把「比剛才的尾巴小聲」的正常語音判掉（`residual / near` 在雙講時偏低），絕對音量沒有這個問題。`door` 另外多一條：暫停前低於門檻的音框不得進辨識，`aec` 沒有這條（它把每一幀都餵給辨識）。
+
+時間上的門檻：連續 200 ms 超門檻才暫停；累積 500 ms **且辨識有文字**才成立；最後一個超門檻音框後安靜 1500 ms 才恢復。這三個是程式常數，不是設定鍵。
 
 兩點必須寫死的理由：
 
 - **`aec` 的判定只能用殘餘。** AEC 對 soundbar 寬頻回音只有 1.5–1.7 dB（實測），原始音框會讓助手在第 2 個音框就自打斷（見 `operations/calibration.md` §9）。`aec = false` 時不得走 `EchoGate`：殘餘等於近端，比值幾乎恆真，門檻會退化成 `near_rms > floor=0.01`，比 `vad_threshold` 嚴格約 1.6 倍，靈敏度悄悄變成另一個值。`--headphones` 正是這條路徑，直接用 `near_rms > vad_threshold`。
-- **`door` 的門檻只能用原始音框。** 它由校正的 `speech_level_rms × 2` 得來，同一條訊號才有可比性；若改用殘餘，門檻就會跟著不穩定的 ERLE 漂移。代價是 AEC 有效時使用者比實際需要的更費力，這是保守方向。門檻綁在校正當時的播放音量上，音量改變就必須重跑第 2 步。
+- **`door` 的門檻套在殘餘上，而且門檻本身也是量出來的。** 校正第 2 步除了 ERLE，還量「AEC 之後自己的回音剩多少」（`echo_residual_rms`），`barge_in_door = 殘餘回音 × 2`（+6 dB）。這比舊版「原始回音 × 4」誠實：喇叭大聲時殘餘也大、門檻跟著高；喇叭小聲時殘餘小、門檻跟著低，不會因為播放音量換了就失準。2 倍的餘裕吸收的是「校正的兩條時間軸是對齊的、現場靠參考緩衝」那個差（實測約 4 dB）。門檻仍然綁在校正當時的播放音量與 AEC 品質上，兩者任一改變就要重跑第 2 步。
 
-**`door` 的核心是「不餵」——但只在暫停之前。** 播放中、尚未暫停時，低於門檻的音框不得進入 `pipeline.feed()`：回音在這個房間只比使用者小 2 dB，餵進辨識等於叫助理把自己的句子寫成使用者的訊息。暫停成立（播放器在 20 ms 切片邊界停止寫入）之後，判定**立刻**切回 `vad_threshold`，計數與餵入都用它；緩衝裡剩下約 0.2 s 的助理聲音會一起進辨識（ADR-0016）。不切換的話，每一幀低於 door 的正常語音都會讓 `burst_ms` 歸零，短句永遠湊不滿 500 ms（實測：0.64 s 的「说中文」只累積到 256 ms）。`aec` 模式沒有這個問題，因為 15 dB 以上的殘餘已經是乾淨的近端。
+**`door` 的核心是「不餵」——但只在暫停之前。** 播放中、尚未暫停時，低於門檻的音框不得進入 `pipeline.feed()`：回音在這個房間只比使用者小 2 dB，餵進辨識等於叫助理把自己的句子寫成使用者的訊息。暫停成立（播放器在 20 ms 切片邊界停止寫入）之後，判定**立刻**切回 `vad_threshold`，計數與餵入都用它；緩衝裡剩下約 0.2 s 的助理聲音會一起進辨識（ADR-0016）。不切換的話，每一幀低於 door 的正常語音都會讓 `burst_ms` 歸零，短句永遠湊不滿 500 ms（實測：0.64 s 的「说中文」只累積到 256 ms）。`aec` 模式沒有「不餵」這條，它每一幀都餵；但暫停後同樣改用 `vad_threshold`，理由與 `door` 相同：比值 gate 在雙講時會被自己剛才的尾巴壓低，使用者的正常音量反而過不了。
 
-`door` 模式下 AEC 不啟用（`aec = false`，與 `--headphones` 同路徑）：判定不看殘餘，殘餘也沒有別的消費者，跑它只是浪費 CPU。因此 `ReferenceBuffer` 在這個模式下不存在（`_open_aec` 直接回 `None`），沒有需要讀掉的參考。
+`door` 模式下 AEC 一定要啟用：判定判的就是它的輸出，沒有殘餘就沒有門檻。`ERR-AUD-007`（消音器不可用）在這個模式的下場是降級 `half-duplex`，不是「改用原始音框」——`ReferenceBuffer` 不存在時，殘餘等於收音，門檻會退化成絕對音量。`--headphones` 走的是另一條路（`aec` 模式、`aec = false`、`near_rms > vad_threshold`），兩者不得混用。
 
 判定順序：
 
@@ -360,11 +407,13 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **參考緩衝代表的是「已寫入、尚未被聽到」的那一段。** 推入發生在寫入播放器時，讀出發生在擷取時；只要兩者速率相同（上一段的不變量），緩衝長度就穩定在 `aec_delay_ms` 左右的量，FIFO 的頭端就是麥克風當下聽到的內容。串流路徑目前把整句寫完才 `push`，等於在合成期間餵給 AEC 一段全零的參考——必須改成**每寫一個 chunk 就推入該 chunk**，與非串流路徑（先推再寫）一致。
 
+**所以 `aec_delay_ms` 是提示，不是硬校正。** 緩衝的長度本身就是寫入到聽見的延遲，配對時已經對齊；`aec_delay_ms` 交給 AEC3 當初始估計，剩下的由它的內部延遲估計吸收。校正現在也是這樣量：先把擷取位移到與刺激音對齊、提示給 0，再算 ERLE（`operations/calibration.md` §12）。把 1.2 s 的原始峰值當提示會讓同一段錄音在 0.7–18.4 dB 之間跳。
+
 **跨音框 carry 也要收尾。** `process_chunk` 每次最多留 159 個擷取樣本與 159 個已清理樣本，串流結束時要 `flush()` 出剩下的已清理樣本，接到 `pipeline.finish()` 之前，否則最後 10–20 ms 從未進入辨識。另外 AEC 從「播放中」回到閒置時要 `mark_idle()` 把 carry 歸零，並在清空參考緩衝的同一條路徑上呼叫：殘留的上一句尾巴不得接在下一句前面。這兩個動作都在**播放側**（gate 關閉、插話）觸發，不在擷取側的旁路分支——那條分支在真實 session 中不會執行。
 
-**不改播放取樣率。** 把 Edge 的 ffmpeg 直接轉成 16 kHz 看起來更簡單，但它同時決定 `aplay` 的率、`PlaybackGate` 的除數、`synthesize()` 的第二個 ffmpeg、以及 `Spoken.sample_rate` 選喇叭的邏輯——四個耦合點，換來的好處只是省一次重採樣。播放品質用 24 kHz，參考在邊界轉換。
+**不改播放取樣率。** 把 Edge 的 ffmpeg 直接轉成 16 kHz 看起來更簡單，但它同時決定裝置埠的率、`PlaybackGate` 的除數、`synthesize()` 的第二個 ffmpeg、以及 `Spoken.sample_rate` 選喇叭的邏輯——四個耦合點，換來的好處只是省一次重採樣。播放品質用 24 kHz，參考在邊界轉換。
 
-**已知風險**：線性內插在 24k→16k 上不是理想的抗摺疊濾波器，8 kHz 以上的殘餘會摺進頻帶。驗證方式不是推論，是量測：修正後 loopback 抑制量不得低於既有的 41.1 dB，房間合成音不得低於 18.1 dB。低於就是重採樣要換成多相濾波。
+**已知風險**：線性內插在 24k→16k 上不是理想的抗摺疊濾波器，8 kHz 以上的殘餘會摺進頻帶。驗證方式不是推論，是量測：修正後 loopback 抑制量不得低於既有的 82.2 dB，房間合成音不得低於 36.2 dB。低於就是重採樣要換成多相濾波。
 
 ## 使用者的狀態提示
 
@@ -410,7 +459,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **開麥時間怎麼算**。`PlaybackGate` 只追一條時間軸：串流合成每收到一個 chunk，就以「樣本數 ÷ 取樣率」推進；非串流引擎用 `Spoken.duration_s`。開麥時刻 = 時間軸終點 + `playback_margin_ms`，沒有第二個常數。
 
-這條時間軸之所以就是播放結束時刻，是因為播放路徑會反壓：管線與聲音伺服器填滿後 `write()` 就阻塞，所以寫入時間軸不會跑在聲音前面。實測（2026-11-19，本機）：5 s 音訊寫入耗時 3.17 s、緩衝 1.83 s，時間軸終點 5.00 s；2 s 音訊耗時 0.11 s、緩衝 1.89 s，終點 2.00 s。2026-11-25 起 `Speaker` 把 OS 管線縮到 4 KiB、`aplay` 的緩衝設為 150 ms，同一個量測變成 0.17 s。
+這條時間軸之所以就是播放結束時刻，是因為播放路徑會反壓：埠的佇列與裝置填滿後 `write()` 就阻塞，所以寫入時間軸不會跑在聲音前面。實測（2026-11-19，本機）：5 s 音訊寫入耗時 3.17 s、緩衝 1.83 s，時間軸終點 5.00 s；2 s 音訊耗時 0.11 s、緩衝 1.89 s，終點 2.00 s。2026-11-25 起 Linux 後端把 OS 管線縮到 4 KiB、`aplay` 的緩衝設為 150 ms，同一個量測變成 0.17 s；macOS 後端（miniaudio，ADR-0023）以「佇列 3 個 period ＋ 裝置緩衝 40 ms」得到同一條反壓性質，數字待量。
 
 因此**不要**再加「裝置落後量」這種常數：管線裡已經有緩衝（舊值約 1.85 s，現值約 0.17 s），再加一個就是純粹多等。真正會出錯的是把緩衝量放進 `mark()` —— 串流合成每個 chunk 都呼叫它，每框加 0.2 s 的話，43 個音框的答案會多關麥 8.6 s。
 
@@ -436,10 +485,10 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | # | 步驟 | 對應設定 |
 | --- | --- | --- |
 | 1 | `noise` | `vad_threshold` 的下限 |
-| 2 | `echo` | `aec_delay_ms`、`speech_level_rms`、`echo_erle_db` → `barge_in` |
+| 2 | `echo` | `aec_delay_ms`、`speech_level_rms`、`echo_residual_rms`、`echo_erle_db` → `barge_in`、`barge_in_door` |
 | 3 | `buffer` | `playback_buffer_ms` |
 
-每個步驟只覆蓋它量到的欄位；`echo_path`、`vad_threshold`、`barge_in`、`barge_in_door` 只在相關量測這次跑過時重算，否則保留檔案裡的值。第 2 步另外印出 `barge-in door`（原始回音 + 6 dB），也就是使用者要壓過才能插話的音量；這個數字只用原始回音，不經 AEC，避免把不穩定的 ERLE 帶進門檻。
+每個步驟只覆蓋它量到的欄位；`echo_path`、`vad_threshold`、`barge_in`、`barge_in_door` 只在相關量測這次跑過時重算，否則保留檔案裡的值。第 2 步另外印出 `barge-in door`（殘餘回音 + 6 dB），也就是使用者要壓過才能插話的音量；這個數字只用原始回音，不經 AEC，避免把不穩定的 ERLE 帶進門檻。
 
 `mark()` 必須在 `speaker.write()` **之前**呼叫。
 
@@ -457,12 +506,13 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | --- | --- | --- |
 | `ERR-AUD-001` | 裝置無法開啟 | 回報核心，降級純文字 |
 | `ERR-AUD-002` | 模型載入失敗 | 同上，指出缺哪個檔 |
-| `ERR-AUD-003` | 播放 underrun | 記錄，續播下一句，不重播 |
+| `ERR-AUD-003` | 裝置遺失（macOS 後端拋 `MiniaudioError`、裝置被關閉，或 generator 連續拿不到樣本；Linux 後端是播放器行程結束） | 丟棄播放器（`_SpeakerSlot.discard`）、下一句重開、記一次 warning；不重播被切的那句 |
 | `ERR-AUD-004` | 行程崩潰 | 核心 5 s 內偵測，降級（**未實作**） |
 | `ERR-AUD-005` | 待播佇列達 `speech_queue_max` | 丟棄新句、警告一次，排空時回報 `truncated`；不中斷播放 |
 | `ERR-AUD-006` | `speech.report` 的 `turn_id` 不存在或非 assistant 回合 | 忽略並記 warning；不得因此產生記錄或事件 |
 | `ERR-AUD-007` | 參考緩衝的來源率未知或為 0，或 AEC 在播放中失效 | 停止推入參考，記 warning，本 session 降級為 `half-duplex`（丟棄播放中的收音），並**清除任何暫停中的插話並重設仲裁器**（否則 watchdog 會一直 hold，播放器不續播、麥克風不開）；下次啟動提示重新校正；不得用「沒有 AEC 的殘餘」繼續判定 |
 | `ERR-AUD-008` | 單次合成失敗、逾時（`tts_timeout_ms`），或整段音檔只剩靜音 | 丟棄該句、`mark_truncated()`、記一次 warning；合成執行緒存活，下一句照常合成。`unverified` 的部分：逾時在真實網路卡死下的行為（`tts_edge.stream()` 的 ffmpeg 子行程要一併終止） |
+| `ERR-AUD-009` | 單次欠載：generator 要的樣本比佇列多（裝置還在，只是播放落後） | 補靜音、記一次 debug 或 warning（同一 session 只警告一次）、不重播、**不**丟棄播放器；與 `ERR-AUD-003` 的差別是裝置還活著 |
 
 ## VERIFICATION
 
@@ -532,18 +582,26 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 句界死寂 ≤300 ms（假引擎，量第一個與最後一個非靜音樣本） | 單元＋實機 | T-AUD-99 |
 | 超過 400 字的句子截斷時回報 `truncated`，`heard_chars` 不越過截斷點 | 單元 | T-AUD-100 |
 | `1.0`／`e.g.` 不切；`\n` 立即切；段尾句點延後到下一段 delta 或 `assistant.end` | 單元（分段餵 delta） | T-AUD-101 |
+| 埠的 `write` 回報被接受的樣本；短寫不觸發裝置遺失（兩個後端各跑一次契約） | 單元（假 sink） | T-AUD-102 |
+| `pause` 不消耗佇列；恢復從同一個樣本接，不重播、不跳過 | 單元（假時鐘） | T-AUD-103 |
+| `abort()` 讓被阻塞的 `write` 返回，`_handle_interrupt()` 在 200 ms 內跑完 | 單元（阻塞假 sink＋假時鐘） | T-AUD-104 |
+| 裝置遺失 → `ERR-AUD-003` 丟棄、下一句重開；欠載 → `ERR-AUD-009` 不丟棄 | 單元（假後端注入） | T-AUD-105 |
+| 收音橋接輸出固定 512 樣本音框；`discard()` 清空佇列與 carry | 單元 | T-AUD-106 |
+| `[audio] player` 指名本平台沒有的後端 → 拒絕啟動 `ERR-CFG-004` | 單元 | T-AUD-107 |
+| `mind-audio devices` 列出目前後端的輸入與輸出裝置；空清單給明確訊息 | 單元（假後端） | T-AUD-108 |
 
-## 實作狀態（2026-11-20）
+## 實作狀態（2026-12-02）
 
 已實作，可獨立測試：
 
 | 元件 | 檔案 | 狀態 |
 | --- | --- | --- |
-| 音框與時間基準 | `audio/wavfile.py`、`audio/devices.py` | 完成：wav 讀寫、線性重取樣、`arecord`／`aplay` 子行程；`Speaker.write` 改為 20 ms 切片、可取消 |
+| 音框與時間基準 | `audio/wavfile.py`、`audio/devices.py`、`audio/capture.py`、`audio/player_alsa.py` | 完成：wav 讀寫、線性重取樣；`arecord` 在 `capture.py`、`aplay` 在 `player_alsa.py`；`Speaker.write` 是 20 ms 切片、可取消 |
+| 裝置埠（ADR-0023） | `audio/player.py`、`audio/player_alsa.py`、`audio/player_miniaudio.py`、`audio/capture.py` | **已實作（主機測試）**：播放埠與收音埠、miniaudio 後端（macOS）、`alsa` 後端搬到埠後面（行為不變）。實機未驗：`lag_ms`／`playback_buffer_ms`、插話的 300 ms、TCC、熱插拔 |
 | VAD | `audio/vad.py` | **能量式**，自適應噪聲底、最短語音長度；只判斷開始 |
 | 端點與觸發 | `audio/pipeline.py` | 完成：`continuous` 與 `ptt` 共用同一條管線；結束＝低能量 1200 ms 且轉錄文字 300 ms 未變 |
 | AEC | `audio/aec.py` | WebRTC AEC3、跨音框 carry（每 N 個擷取樣本恰好讀 N 個參考樣本）、參考重採樣與上限；`EchoGate` 已接線 |
-| 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`；英文優先模型，檔名以 glob 匹配 |
+| 串流 ASR | `audio/asr.py` | sherpa-onnx `OnlineRecognizer`；中英雙語模型，檔名以 glob 匹配 |
 | TTS | `audio/tts.py`、`tts_edge.py`、`tts_gpt_sovits.py` | Kokoro／Edge／GPT-SoVITS，經 registry 抽換 |
 | 前端 | `audio/app.py` | `say`、`transcribe`、`listen`、`session`（麥克風→daemon→喇叭）、`PlaybackLedger`、`_handle_interrupt()`、插話看門狗 |
 | 顯示層 | `audio/display.py` | 唯一的終端輸出入口：寬度感知、單一可刷新行、非 tty 退化、一把鎖 |
@@ -588,7 +646,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 
 **AEC 的實測**
 
-`pywebrtc_audio.EchoCanceller.process(capture, reference)`（第一個是近端，第二個是遠端；順序用「混音＋單一音」實驗確認過）。合成回音、宣告延遲 20 ms 時，尾部 ERLE 約 **3.4 dB**；換算成真實房間的抑制量仍未知，`REQ-VOICE-008` 維持未驗證。
+`pywebrtc_audio.EchoCanceller.process(capture, reference)`（第一個是近端，第二個是遠端；順序用「混音＋單一音」實驗確認過）。合成回音、宣告延遲 20 ms 時，尾部 ERLE 約 **6.8 dB**；換算成真實房間的抑制量仍未知，`REQ-VOICE-008` 維持未驗證。
 
 **AEC 已接入 `session`**：播放時把送出的樣本推進參考緩衝，擷取端以 `apply_to_chunk()` 取消回音，長度保持不變；沒有播放時完全繞過。真實房間的 ERLE 仍未量測（`REQ-VOICE-008` 未驗證），需要實機喇叭與麥克風校準 `aec_delay_ms`。
 
@@ -622,10 +680,10 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 播放路徑 | 通過：monitor source 錄到完整刺激訊號（rms 0.28） |
 | 延遲估計 | 通過：loopback 估到 632 ms（實際 LEAD 600 ms + 播放延遲） |
 | AEC 接線 | 通過：參考緩衝、`apply_to_chunk()`、閒置繞過都有單元測試 |
-| 房間、合成音 ERLE | **18.1–21.4 dB**（延遲 700–740 ms，音量 35%） |
-| 房間、語句 ERLE | **1.5–1.7 dB**，不合格：soundbar 的寬頻輸出未被建模；插話不可靠 |
-| Loopback 抑制量 | **41.1 dB**（修正參數順序與 int16 之後） |
-| 取樣格式 | int16 明顯優於 float32：同一段回音 23 dB 對 7 dB |
+| 房間、合成音 ERLE | **36.2–42.8 dB**（延遲 700–740 ms，音量 35%；2026-12-03 起用 20·log10） |
+| 房間、語句 ERLE | **3.0–3.4 dB**，不合格：soundbar 的寬頻輸出未被建模；插話不可靠 |
+| Loopback 抑制量 | **82.2 dB**（修正參數順序與 int16 之後） |
+| 取樣格式 | int16 明顯優於 float32：同一段回音 46 dB 對 14 dB |
 
 `REQ-VOICE-008` 因此維持未驗證。程序與判讀方式寫在 `operations/calibration.md`。
 
@@ -638,9 +696,11 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | 英文 20M（2023-02-17，128 MB） | `S DEFILES` | — | 連它自己的 `8k.wav` 也掉首字 |
 | **英文 310 MB（2023-06-26）** | `LIST THE FILES` | 正常 | 正常 |
 
-結論：英文優先的版本用 310 MB 的英文模型。它同時解決了「低訊噪比時雙語模型選錯語言」與「小模型掉首字」兩個問題。代價是模型大了 180 MB、只支援英文——與 ADR-0009 的範圍一致。
+結論（2026-11-18）：當時 ADR-0009 把範圍限在英文，所以選 310 MB 的英文模型；它同時解決了「低訊噪比時雙語模型選錯語言」與「小模型掉首字」。
 
-實機（喇叭 35%、麥克風約 1 公尺、訊噪比約 10 dB）目前的限制是開頭：`LIST THE FILES…` 會變成 `DEFILES…`。這是音量與距離造成的，不是模型選錯。
+**2026-12-03 改回中英雙語（2023-02-20，511 MB）**：ADR-0020 之後聲音以中文為預設、使用者用中文對話，英文模型等於聽不懂一半的輸入。實測：說「今天天氣很好…」得到 `HALLO HALLO THAT YAMAH`。同一句用 Edge 合成後以雙語模型辨識是 `今天天气很好我们来测试语音辨识`（簡體）。接受的代價是低訊噪比時會用中文字拼英文音，以及模型大 201 MB。
+
+英文模型留下的開頭問題（`LIST THE FILES…` 變成 `DEFILES…`）與模型無關，是音量與距離造成的，調整 `speech_level_rms` 的餘裕才是解法。
 
 
 ## 為什麼聽起來機械（2026-11-18 查證）
@@ -721,8 +781,8 @@ uv run mind-audio compare --engines kokoro --out /tmp/x
 
 | 情況 | 判定 | 行為 |
 | --- | --- | --- |
-| 喇叭外放，回音大（本機） | 校正 → `door` | 播放中收音，但只收超過「我的回音 × 2」的音框；要大聲才插得斷 |
-| 喇叭外放，AEC 足夠（ERLE ≥ 15 dB） | 校正 → `aec` | 播放中照常收音，殘餘判定 |
+| 喇叭外放，回音大（本機） | 校正 → `door` | 播放中收音，但只收超過「我的回音 × 4」的音框；要大聲才插得斷 |
+| 喇叭外放，AEC 足夠（ERLE ≥ 30 dB） | 校正 → `aec` | 播放中照常收音，殘餘判定 |
 | **戴耳機** | `--headphones` | 執行時覆寫：不跑 AEC、播放中照常收音 |
 
 耳機不需要校正，因為根本沒有回音路徑。`--headphones` 只影響那一次執行，不寫入設定：

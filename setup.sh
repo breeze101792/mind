@@ -3,7 +3,7 @@
 # interrupted downloads resume.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 # Development and execution run on different machines; a shared .venv carries
@@ -19,9 +19,20 @@ for arg in "$@"; do
   esac
 done
 
+# Upstream ships CUDA and CPU builds only. CUDA cannot run here, and the CPU
+# build runs near realtime on an M2, which misses the voice budget. Refuse
+# before installing anything; a remote engine still works via gpt_sovits_url.
+if [ "$WITH_GPT" = "1" ] && [ "$(uname -s)" = "Darwin" ]; then
+  echo "--with-gpt-sovits is not supported on macOS." >&2
+  echo "GPT-SoVITS upstream ships CUDA and CPU builds only. The CPU build runs" >&2
+  echo "about 1x realtime on an M2, which misses the voice budget." >&2
+  echo "Point [audio] gpt_sovits_url at a machine with a CUDA build instead." >&2
+  exit 2
+fi
+
 MODELS="$ROOT/.mind/models"
 DOWNLOADS="$ROOT/.mind/downloads"
-ASR_DIR="$MODELS/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+ASR_DIR="$MODELS/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
 KOKORO_DIR="$MODELS/kokoro-multi-lang-v1_0"
 mkdir -p "$MODELS" "$DOWNLOADS"
 
@@ -49,8 +60,8 @@ echo "== python dependencies"
 uv sync
 
 echo "== speech models"
-fetch_model sherpa-onnx-streaming-zipformer-en-2023-06-26 \
-  "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2" \
+fetch_model sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20 \
+  "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2" \
   "$ASR_DIR"
 
 fetch_model kokoro-multi-lang-v1_0 \
@@ -100,10 +111,10 @@ cat <<'DONE'
 
 Setup done.
 
-  scripts/venv.sh run mind daemon            # terminal A
-  scripts/venv.sh run mind                   # terminal B (text)
-  scripts/venv.sh run mind-audio session     # terminal B (voice)
+  ./start.sh daemon            # terminal A
+  ./start.sh chat              # terminal B (text)
+  ./start.sh voice             # terminal B (voice)
 
 If the microphone is in a different room than the speaker, run
-`scripts/venv.sh run mind-audio calibrate --yes` once.
+`./start.sh calibrate --yes` once.
 DONE

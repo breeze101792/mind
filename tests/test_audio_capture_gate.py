@@ -202,7 +202,7 @@ class _GateSession:
         self.error: BaseException | None = None
         self._frames = None
 
-        def make_player(rate: int, device: str = "") -> _TimedPlayer:
+        def make_player(rate: int, device: str = "", *, player: str = "auto", margin_ms: int = 0) -> _TimedPlayer:
             player = _TimedPlayer(rate, device, state=self)
             self.players.append(player)
             return player
@@ -217,7 +217,8 @@ class _GateSession:
         monkeypatch.setattr(app, "_asr", lambda loaded: asr if asr is not None else _SilentASR())
         monkeypatch.setattr(app, "_tts", lambda loaded: tts if tts is not None else FakeTTS(seconds=CLIP_S))
         monkeypatch.setattr(app, "wav_frames", lambda *args, **kwargs: self._frames())
-        monkeypatch.setattr(app, "Speaker", make_player)
+        monkeypatch.setattr(app, "_open_player", make_player)
+        monkeypatch.setattr(app, "_probe_audio", lambda cfg, **kwargs: None)
         if canceller is not None:
             monkeypatch.setattr(app, "_open_aec", lambda loaded: canceller)
 
@@ -395,6 +396,7 @@ def test_a_resumed_false_alarm_ends_the_utterance_with_one_release(cfg, monkeypa
         asr=_SilentASR(),
         tts=FakeTTS(seconds=3.0),
         events=PLAYING_EVENTS,
+        canceller=_StubCanceller(residual_gain=1.0),
     )
 
     def frames():
@@ -462,7 +464,9 @@ def test_a_cancel_while_held_drops_the_item_and_leaves_the_next_one_alone(cfg, m
         assert _wait_until(lambda: len(tts.synthesized) == 2 and rig.players and rig.players[0].writes)
         assert tts.synthesized[1] == "The next sentence."
         assert rig.interrupt.is_set() is False
-        assert len(rig.players[0].writes) == 1
+        # Not an exact count: the sink is free here, so the writer may already
+        # have several slices in when this line runs.
+        assert rig.players[0].writes, "the next sentence reaches the sink"
     finally:
         rig.close()
 

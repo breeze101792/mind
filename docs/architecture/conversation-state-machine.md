@@ -1,6 +1,6 @@
 # 對話狀態機（權威圖）
 
-狀態：current（ADR-0017、ADR-0018 已納入；第 5 列的 50 ms 競態分支為防禦性、不可達；ADR-0019／0020／0021 已納入並實作）· 更新：2026-11-27 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
+狀態：current（ADR-0017、ADR-0018 已納入；第 5 列的 50 ms 競態分支為防禦性、不可達；ADR-0019／0020／0021 已納入並實作；ADR-0023 的裝置埠常數已納入並實作（macOS 實機未驗））· 更新：2026-12-02 · 對應程式：`src/mind/audio/app.py`、`src/mind/audio/pipeline.py`、`src/mind/audio/player.py`、`src/mind/core/agent.py`、`src/mind/daemon/server.py`
 
 **維護規則（硬性）**：任何改動這一組狀態機、判定條件，或第 8 節的常數，必須在**同一個變更**裡更新這份文件；只改程式不改這張圖，視為未完成。`docs/README.md` 的索引列要在同一次變更裡一起改。
 
@@ -16,7 +16,7 @@ flowchart LR
     CAP["capture thread<br/>唯一寫 socket"]
     READ["reader thread<br/>事件 → 顯示 / 待播佇列"]
     SYN["synth thread（ADR-0019）<br/>sanitize → TTS → 修剪"]
-    SPEAK["play thread<br/>aplay 寫入 + 時間軸"]
+    SPEAK["play thread<br/>裝置埠寫入 + 時間軸"]
     WATCH["watchdog thread<br/>開麥 / 靜音"]
   end
   subgraph DAEMON["mind daemon（獨立行程）"]
@@ -71,7 +71,7 @@ flowchart TD
   MODE -->|aec / headphones| US1["user_speech =<br/>殘餘 > 門檻"]
   MODE -->|door| TAIL{"已暫停？"}
   TAIL -->|是| US2["user_speech =<br/>near > vad_threshold"]
-  TAIL -->|否| US3["user_speech =<br/>near > barge_in_door"]
+  TAIL -->|否| US3["user_speech =<br/>residual > barge_in_door"]
   US1 --> ARB["arbiter.feed()"]
   US2 --> ARB
   US3 --> ARB
@@ -97,7 +97,7 @@ flowchart TD
 重點：
 
 - `half-duplex` 在播放中把整幀丟掉，包含你正在講的話；這是本機校正結果（`echo_erle_db` 約 1 dB，見 `calibration.md`）。
-- `door` 模式只把超過 `barge_in_door` 的音框送進辨識，所以**能辨識出字就代表是近端**；`burst_ms` 只是「有多少音框超過目前生效的門檻」。
+- `door` 模式只把 AEC 殘餘超過 `barge_in_door` 的音框送進辨識，所以**能辨識出字就代表是近端**；`burst_ms` 只是「有多少音框超過目前生效的門檻」。
 - **門檻在 pause 的那一刻就換（ADR-0016）。** 播放器停止寫入後，判定（計數與餵入）從 `barge_in_door` 切回 `vad_threshold`；緩衝裡剩下約 0.2 s 的助理聲音會一起被餵進辨識、也會計數。使用者的聲音比回音大，這個混合是刻意接受的。
 - 一般端點是「安靜 1200 ms 且文字 300 ms 沒變」；插話路徑的定稿也走同一條，只是之後由 `pause` 與 `burst_ms` 決定要不要成立。
 
@@ -142,7 +142,7 @@ stateDiagram-v2
 
 | 從 → 到 | 事件 | 條件 | 使用者看到／聽到 | 送給核心 |
 | --- | --- | --- | --- | --- |
-| `speaking` → `paused` | 連續 ≥200 ms 超門檻 | `far_active`，且該模式的判定成立 | 在下一個 20 ms 切片停住；佇列留著；裝置裡 ≤300 ms 可能播完 | 無 |
+| `speaking` → `paused` | 連續 ≥200 ms 超門檻 | `far_active`，且該模式的判定成立 | 在下一個 20 ms 切片停住；佇列留著；裝置裡 ≤300 ms 可能播完（macOS 的埠是 20 ms period ＋ 40 ms 裝置緩衝，見 ADR-0023） | 無 |
 | `paused` → `paused` | pause 成立後的第一幀 | `door` 模式 | 無聲變化；判定從 door 切到 vad，音框開始計數並餵進辨識（ADR-0016） | 無 |
 | `paused` → `speaking` | 最後一個超門檻音框後安靜 1500 ms | 沒有成立 | 從停住的那個樣本續播；不重播、不跳過；辨識狀態丟棄 | 無 |
 | `paused` → `paused` | 語句定稿 | 沒有文字，或 `burst_ms` < 500 | 無聲；已辨識的文字丟棄；暫停持續到寬限到期 | 無 |
@@ -211,7 +211,7 @@ flowchart TD
   subgraph PLAY["play thread"]
     TAKE["ready.get"] --> EP{"epoch 相符？"}
     EP -->|否| TAKE
-    EP -->|是| CH["逐 chunk：reference.push<br/>→ gate.mark → 20 ms 切片寫入"]
+    EP -->|是| CH["逐 chunk：reference.push<br/>→ gate.mark → 20 ms 切片經埠寫入"]
     CH --> REC["ledger.record（切點）"]
     CH -->|被切| INT
   end
@@ -331,13 +331,16 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | 音框 | 32 ms | `mind.toml` `audio.frame_ms` | 全部判定的時間粒度 |
 | VAD 門檻 | **0.0055** | `calibration.toml` `vad_threshold`（覆蓋 `mind.toml` 的 0.02） | 端點、非播放時的 user_speech |
-| 插話門檻 `barge_in_door` | **0.0365** | `calibration.toml` | 播放中要多大聲才算「你在講」 |
+| 插話門檻 `barge_in_door` | **0.0018**（殘餘回音 × 2） | `calibration.toml` | AEC 殘餘要多大才算「你在講」 |
 | 暫停 | 200 ms | `app.py` `BARGE_IN_SPEECH_MS` | 播放器停寫的時機 |
 | 成立（burst 下限） | 500 ms | `app.py` `BARGE_IN_COMMIT_MS` | 插話成立的必要條件之一 |
 | 恢復 | 1500 ms | `app.py` `BARGE_IN_GRACE_MS` | 誤判後多久續播 |
 | 端點 | 1200 ms 安靜 + 300 ms 文字穩定 | `mind.toml` `audio.end_silence_ms` | 一般回合的結束 |
 | pre-roll／tail | 500／600 ms | `mind.toml` | 定稿時前後補的樣本 |
 | 播放 margin | 200 ms | `mind.toml` `audio.playback_margin_ms` | 開麥時刻 |
+| 裝置後端 | `auto` | `mind.toml` `audio.player`（ADR-0023） | `auto`：Linux → `alsa`、macOS → `miniaudio` |
+| 播放 period／佇列（macOS） | 20 ms ／ 3 個 period | `audio/player_miniaudio.py` | 暫停到真正安靜的上界 ≈ 100 ms（含 40 ms 裝置緩衝） |
+| 收音 period（macOS） | 32 ms（512 samples） | `audio/capture.py` | 等於一個 VAD 音框，橋接層不需再切 |
 | watchdog／取句週期 | 50 ms | `app.py` | 開麥、插話、播放閘門的反應粒度 |
 | `ready` 深度（ADR-0019） | 1 | `app.py` `READY_DEPTH` | 合成超前的上限；滿了是反壓，不是截斷 |
 | 合成截止（ADR-0019） | 15000 ms | `mind.toml` `audio.tts_timeout_ms` | 卡住的 TTS 不得讓播放無聲停住 |

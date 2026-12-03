@@ -8,14 +8,15 @@
 
 
 ```bash
-uv sync                       # 安裝依賴
-cp mind.toml.example mind.toml  # 第一次：建立設定（mind.toml 不進版控）
+./setup.sh                    # 第一次：依賴、兩個語音模型、mind.toml（可重跑，會續傳）
 ```
+
+`setup.sh` 只做一次性的準備；之後所有命令都走 `./start.sh`。`start.sh` 第一次執行也會自己建立這臺機器的 venv（`.venv_<host>`）。
 
 模型放在 `.mind/models/`，不進版控：
 
 ```
-.mind/models/sherpa-onnx-streaming-zipformer-en-2023-06-26   語音辨識（英文，310 MB）
+.mind/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20   語音辨識（中英雙語，511 MB）
 .mind/models/kokoro-multi-lang-v1_0                         語音合成
 ```
 
@@ -128,9 +129,9 @@ uv run mind-audio calibrate --yes
 
 | 語句 ERLE | 插話模式 |
 | --- | --- |
-| ≥ 15 dB | `aec`：播放中照常收音 |
-| 6–15 dB | `transcript`：需要文字比對（尚未實作，目前退回半雙工） |
-| < 6 dB | `half-duplex`：播放中不收音 |
+| ≥ 30 dB | `aec`：播放中照常收音，殘餘比值判定 |
+| 12–30 dB | `door`：只收超過「AEC 殘餘 × 2」的音框，要大聲才插得斷 |
+| < 12 dB | `door` 或 `half-duplex`：殘餘太吵，門檻會高到幾乎插不進 |
 
 ## 疑難排解
 
@@ -147,7 +148,7 @@ uv run mind-audio calibrate --yes
 
 ## 目前的限制
 
-- 語音以**英文**為主；中英雙語模型在低訊噪比下會選錯語言。
+- ASR 是中英雙語模型（511 MB），輸出簡體；低訊噪比時仍會選錯語言。
 - 插話依校正結果決定，這台機器判定為 `half-duplex`，因此**播放時不能插話**。
 - 尚未實作：Silero VAD、`asr.partial` 上報 daemon、ruff／mypy。
 

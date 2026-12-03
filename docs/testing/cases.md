@@ -1,6 +1,6 @@
 # 測試案例
 
-狀態：draft · 更新：2026-11-28（ADR-0022：CTX 案例）· 策略見 `TEST_PLAN.md`
+狀態：draft · 更新：2026-12-02（ADR-0023：AUD／CAL／SYS 案例）· 策略見 `TEST_PLAN.md`
 
 `層`：U 單元、I 整合、S 靜態、H 實機、M 手動（需真實模型）。
 預期結果寫成可判定的句子；「恰好一次」「不得出現」這類字樣即為斷言。
@@ -322,9 +322,9 @@
 | T-AUD-27 | U | 以真實節奏（每個 32 ms 音框呼叫一次 `_emit_reports`）跑 `_read_events` ＋ `_speak_loop`，播放器被扣住使切點落在播放途中 | 報告回合與單句回答各恰好一筆 `speech.report`；`assistant.end` 之後、第一筆錄音之前的音框不得把回合清掉；重建的回合保留 `assistant.end` 的信任判定 |
 | T-AUD-28 | U | 從另一個執行緒在 `process_chunk` 處理到一半時呼叫 `mark_idle()`（含 200 個音框的重設風暴） | 該次呼叫的輸出不被插入零、時間軸不位移；重設在下一次呼叫邊界生效；每個音框長度不變 |
 | T-AUD-29 | U | `speech.report` 的回合從未進入播放，或只有旁白（`narration`）且在播放中 | 從未進入播放者直接丟棄（不追蹤、不送）；只有旁白但在播放中者等 `assistant.end` 後送 `heard_chars=0` |
-| T-AUD-30 | U | `barge_in = door`，播放中每個音框的能量都低於 `barge_in_door` | 不取消回合；`pipeline.feed()` 一次都沒有被呼叫；`speech_ms` 保持 0 |
+| T-AUD-30 | U | `barge_in = door`，播放中每個音框的 AEC 殘餘都低於 `barge_in_door` | 不取消回合；`pipeline.feed()` 一次都沒有被呼叫；`speech_ms` 保持 0 |
 | T-AUD-31 | U | `barge_in = door`，播放中連續 6 個擷取音框（192 ms）超過門檻後停止 | 不暫停、不取消、不送任何訊息（判定單位是 32 ms 擷取音框，200 ms 需要 7 個才成立） |
-| T-AUD-32 | U | `calibration.toml` 寫 `barge_in = door` 但沒有 `barge_in_door`，或值為 0／負數／`inf`／字串／bool | 載入不失敗；模式回退 `half-duplex`；記 warning；`cfg.barge_in_door` 為 0 |
+| T-AUD-32 | U | `calibration.toml` 寫 `barge_in = door` 但沒有 `echo_residual_rms`／`barge_in_door`，或值為 0／負數／`inf`／字串／bool | 載入不失敗；模式回退 `half-duplex`；記 warning；`cfg.barge_in_door` 為 0 |
 | T-AUD-33 | U | `calibration.toml` 仍寫著已移除的 `barge_in = transcript` | 載入不失敗；模式回退 `half-duplex`；記 warning |
 | T-AUD-34 | U | `barge_in = door`，超過門檻的語音持續 512 ms，辨識在靜音後定稿並產生文字 | 恰好一次 `turn.cancel`（`turn_id` 為當前回合）、一次 `speech.report{reason:"barge_in"}`，並把那句話以 `input.text` 送出 |
 | T-AUD-35 | U | 中斷 TTS 串流（第一個 chunk 之前與之後各一次） | stderr 沒有任何 `Broken pipe` 或 ffmpeg 訊息；正常播完不受影響 |
@@ -386,6 +386,23 @@
 | T-AUD-99 | U | 假引擎回傳固定波形，兩句背靠背 | 前一句最後非靜音樣本到後一句第一個非靜音樣本的間隔 ≤300 ms |
 | T-AUD-100 | U | `sanitize_for_speech` 的輸出超過 400 字 | 尾段以 `truncated` 回報；`heard_chars` 不越過截斷點 |
 | T-AUD-101 | U | 串流文字切成多段 delta：`版本 1.0 已安裝。`、`e.g. this one.`、以 `- ` 開頭的三行條列、句點剛好是某段 delta 的最後一個字 | `1.0` 與 `e.g.` 不切；每個條列行各成一個切點，不等 `assistant.end`；段尾的句點等下一段 delta 才成立（`assistant.end` 時立即成立） |
+| T-AUD-102 | U | 假 sink 回傳比要求少的樣本（短寫） | `write` 回報真正被接受的量；不觸發 `ERR-AUD-003`、不丟棄播放器、不重播 |
+| T-AUD-103 | U | 播放中 `pause` 成立 1.5 s 後恢復 | 佇列未被消耗；恢復從同一個樣本接續（比對寫入序列，不重播、不跳過） |
+| T-AUD-104 | U | 假 sink 阻塞在 `write`，此時呼叫 `abort()` | `write` 在 20 ms 內返回；`_handle_interrupt()` 在 200 ms 內完成（epoch、gate、ledger、`interrupt` 清除各一次） |
+| T-AUD-105 | U | 假後端注入兩種失敗：① 裝置遺失 ② 單次欠載 | ① `ERR-AUD-003`、丟棄播放器、下一句重開 ② `ERR-AUD-009`、補靜音、播放器保留 |
+| T-AUD-106 | U | 收音橋接以 3200 樣本（200 ms）為週期餵入 | 輸出固定 512 樣本音框；`discard()` 之後 carry 與佇列都空 |
+| T-AUD-107 | U | `[audio] player = "miniaudio"` 在 Linux；`"alsa"` 在 macOS | 各自 `ERR-CFG-004` 拒絕啟動，訊息含鍵名；不靜默回退 |
+| T-AUD-108 | U | 假後端回兩個輸入、一個輸出，其中一個是系統預設 | `mind-audio devices` 依序印出名稱與預設標記；空清單印明確訊息、結束碼 1 |
+| T-AUD-109 | U | `barge_in = door`；某個音框的原始能量 0.3（遠高於舊門檻），AEC 殘餘只有 1% | 不計入 `burst_ms`、不餵辨識；判定只看殘餘 |
+| T-AUD-110 | U | `barge_in = door` 但消音器不可用（`ERR-AUD-007`） | 本 session 降級 `half-duplex`；不得改用原始音框判定 |
+| T-AUD-111 | U | 佇列裡還有一個 20 ms 切片時呼叫 `close(drain=True)` | 先把那一片播完才停；耗時不超過 `lag_ms + margin`；`drain=False` 直接停 |
+| T-AUD-112 | U | 假裝置的 callback 不再拉樣本，但 `running` 仍為真 | `write` 在 `STALL_TIMEOUT_S` 內返回；`error` 被設起來 → `ERR-AUD-003` 路徑，不是無限阻塞 |
+| T-AUD-113 | U | 播放中插話成立 | 取走的播放器 `abort()` 一次、`close(drain=False)` 一次；不得留下仍在拉靜音的裝置 |
+| T-AUD-114 | U | 收音端 60 個 period 沒有消費者 | 佇列長度 ≤ 4；`dropped` 等於丟掉的數量，不是靜默堆積 |
+| T-AUD-115 | U | `alsa` 後端：寫入拋錯、`abort()`、`close(drain=True)`、`close(drain=False)` | `error` 被設起來；`abort` 殺掉 `aplay` 並等 5 s；`drain=True` 不殺、等 10 s；`drain=False` 殺 |
+| T-AUD-116 | U | 裝置遺失後，下一句開播放器失敗 | 丟掉該 clip、記 `ERR-AUD-001`、speak thread 存活，後續句子照常 |
+| T-AUD-117 | U | 啟動探測失敗（輸出裝置打不開） | `ERR-AUD-001` 指出後端與裝置選擇子；結束碼 1，不是 traceback |
+| T-AUD-118 | U | `aec` 模式：暫停成立後，殘餘 0.03（高於 `vad_threshold` 0.02、低於 `0.35 × near` 0.07） | 計入並成立插話；比值 gate 不得把它判掉 |
 | T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
 | T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
 | T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |
@@ -399,7 +416,7 @@
 
 | ID | 層 | 內容 | 預期 |
 | --- | --- | --- | --- |
-| CAL-01 | U | `calibrate` 不給步驟 | 依序跑 `noise`、`echo`、`buffer`，表頭為 `[1/3]`～`[3/3]`；檔案含五個量測值、`barge_in = door`、`barge_in_door` |
+| CAL-01 | U | `calibrate` 不給步驟 | 依序跑 `noise`、`echo`、`buffer`，表頭為 `[1/3]`～`[3/3]`；檔案含六個量測值（含 `echo_residual_rms`）、`barge_in`、`barge_in_door` |
 | CAL-02 | U | 檔案已有完整值，只跑第 2 步 | 只改 `delay_ms`、`speech_level_rms`、`echo_erle_db` 與兩個衍生值；噪音底與播放緩衝保持原值 |
 | CAL-03 | U | `--dry-run`，檔案不存在 | 不產生 `calibration.toml` |
 | CAL-04 | U | `--dry-run`，檔案已存在 | 位元組內容完全不變 |
@@ -410,6 +427,8 @@
 | CAL-09 | U | 步驟用名字與用數字 | 選到同一步，跑的量測相同 |
 | CAL-10 | U | 全新機器只跑第 2 步 | 模式印為 `unknown; run steps 1 and 2`；檔案有 `barge_in_door` 但沒有 `barge_in` |
 | CAL-11 | U | 檔案是人手判定的 `half-duplex` 但留著 21 dB 的舊 ERLE；只跑第 1 步 | 模式保持 `half-duplex`，報表標為 `kept from calibration.toml` |
+| CAL-12 | U | 以假後端跑完整三步（ADR-0023） | 刺激音與收音都經過同一個埠；`playback_buffer_ms` 由第 3 步寫入；`afplay`／`parec` 未被呼叫 |
+| CAL-13 | U | 第 2 步量到 `echo_residual_rms`；另一份舊檔沒有這個值卻寫著 `barge_in = door` | 門檻 = 殘餘 × 2 並寫入檔案；舊檔載入時退回 `half-duplex` 並記一次 warning，不崩潰 |
 
 ## daemon（DMN）
 
@@ -484,6 +503,8 @@
 | T-SYS-12 | I | 上次被 SIGKILL，socket 殘留且無人監聽 | 視為殘留並覆寫啟動，不因殘留而拒絕 |
 | T-SYS-13 | I | 同機兩個 repo 同時啟動（不同 `mind.toml`） | socket 檔名不同（hash8），互不干擾 |
 | T-SYS-10 | I | daemon 未啟動時執行 `mind` | 結束碼 3，訊息含 `uv run mind daemon`，未 spawn 任何行程 |
+| T-SYS-17 | I | 用 `/bin/bash`（macOS 3.2）執行 `./start.sh version` 與 `./start.sh status` | 不因空陣列展開失敗；兩個命令都到達目標（ADR-0023） |
+| T-SYS-18 | U | 假 `ps` 輸出：① 名稱含 `mind` ② 名稱是別的行程 ③ 空輸出／非零結束 | ① 送 SIGTERM 並回報 `stopped daemon <pid>` ② 拒絕、不送訊號、結束碼 1 ③ 同樣拒絕（不得 fail-open） |
 
 ## 補充案例（錯誤碼與新增契約）
 
@@ -533,11 +554,12 @@
 | ERR-DMN-001～005 | T-DMN-06、T-DMN-02、T-DMN-04 |
 | ERR-SH（工具回應） | T-SH-01～04 |
 | ERR-WS-001～005 | T-WS-02、T-WS-03、T-WS-10、T-WS-07 與 T-WS-16、T-WS-12 |
-| ERR-AUD-001～004 | T-AUD-06、T-AUD-01 |
+| ERR-AUD-001～004 | T-AUD-06、T-AUD-01、T-AUD-105 |
 | ERR-AUD-005 | T-AUD-16、T-AUD-22 |
 | ERR-AUD-006 | T-AUD-26、T-AUD-29 |
 | ERR-AUD-007 | T-AUD-25 |
 | ERR-AUD-008 | T-AUD-94、T-AUD-97 |
+| ERR-AUD-009 | T-AUD-105 |
 | ERR-CTX-001～004 | T-CTX-13（001、004）、T-CTX-21（002）、T-CTX-11（003） |
 
 ## 真實對話（LIVE，層 M，需真模型）

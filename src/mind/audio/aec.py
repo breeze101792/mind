@@ -210,14 +210,12 @@ class EchoGate:
 
 
 class DoorGate:
-    """While the far end is active, only the level above our own echo counts.
+    """While the far end is active, only the residual above our own echo counts.
 
-    The threshold is the echo of our own voice at this microphone, times the
-    margin calibration measured. It is deliberately applied to the raw frame,
-    not the residual: the number was measured on the raw signal, and a room
-    like this swings from 0.6 to 21 dB of ERLE, which is no basis for a
-    threshold. `residual_rms` and `far_active` exist only so this can stand in
-    for `EchoGate`.
+    The threshold is what AEC leaves of our own voice at this microphone, times
+    the margin calibration measured. It is applied to the residual, the same
+    signal the threshold was measured on: on a laptop the raw capture cannot
+    separate the user from the echo, because the echo is as loud as the user.
     """
 
     def __init__(self, *, threshold: float) -> None:
@@ -227,8 +225,8 @@ class DoorGate:
     def threshold(self) -> float:
         return self._threshold
 
-    def is_user_speech(self, *, near_rms: float, residual_rms: float, far_active: bool) -> bool:
-        return near_rms > self._threshold
+    def is_user_speech(self, *, residual_rms: float) -> bool:
+        return residual_rms > self._threshold
 
 
 def apply_to_chunk(
