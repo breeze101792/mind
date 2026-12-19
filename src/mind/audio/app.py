@@ -59,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     say.add_argument("--out", type=Path, required=True, help="write the audio here")
     say.add_argument("--speed", type=float, default=1.0, help="speaking rate, 1.0 is normal")
 
-    transcribe = sub.add_parser("transcribe", help="run streaming ASR over a wav file")
+    transcribe = sub.add_parser("transcribe", help="transcribe a wav with the configured ASR engine")
     transcribe.add_argument("wav", type=Path, help="audio file to recognise")
 
     listen = sub.add_parser("listen", help="VAD plus ASR over a wav file, one line per utterance")

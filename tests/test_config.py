@@ -94,6 +94,21 @@ def test_invalid_action(tmp_path):
     assert exc.value.code == "ERR-CFG-007"
 
 
+def test_the_offline_engine_rejects_another_sample_rate(tmp_path):
+    body = BASE + '\n[audio]\nasr_engine = "qwen3"\nsample_rate = 48000\n'
+    with pytest.raises(config_module.ConfigError) as exc:
+        config_module.load(write(tmp_path, body))
+    assert exc.value.code == "ERR-CFG-007"
+    assert exc.value.field == "audio.sample_rate"
+
+
+def test_the_offline_engine_defaults_to_sixteen_kilohertz(tmp_path):
+    body = BASE + '\n[audio]\nasr_engine = "qwen3"\n'
+    cfg = config_module.load(write(tmp_path, body))
+    assert cfg.audio.sample_rate == 16000
+    assert cfg.audio.asr_max_utterance_s == 30
+
+
 def test_reports_default_max_chars(tmp_path):
     cfg = config_module.load(write(tmp_path, BASE))
     assert cfg.reports.max_chars == 4096

@@ -403,6 +403,10 @@
 | T-AUD-116 | U | 裝置遺失後，下一句開播放器失敗 | 丟掉該 clip、記 `ERR-AUD-001`、speak thread 存活，後續句子照常 |
 | T-AUD-117 | U | 啟動探測失敗（輸出裝置打不開） | `ERR-AUD-001` 指出後端與裝置選擇子；結束碼 1，不是 traceback |
 | T-AUD-118 | U | `aec` 模式：暫停成立後，殘餘 0.03（高於 `vad_threshold` 0.02、低於 `0.35 × near` 0.07） | 計入並成立插話；比值 gate 不得把它判掉 |
+| T-AUD-119 | U | `asr_engine = "qwen3"`，`asr_model_dir` 是空目錄 | `ModelMissing` 指出缺 `conv_frontend`；`ERR-AUD-002` 路徑，不是 traceback |
+| T-AUD-120 | M | Qwen3-ASR 0.6B int8，餵 `test_wavs/fast1.wav`（11.4 s 中文，`-m model`） | 輸出非空且含中文 |
+| T-AUD-121 | U | `asr_engine = "qwen3"` 且 `sample_rate = 48000` | `config.load()` 回 `ERR-CFG-007 audio.sample_rate`、`mind-audio` 結束碼 4，不是 traceback；直接建構引擎也拒絕非 16 kHz |
+| T-AUD-122 | U | 餵 3 s 音訊給 `max_utterance_s = 1` 的離線引擎（假 recognizer） | 只解最後 1 s（16 000 樣本）；stderr 出現 `dropped`，不是靜默截斷 |
 | T-AUD-38 | U | `stream("you › 我")` → `stream("you › 我们")` → `stream("you › 我们去")` → `end()` | 輸出恰好 `you › 我们去\n`；只有新增的字被寫出 |
 | T-AUD-39 | U | 同一段文字連續 `stream()` 兩次 | 第二次寫零個字；輸出與第一次相同 |
 | T-AUD-40 | U | `stream("you › VIST")` → `stream("you › LIST")` → `stream("you › LIST THREE")` → `end()` | 已印出的 `VIST` 保留、不重印；後續從新字串接上，輸出 `you › VIST THREE\n` |

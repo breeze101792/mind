@@ -38,6 +38,10 @@ PLAYER_ALSA = "alsa"
 PLAYER_MINIAUDIO = "miniaudio"
 PLAYER_CHOICES = (PLAYER_AUTO, PLAYER_MINIAUDIO, PLAYER_ALSA)
 PLATFORM_PLAYER = PLAYER_MINIAUDIO if sys.platform == "darwin" else PLAYER_ALSA
+# Qwen3-ASR's front end is fixed at 16 kHz; another rate would silently decode
+# worse, so it is a configuration error.
+QWEN3_ENGINE = "qwen3"
+QWEN3_SAMPLE_RATE = 16000
 
 TOP_KEYS = {"schema_version", "daemon", "llm", "context", "narration", "permissions", "tools", "memory", "subagent", "mcp", "audio", "voice", "reports"}
 SECTION_KEYS: dict[str, set[str]] = {
@@ -92,6 +96,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "aec_delay_ms",
         "tts_threads",
         "asr_threads",
+        "asr_max_utterance_s",
         "voice_max_tokens",
         "tts_speaker",
         "tts_speed",
@@ -262,6 +267,7 @@ class AudioConfig:
     aec_delay_ms: int = 0
     tts_threads: int = 8
     asr_threads: int = 4
+    asr_max_utterance_s: int = 30
     voice_max_tokens: int = 0
     tts_speaker: int = 14
     tts_speed: float = 1.0
@@ -656,6 +662,9 @@ def load(path: Path | None = None) -> Config:
         aec_delay_ms=_int(calibration.get("delay_ms", audio.get("aec_delay_ms", 0)), "audio.aec_delay_ms"),
         tts_threads=_int(audio.get("tts_threads", 8), "audio.tts_threads"),
         asr_threads=_int(audio.get("asr_threads", 4), "audio.asr_threads"),
+        asr_max_utterance_s=_int(
+            audio.get("asr_max_utterance_s", 30), "audio.asr_max_utterance_s"
+        ),
         voice_max_tokens=_int(audio.get("voice_max_tokens", 0), "audio.voice_max_tokens"),
         tts_speaker=_int(audio.get("tts_speaker", 14), "audio.tts_speaker"),
         tts_speed=float(audio.get("tts_speed", 1.0)),
@@ -699,6 +708,12 @@ def load(path: Path | None = None) -> Config:
         "ERR-CFG-004",
         "audio.speech_queue_max",
         "expected >= 1",
+    )
+    _require(
+        not (audio_cfg.asr_engine == QWEN3_ENGINE and audio_cfg.sample_rate != QWEN3_SAMPLE_RATE),
+        "ERR-CFG-007",
+        "audio.sample_rate",
+        f"{QWEN3_ENGINE} needs {QWEN3_SAMPLE_RATE}",
     )
     _require(
         audio_cfg.voice_policy in VOICE_POLICIES,

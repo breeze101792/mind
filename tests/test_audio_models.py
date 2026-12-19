@@ -19,6 +19,15 @@ pytestmark = [pytest.mark.model, pytest.mark.slow]
 ENGLISH = "The build finished and the tests passed."
 CHINESE = "今天天氣很好"
 ESPEAK_WAV = Path("/tmp/opencode/mind-espeak.wav")
+QWEN3_DIR = Path(__file__).resolve().parents[1] / ".mind/models/qwen3-asr-0.6B-int8"
+QWEN3_WAV = QWEN3_DIR / "test_wavs/fast1.wav"
+QWEN3_PARTS = (
+    "conv_frontend.onnx",
+    "encoder.int8.onnx",
+    "decoder.int8.onnx",
+    "tokenizer/vocab.json",
+    "tokenizer/merges.txt",
+)
 
 
 def _ready(cfg) -> bool:
@@ -143,6 +152,19 @@ def test_silence_produces_no_utterance(audio_cfg):
     )
     emitted = [pipeline.feed(frame) for frame in frames([0.0] * audio_cfg.audio.sample_rate, vad.frame_samples)]
     assert all(item is None for item in emitted)
+
+
+def test_the_offline_engine_decodes_chinese_speech():
+    if not all((QWEN3_DIR / part).exists() for part in QWEN3_PARTS) or not QWEN3_WAV.exists():
+        pytest.skip("the Qwen3-ASR model is not downloaded")
+    from mind.audio.asr_qwen3 import REQUIRED_SAMPLE_RATE, Qwen3ASR
+
+    asr = Qwen3ASR(QWEN3_DIR, sample_rate=REQUIRED_SAMPLE_RATE, threads=4)
+    asr.start()
+    asr.accept(read_wav(QWEN3_WAV))
+    text = asr.finish().text
+    assert text
+    assert _has_cjk(text), text
 
 
 def _which(name: str) -> bool:

@@ -102,6 +102,9 @@
 | — | `research/tts-gpu-2026.md` | GPU TTS 替代 Kokoro：授權、VRAM、RTF、盲測排名、CUDA wheel | draft |
 | — | `research/agent-memory-provenance.md` | Letta／Mem0／Zep／LangMem／OpenAI 的記憶來源、原文、檢索、失效與自我輸出污染 | draft |
 | — | `research/emotion-aware-asr-cpu-2026.md` | ≤3B 情緒感知 ASR 的參數量、標籤集、CPU 成本、授權與中文證據 | draft |
+| — | `research/asr-options-2026-12.md` | 2026-12 本地中英串流 ASR 選項：X-ASR、CPU RTF、定稿預算、音訊 LLM、語意端點 | draft |
+| — | `research/qwen-asr-2026.md` | Qwen3-ASR 的四條路徑：託管即時、0.6B／1.7B 開放權重、Omni、端點能力 | draft |
+| — | `research/hosted-asr-zh-en-2026.md` | 託管中英 STT 的延遲、價格、資料保留與 code-switch 支援 | draft |
 
 未建立：`ui/`（唯一介面是純文字 CLI，其契約在 `contracts/cli.md`；無視覺設計需求）、`security/`（併入 `architecture/modules/tool-gateway.md` 與 `toolshell.md` 的路徑與權限章節）、`reference/`（尚無程式碼）、`hardware/`（跑既有工作站，無自製板卡）。
 

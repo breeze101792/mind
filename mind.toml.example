@@ -88,7 +88,7 @@ allowed_commands = ["fs_list", "fs_read", "fs_find", "grep"]
 [audio]
 enabled = false                   # P2; needs the models below and a microphone
 player = "auto"                   # auto | miniaudio | alsa; auto = miniaudio on macOS, alsa on Linux
-asr_model_dir = ".mind/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+asr_model_dir = ".mind/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"  # must match asr_engine
 tts_model_dir = ".mind/models/kokoro-multi-lang-v1_0"
 sample_rate = 16000
 frame_ms = 32
@@ -100,12 +100,13 @@ tail_pad_ms = 600
 aec = true
 tts_threads = 8
 asr_threads = 4
+asr_max_utterance_s = 30         # offline engine only: cap on one utterance; the oldest audio is dropped
 voice_max_tokens = 0
 tts_speaker = 14
 tts_speed = 1.0
 tts_silence_scale = 1.0
 tts_engine = "edge"
-asr_engine = "sherpa"
+asr_engine = "sherpa"             # sherpa (streaming, partials) | qwen3 (offline, no partials)
 edge_voice = "en-US-GuyNeural"
 edge_voice_zh = "zh-CN-YunxiNeural"
 edge_rate = "+20%"

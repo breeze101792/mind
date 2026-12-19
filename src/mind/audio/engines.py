@@ -92,6 +92,17 @@ def _sherpa(cfg: Config) -> ASREngine:
     )
 
 
+def _qwen3(cfg: Config) -> ASREngine:
+    from .asr_qwen3 import Qwen3ASR
+
+    return Qwen3ASR(
+        Path(cfg.audio.asr_model_dir),
+        sample_rate=cfg.audio.sample_rate,
+        threads=cfg.audio.asr_threads,
+        max_utterance_s=cfg.audio.asr_max_utterance_s,
+    )
+
+
 def _gpt_sovits(cfg: Config) -> TTSEngine:
     from .tts_gpt_sovits import GptSovitsTTS
 
@@ -122,3 +133,4 @@ register_tts("kokoro", _kokoro)
 register_tts("edge", _edge)
 register_tts("gpt_sovits", _gpt_sovits)
 register_asr("sherpa", _sherpa)
+register_asr("qwen3", _qwen3)

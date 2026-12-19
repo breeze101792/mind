@@ -72,6 +72,7 @@ AEC、VAD、ASR、TTS 都是 CPU 密集且需要穩定音框節奏的工作。�
 | AEC | WebRTC AEC3（`pywebrtc-audio`） | 有 Linux x86_64 與 macOS arm64 wheel（後者 2026-12-02 在本機建構並處理過音框）、釋放 GIL、100 ms 音框 622 µs |
 | VAD | 能量式（`audio/vad.py`）；Silero 為後續升級 | 目前只判斷「開始」；Silero 需 onnxruntime 與模型 |
 | 串流 ASR | sherpa-onnx streaming Zipformer（單趟，partials＋定稿） | 唯一在 CPU 可用成本下提供 partials |
+| 離線 ASR | Qwen3-ASR 0.6B／1.7B（`asr_engine = "qwen3"`，sherpa-onnx 離線路徑） | 整句一次解碼，準確度用來對照；沒有 partials，不適合當即時路徑 |
 | TTS | Kokoro-82M／Edge／GPT-SoVITS，經 registry 抽換 | Apache-2.0、CPU RTF < 1；Edge 免註冊 |
 
 「定稿 ASR 用 SenseVoice 第二趟」是原始設計，**未實作且不再是必要條件**：端點改由「辨識文字停止變動」判定後，單趟 Zipformer 已能給出完整句子。要重新引入第二趟時，必須先證明它在同一台機器上的定稿延遲低於 400 ms，否則會直接吃掉端到端預算。
@@ -729,11 +730,48 @@ asr = create_asr(cfg)     # cfg.audio.asr_engine
 | 設定 | 預設 | 說明 |
 | --- | --- | --- |
 | `[audio] tts_engine` | `kokoro` | 合成引擎 |
-| `[audio] asr_engine` | `sherpa` | 辨識引擎 |
+| `[audio] asr_engine` | `sherpa` | 辨識引擎（`sherpa` 串流／`qwen3` 離線） |
 
 新增引擎 = 一個 adapter 模組 + 一行 `register_tts(...)`／`register_asr(...)`。要試新模型時，兩者可以並存：設定換過去、不滿意就換回來，核心與回合流程完全不動。
 
 介面（協定）在 `engines.py`：TTS 需要 `synthesize(text, speaker, speed)`，ASR 需要 `start/accept/partial/is_endpoint/finish/reset`。新增引擎若形狀不符，就是介面需要調整的訊號，不要改呼叫端。
+
+
+## 離線引擎：Qwen3-ASR（`asr_engine = "qwen3"`）
+
+`audio/asr_qwen3.py` 用 sherpa-onnx 2.0.1 的 `from_qwen3_asr()` 包住一個離線模型；`asr_model_dir` 指向該匯出（`conv_frontend.onnx`、`encoder*.onnx`、`decoder*.onnx`、`tokenizer/`）。
+
+- **沒有 partials**：`partial()` 永遠回空字串，`is_endpoint()` 永遠 false。端點因此只剩靜音條件（`end_silence_ms`），「辨識文字停止變動」那一半形同不存在。
+- **插話確認延後**：REQ-VOICE-018 要的「已辨識文字」只在定稿時出現，所以暫停後的確認落在整句解完，不是 burst 當下。
+- **解碼阻塞擷取**：`finish()` 一次解完整句，期間不讀麥克風音框。0.6B int8 約 1.0 GB、1.7B int8 約 2.4 GB；執行緒數沿用 `asr_threads`，單句上限 `asr_max_utterance_s`（預設 30 s，超過丟最舊的音，每次丟棄都會在 stderr 印出一行毫秒數）。
+- **權重來源**：Qwen3-ASR 是 Apache-2.0，但 sherpa-onnx 匯出沒有官方釋出；現有鏡像（`csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`）轉自第三方 ModelScope 匯出，出貨前必須自行重新匯出並驗證。
+- 用途：離線轉錄與「第二趟定稿」的評估；不是即時路徑的替換。
+
+實測（2026-12-19，8 核 Zen 3、4 執行緒、sherpa-onnx 2.0.1 CPU wheel；單次量測，同條件重跑約 ±30%；CER 以字元為單位，去標點與空白）：
+
+| 音檔 | 長度 | sherpa 串流 | qwen3 0.6B int8 |
+| --- | --- | --- | --- |
+| `fast1.wav`（中文） | 11.4 s | 470 ms、CER 0.26 | 3700 ms、CER 0.17 |
+| `raokouling.wav`（中文繞口令） | 20.8 s | 875 ms、CER 0.19 | 5900 ms、CER 0.14 |
+| 中英混說（Edge 合成） | 4.8 s | 200 ms、CER 0.14（`TEXAS的`） | 980 ms、CER **0.00** |
+
+RTF：qwen3 0.20–0.33（4 執行緒，短句偏高）、0.20（8 執行緒，4.8 s 句）、0.33（16 執行緒，超訂閱反而更慢）。3 s 語句在 8 執行緒約 0.6 s，超出 150–400 ms 的定稿預算。
+
+解碼在擷取執行緒上，代價不只是「這段時間不讀麥克風」：`FrameBridge` 佇列只有 4 × 32 ms（`capture.py:24`），所以解碼結束後接著說的話，開頭會整段落在佇列之外；插話暫停中的答案也會多等一個解碼時間（4 執行緒下 3 s 語句約 1 s）。要放進即時路徑，必須把解碼移到 worker thread 並改寫 `finish()` 的同步契約——那是設計問題，不是這個 adapter 能順手解決的。
+
+模型不在 `setup.sh` 的預設下載裡（1.0 GB，只有要用這個引擎才需要）：
+
+```bash
+D=.mind/models/qwen3-asr-0.6B-int8
+B=https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main
+mkdir -p "$D/tokenizer"
+for f in conv_frontend.onnx encoder.int8.onnx decoder.int8.onnx; do
+  curl -fL -o "$D/$f" "$B/$f"
+done
+for f in vocab.json merges.txt tokenizer_config.json; do
+  curl -fL -o "$D/tokenizer/$f" "$B/tokenizer/$f"
+done
+```
 
 
 ## 第二個引擎：GPT-SoVITS（`tts_engine = "gpt_sovits"`）

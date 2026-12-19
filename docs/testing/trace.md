@@ -188,6 +188,7 @@
 | T-AUD-08 | MOD-0011「使用者的狀態提示」 |
 | T-AUD-09 | MOD-0011「開麥時間怎麼算」 |
 | T-AUD-38～45 | MOD-0011「顯示層」 |
+| T-AUD-119～122 | MOD-0011「離線引擎：Qwen3-ASR」、`audio/asr_qwen3.py` |
 | T-AUD-10 | MOD-0011「開麥時間怎麼算」的實測前提 |
 | T-SYS-09、T-SYS-10 | ADR-0010、`contracts/cli.md` §5 |
 

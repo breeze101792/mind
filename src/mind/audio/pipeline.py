@@ -7,8 +7,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .asr import StreamingASR
 from .display import terminal
+from .engines import ASREngine
 from .vad import EnergyVad, VadEvent
 
 
@@ -25,7 +25,7 @@ class VoicePipeline:
         self,
         *,
         vad: EnergyVad,
-        asr: StreamingASR,
+        asr: ASREngine,
         on_partial: Callable[[str], None] | None = None,
         on_speech_start: Callable[[], None] | None = None,
         trigger: str = "continuous",

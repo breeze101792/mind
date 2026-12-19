@@ -59,6 +59,68 @@ def test_both_default_engines_are_registered():
     assert "sherpa" in engines.ASR_FACTORIES
 
 
+def test_the_offline_engine_is_registered():
+    assert "qwen3" in engines.ASR_FACTORIES
+
+
+def test_the_offline_engine_names_the_file_it_cannot_find(tmp_path):
+    from mind.audio.asr import ModelMissing
+    from mind.audio.asr_qwen3 import Qwen3ASR
+
+    with pytest.raises(ModelMissing) as exc:
+        Qwen3ASR(tmp_path)
+    assert "conv_frontend" in str(exc.value)
+
+
+def test_the_offline_engine_rejects_another_sample_rate(tmp_path):
+    from mind.audio.asr_qwen3 import Qwen3ASR
+
+    with pytest.raises(ValueError) as exc:
+        Qwen3ASR(tmp_path, sample_rate=48000)
+    assert "16000" in str(exc.value)
+
+
+def test_the_offline_engine_caps_one_utterance_and_says_so(tmp_path, monkeypatch, capsys):
+    import sherpa_onnx
+
+    from mind.audio.asr_qwen3 import Qwen3ASR
+
+    for name in ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx"):
+        (tmp_path / name).write_bytes(b"")
+    (tmp_path / "tokenizer").mkdir()
+    for name in ("vocab.json", "merges.txt"):
+        (tmp_path / "tokenizer" / name).write_bytes(b"")
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.samples: list[float] = []
+            self.result = type("Result", (), {"text": ""})()
+
+        def accept_waveform(self, rate: int, samples: list[float]) -> None:
+            self.samples = samples
+
+    stream = _FakeStream()
+
+    class _FakeRecognizer:
+        def create_stream(self) -> _FakeStream:
+            return stream
+
+        def decode_stream(self, one: _FakeStream) -> None:
+            pass
+
+    monkeypatch.setattr(
+        sherpa_onnx.OfflineRecognizer,
+        "from_qwen3_asr",
+        lambda *args, **kwargs: _FakeRecognizer(),
+    )
+    asr = Qwen3ASR(tmp_path, max_utterance_s=1)
+    asr.start()
+    asr.accept([0.0] * 16000 * 3)
+    assert asr.finish().text == ""
+    assert len(stream.samples) == 16000, "the oldest audio goes, not the newest"
+    assert "dropped" in capsys.readouterr().err
+
+
 def test_a_new_asr_engine_needs_no_core_change(cfg):
     engines.register_asr("fake", lambda _cfg: _FakeASR())
     chosen = replace(cfg, audio=replace(cfg.audio, asr_engine="fake"))

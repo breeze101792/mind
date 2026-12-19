@@ -239,7 +239,8 @@ speech_queue_max = 8
 trigger = "continuous"           # continuous | ptt
 voice_policy = "zh"              # zh | auto_turn（ADR-0020）
 tts_engine = "edge"              # edge | kokoro | gpt_sovits
-asr_engine = "sherpa"
+asr_engine = "sherpa"            # sherpa | qwen3
+asr_max_utterance_s = 30         # offline engine only
 tts_timeout_ms = 15000
 
 # `mind.toml.example` 必須同步此區塊：未知鍵視為錯誤，缺區塊則用預設值。
