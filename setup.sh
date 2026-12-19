@@ -12,9 +12,11 @@ HOST="$(hostname | tr -d '\n' | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-'
 export UV_PROJECT_ENVIRONMENT=".venv_$HOST"
 
 WITH_GPT=0
+WITH_QWEN3=0
 for arg in "$@"; do
   case "$arg" in
     --with-gpt-sovits) WITH_GPT=1 ;;
+    --with-qwen3-tts) WITH_QWEN3=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -100,6 +102,37 @@ if [ "$WITH_GPT" = "1" ]; then
     rm -f "$archive"
   fi
   echo "✓ GPT-SoVITS (start it with [audio] gpt_sovits_autostart = true)"
+fi
+
+if [ "$WITH_QWEN3" = "1" ]; then
+  echo "== Qwen3-TTS (optional engine, speech.cpp + ggml/Vulkan)"
+  # No system install (ADR-0010): the release unpacks into ~/.local/share and
+  # links ~/.local/bin/speech. --no-modify-path leaves the user's shell alone;
+  # mind.toml names the binary by absolute path.
+  SPEECH="${MIND_SPEECH_BIN:-$HOME/.local/bin/speech}"
+  if [ ! -x "$SPEECH" ]; then
+    curl -fsSL https://raw.githubusercontent.com/nyosegawa/speech.cpp/main/install.sh \
+      | sh -s -- --no-modify-path
+  fi
+  if [ ! -x "$SPEECH" ]; then
+    echo "speech.cpp did not install; set MIND_SPEECH_BIN to its executable" >&2
+    exit 1
+  fi
+  # speech.cpp needs a Vulkan loader and the GPU vendor's ICD on Linux. The
+  # macOS release is a Metal build with no such dependency. Installing system
+  # packages is the user's call; say what is missing rather than failing deep
+  # in ggml.
+  if [ "$(uname -s)" = "Linux" ] && [ ! -d /usr/share/vulkan/icd.d ] && [ ! -d /etc/vulkan/icd.d ]; then
+    echo "  no Vulkan ICD found: install vulkan-icd-loader and the NVIDIA driver" >&2
+    echo "  (Arch: vulkan-icd-loader nvidia-utils), then run setup.sh again" >&2
+    exit 1
+  fi
+  # The model lives under .mind/ with every other weight, not in ~/.cache.
+  QWEN3_MODELS="$MODELS/speech-cpp"
+  mkdir -p "$QWEN3_MODELS"
+  SPEECH_MODEL_DIR="$QWEN3_MODELS" "$SPEECH" pull qwen3-tts-1.7b >/dev/null
+  echo "✓ Qwen3-TTS-1.7B ($(du -sh "$QWEN3_MODELS" | cut -f1) in $QWEN3_MODELS)"
+  echo "  start it with [audio] tts_engine = \"qwen3_tts\" and qwen3_tts_autostart = true"
 fi
 
 if [ ! -f "$ROOT/mind.toml" ]; then

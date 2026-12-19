@@ -408,6 +408,34 @@ def _supervise(cfg) -> Supervisor:
                 startup_timeout_s=300,
             )
         )
+    if cfg.audio.tts_engine == "qwen3_tts" and cfg.audio.qwen3_tts_autostart:
+        port = urlparse(cfg.audio.qwen3_tts_url).port or QWEN3_TTS_PORT_DEFAULT
+        # `speech.cpp` keeps its models in its own cache folder unless told
+        # otherwise; the project keeps them under .mind/ with everything else.
+        env = (
+            {"SPEECH_MODEL_DIR": cfg.audio.qwen3_tts_model_dir}
+            if cfg.audio.qwen3_tts_model_dir
+            else {}
+        )
+        supervisor.manage(
+            ManagedEngine(
+                name="qwen3_tts",
+                command=[
+                    cfg.audio.qwen3_tts_binary,
+                    "serve",
+                    cfg.audio.qwen3_tts_model,
+                    "--device",
+                    cfg.audio.qwen3_tts_device,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                ],
+                env=env,
+                health_url=cfg.audio.qwen3_tts_url,
+                startup_timeout_s=QWEN3_TTS_STARTUP_TIMEOUT_S,
+            )
+        )
     return supervisor
 
 
@@ -965,6 +993,10 @@ CHUNK_QUEUE_DEPTH = 2
 DEFAULT_LANGUAGE = "zh"
 VOICE_POLICY_ZH = "zh"
 VOICE_POLICY_AUTO = "auto_turn"
+# Qwen3-TTS runs behind speech.cpp: the port `qwen3_tts_url` omits, and how long
+# a cold ggml model may take to answer.
+QWEN3_TTS_PORT_DEFAULT = 8080
+QWEN3_TTS_STARTUP_TIMEOUT_S = 120.0
 WATCHDOG_TICK_S = 0.05
 DRAIN_TIMEOUT_S = 90.0
 DRAIN_POLL_S = 0.1

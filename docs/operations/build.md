@@ -28,6 +28,7 @@
 | Shell | bash 4+ | **bash 3.2**（系統內建）；`start.sh`／`scripts/*.sh` 必須在 3.2 下可跑 |
 | 麥克風權限 | 無 | 第一次收音會跳 TCC；必須在終端機（或啟動它的 App）允許「麥克風」 |
 | GPT-SoVITS | `./setup.sh --with-gpt-sovits`（CUDA） | **不支援安裝**；`./setup.sh` 直接拒絕並說明（ADR-0023）。引擎本身仍可指向另一台機器的 `gpt_sovits_url` |
+| Qwen3-TTS | `./setup.sh --with-qwen3-tts`（speech.cpp，Vulkan 預建包） | `./setup.sh --with-qwen3-tts`（Metal 預建包；安裝路徑相同，實機未驗）。需要 `~/.local/bin/speech` 與 2.29 GB 權重（ADR-0024） |
 
 `miniaudio` 的 wheel 有 macOS arm64／x86_64 與 manylinux x86_64／aarch64，不需要 `libportaudio`；Linux 也**不需要**新增系統函式庫。
 
@@ -71,6 +72,7 @@ mind/
 
 ```bash
 ./setup.sh                       # 第一次：uv sync、兩個模型、mind.toml（可重跑）
+./setup.sh --with-qwen3-tts      # 加上本機 Qwen3-TTS 引擎（speech.cpp + 2.29 GB 權重）
 ./start.sh daemon                # 前景跑 daemon（唯一模式），終端 A
 ./start.sh chat                  # 另一個終端跑 CLI
 ./start.sh voice --debug         # 語音 session（等同 mind-audio session）

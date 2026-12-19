@@ -8,6 +8,8 @@ come up. The caller only sees a running engine.
 
 from __future__ import annotations
 
+import os
+import select
 import socket
 import subprocess
 import time
@@ -39,6 +41,7 @@ class ManagedEngine:
     startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S
     _process: subprocess.Popen[str] | None = field(default=None, init=False, repr=False)
     _output: deque[str] = field(default_factory=lambda: deque(maxlen=200), init=False, repr=False)
+    _pending: str = field(default="", init=False, repr=False)
 
     @property
     def running(self) -> bool:
@@ -79,17 +82,32 @@ class ManagedEngine:
         raise EngineStartupError(self.name, f"no answer on {self.health_url}", list(self._output))
 
     def _drain_output(self) -> None:
-        if self._process is None or self._process.stdout is None:
+        """Take what the process has written, never block waiting for more.
+
+        A blocking `readline()` here hangs the startup of any engine that goes
+        quiet while it loads its model, which is every engine whose output is
+        only a banner and then nothing until the weights are ready.
+        """
+        process = self._process
+        if process is None or process.stdout is None:
             return
-        while True:
-            line = self._process.stdout.readline()
-            if not line:
+        fd = process.stdout.fileno()
+        while select.select([fd], [], [], 0)[0]:
+            chunk = os.read(fd, 4096)
+            if not chunk:
                 return
-            self._output.append(line.rstrip())
+            self._pending += chunk.decode("utf-8", "replace")
+            lines = self._pending.split("\n")
+            self._pending = lines.pop()
+            for line in lines:
+                self._output.append(line.rstrip())
 
     def output(self) -> list[str]:
         self._drain_output()
-        return list(self._output)
+        lines = list(self._output)
+        if self._pending:
+            lines.append(self._pending.rstrip())
+        return lines
 
     def stop(self) -> None:
         process = self._process

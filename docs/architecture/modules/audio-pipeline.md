@@ -805,6 +805,52 @@ gpt_sovits_streaming = 0                          # 0 品質最好，3 最快
 **未驗證**：模型實際音質與延遲，因為權重不在這台機器上。這是唯一需要你跑一次才知道的部分。
 
 
+## 引擎：Qwen3-TTS（`tts_engine = "qwen3_tts"`）
+
+本機跑 Qwen3-TTS，經 `speech.cpp`（MIT，v0.20.0）的 ggml/Vulkan 執行時，用 OpenAI `/v1/audio/speech` 子集對外。權重與執行時都不進本專案的行程。
+
+**一次性設定**（不在 repo 內）：
+
+```bash
+./setup.sh --with-qwen3-tts        # 安裝執行時與權重，等於下面三行
+curl -fsSL https://raw.githubusercontent.com/nyosegawa/speech.cpp/main/install.sh | sh -s -- --no-modify-path
+speech devices                            # 找到要用的 GPU，例如 Vulkan1
+SPEECH_MODEL_DIR=$PWD/.mind/models/speech-cpp speech pull qwen3-tts-1.7b
+```
+
+**設定**（`mind.toml`）：
+
+```toml
+[audio]
+tts_engine = "qwen3_tts"
+qwen3_tts_url = "http://127.0.0.1:8080"
+qwen3_tts_voice = "ryan"          # 英文
+qwen3_tts_voice_zh = "dylan"      # 中文
+qwen3_tts_max_seconds = 30.0
+qwen3_tts_model_dir = "/abs/path/to/.mind/models/speech-cpp"   # 空 = speech.cpp 自己的快取
+```
+
+`qwen3_tts_autostart = true` 時，`mind-audio session` 會自己用 `qwen3_tts_binary` 拉起 `speech serve`（`audio/app.py` 的 `_supervise`），等埠開啟才繼續。
+
+**實測**（2026-12-19，RTX 2070 8 GB，Vulkan，Q8_0，20 句中文／英文／中英混說）：
+
+| | 0.6B | 1.7B |
+| --- | --- | --- |
+| 首塊 | 26–29 ms | 40–43 ms |
+| 前導靜音 | **383–839 ms** | **81–96 ms** |
+| 尾端靜音 | 224–677 ms | 13–84 ms |
+| RTF | 0.19 | 0.24 |
+| 顯存 | 1.33 GB | 約 2.4 GB |
+
+- **只用 1.7B**：0.6B 的前導靜音 0.4–0.8 s 直接吃掉 REQ-VOICE-001 的預算，換不到任何東西。
+- `padding_ms = (200, 150)` 由上面的量測決定（前導必須大於 96 ms，尾端大於 84 ms），修剪走 ADR-0021 的同一條路。
+- **沒有 `speed`**：Qwen3-TTS 不提供這個選項，而 speech.cpp 對模型沒有的成員是拒絕而不是忽略，所以 adapter 收下 `tts_speed` 但不送出。`tts_speed` 對這個引擎無效。
+- **`max_seconds` 是必要護欄**：二十次取樣中出現一次跑飛（2 s 的句子合成 12.5 s），同句換 seed 重跑全部正常。
+- **句內中英混說沒有改善**：`language` 是每請求一個標記，混說句仍以單一語言音系念完。以 Qwen3-ASR 回聽，混說句的可懂度與 Edge 中文聲音同級、部分句子更差（`model`→`mode`、`commit`→`Call Me It`）。所以 `voice_policy` 仍然決定整回合用哪個音色：`zh` 全部用 `qwen3_tts_voice_zh`，`auto_turn` 依回合決定。純英文回合用 `ryan` 是母語音色，這是相對 Edge 的實際收益。
+
+**已知風險**：`speech.cpp` 目前只有 Vulkan 預編譯包（CUDA 建置存在但未驗證）；模型檔是社群量化（`sakasegawa/...-GGUF`，Apache-2.0，未重新訓練，官方有逐層張量比對）。若哪天要用 CUDA 或 Python 路徑，那是另一條決策（ADR-0024 的否決理由）。
+
+
 ## 引擎 A/B（`mind-audio compare`）
 
 ```bash

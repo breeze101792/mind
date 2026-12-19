@@ -396,6 +396,11 @@
 | T-AUD-109 | U | `barge_in = door`；某個音框的原始能量 0.3（遠高於舊門檻），AEC 殘餘只有 1% | 不計入 `burst_ms`、不餵辨識；判定只看殘餘 |
 | T-AUD-110 | U | `barge_in = door` 但消音器不可用（`ERR-AUD-007`） | 本 session 降級 `half-duplex`；不得改用原始音框判定 |
 | T-AUD-111 | U | 佇列裡還有一個 20 ms 切片時呼叫 `close(drain=True)` | 先把那一片播完才停；耗時不超過 `lag_ms + margin`；`drain=False` 直接停 |
+| T-AUD-123 | U | 假 speech.cpp 回 200，記下收到的 JSON | 帶 `input`／`voice`／`language`／`response_format=pcm`；**不得**帶 `speed` |
+| T-AUD-124 | U | 同一段文字分別以 `language=zh`、`en`、`None` 請求 | 依序送 `voice_zh`、`voice`、`voice`；`language` 依序 `zh`、`en`、`auto` |
+| T-AUD-125 | U | 假 speech.cpp 把 PCM 以 3 位元組、8193 位元組切成三段寫出 | 樣本數與內容完整；跨寫入的奇數位元組不得遺失半個樣本 |
+| T-AUD-126 | U | 假 speech.cpp 回 400 與錯誤 JSON | `RuntimeError`，訊息含狀態碼；不得當成空白音檔播出 |
+| T-AUD-127 | U | 建立 `qwen3_tts` adapter | `stream_rate == 24000`、`padding_ms == (200, 150)`；`tts_speed` 不影響請求 |
 | T-AUD-112 | U | 假裝置的 callback 不再拉樣本，但 `running` 仍為真 | `write` 在 `STALL_TIMEOUT_S` 內返回；`error` 被設起來 → `ERR-AUD-003` 路徑，不是無限阻塞 |
 | T-AUD-113 | U | 播放中插話成立 | 取走的播放器 `abort()` 一次、`close(drain=False)` 一次；不得留下仍在拉靜音的裝置 |
 | T-AUD-114 | U | 收音端 60 個 period 沒有消費者 | 佇列長度 ≤ 4；`dropped` 等於丟掉的數量，不是靜默堆積 |

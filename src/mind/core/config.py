@@ -113,6 +113,15 @@ SECTION_KEYS: dict[str, set[str]] = {
         "gpt_sovits_repo",
         "gpt_sovits_python",
         "gpt_sovits_config",
+        "qwen3_tts_url",
+        "qwen3_tts_voice",
+        "qwen3_tts_voice_zh",
+        "qwen3_tts_max_seconds",
+        "qwen3_tts_autostart",
+        "qwen3_tts_binary",
+        "qwen3_tts_model",
+        "qwen3_tts_device",
+        "qwen3_tts_model_dir",
         "edge_voice",
         "edge_voice_zh",
         "edge_rate",
@@ -284,6 +293,15 @@ class AudioConfig:
     gpt_sovits_repo: str = ""
     gpt_sovits_python: str = "python3"
     gpt_sovits_config: str = ""
+    qwen3_tts_url: str = "http://127.0.0.1:8080"
+    qwen3_tts_voice: str = "ryan"
+    qwen3_tts_voice_zh: str = "dylan"
+    qwen3_tts_max_seconds: float = 30.0
+    qwen3_tts_autostart: bool = False
+    qwen3_tts_binary: str = "speech"
+    qwen3_tts_model: str = "qwen3-tts-1.7b"
+    qwen3_tts_device: str = "auto"
+    qwen3_tts_model_dir: str = ""
     edge_voice: str = "en-US-GuyNeural"
     edge_voice_zh: str = "zh-CN-YunxiNeural"
     edge_rate: str = "+20%"
@@ -681,6 +699,15 @@ def load(path: Path | None = None) -> Config:
         gpt_sovits_repo=str(audio.get("gpt_sovits_repo", "")),
         gpt_sovits_python=str(audio.get("gpt_sovits_python", "python3")),
         gpt_sovits_config=str(audio.get("gpt_sovits_config", "")),
+        qwen3_tts_url=str(audio.get("qwen3_tts_url", "http://127.0.0.1:8080")),
+        qwen3_tts_voice=str(audio.get("qwen3_tts_voice", "ryan")),
+        qwen3_tts_voice_zh=str(audio.get("qwen3_tts_voice_zh", "dylan")),
+        qwen3_tts_max_seconds=float(audio.get("qwen3_tts_max_seconds", 30.0)),
+        qwen3_tts_autostart=bool(audio.get("qwen3_tts_autostart", False)),
+        qwen3_tts_binary=str(audio.get("qwen3_tts_binary", "speech")),
+        qwen3_tts_model=str(audio.get("qwen3_tts_model", "qwen3-tts-1.7b")),
+        qwen3_tts_device=str(audio.get("qwen3_tts_device", "auto")),
+        qwen3_tts_model_dir=str(audio.get("qwen3_tts_model_dir", "")),
         edge_voice=str(audio.get("edge_voice", "en-US-GuyNeural")),
         edge_voice_zh=str(audio.get("edge_voice_zh", "zh-CN-YunxiNeural")),
         edge_rate=str(audio.get("edge_rate", "+20%")),
@@ -739,6 +766,24 @@ def load(path: Path | None = None) -> Config:
         "ERR-CFG-004",
         "audio.edge_pad_tail_ms",
         "expected >= 0",
+    )
+    _require(
+        bool(audio_cfg.qwen3_tts_url.strip()),
+        "ERR-CFG-004",
+        "audio.qwen3_tts_url",
+        "expected a URL",
+    )
+    _require(
+        audio_cfg.qwen3_tts_max_seconds > 0,
+        "ERR-CFG-004",
+        "audio.qwen3_tts_max_seconds",
+        "expected > 0",
+    )
+    _require(
+        not (audio_cfg.qwen3_tts_autostart and not audio_cfg.qwen3_tts_binary.strip()),
+        "ERR-CFG-004",
+        "audio.qwen3_tts_binary",
+        "qwen3_tts_autostart needs the speech.cpp executable",
     )
 
     reports_cfg = ReportConfig(

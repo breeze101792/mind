@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import socket
 import sys
 import time
 
@@ -51,3 +52,38 @@ def test_missing_binary_is_reported_not_hidden():
     engine = ManagedEngine(name="missing", command=["/nonexistent/binary"], startup_timeout_s=1)
     with pytest.raises((FileNotFoundError, EngineStartupError)):
         engine.start()
+
+
+def test_a_quiet_load_does_not_block_the_health_check():
+    """An engine that prints one banner and then loads for seconds must start.
+
+    A blocking read of its output would hang `start()` until the process wrote
+    again, which is never: `speech serve` and `api_v2.py` both go quiet while
+    the weights load.
+    """
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    script = (
+        "import socket, time\n"
+        "print('banner', flush=True)\n"
+        "time.sleep(0.3)\n"
+        f"listener = socket.socket()\n"
+        f"listener.bind(('127.0.0.1', {port}))\n"
+        "listener.listen(1)\n"
+        "time.sleep(5)\n"
+    )
+    engine = ManagedEngine(
+        name="quiet",
+        command=[sys.executable, "-c", script],
+        health_url=f"http://127.0.0.1:{port}",
+        startup_timeout_s=5,
+    )
+    began = time.monotonic()
+    try:
+        engine.start()
+        assert engine.running
+    finally:
+        engine.stop()
+    assert time.monotonic() - began < 5, "the startup must not wait on the process's silence"

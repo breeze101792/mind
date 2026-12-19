@@ -9,6 +9,7 @@
 
 ```bash
 ./setup.sh                    # 第一次：依賴、兩個語音模型、mind.toml（可重跑，會續傳）
+./setup.sh --with-qwen3-tts   # 選用：本機 Qwen3-TTS 引擎（speech.cpp + 2.29 GB 權重）
 ```
 
 `setup.sh` 只做一次性的準備；之後所有命令都走 `./start.sh`。`start.sh` 第一次執行也會自己建立這臺機器的 venv（`.venv_<host>`）。
@@ -18,6 +19,7 @@
 ```
 .mind/models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20   語音辨識（中英雙語，511 MB）
 .mind/models/kokoro-multi-lang-v1_0                         語音合成
+.mind/models/speech-cpp/                                    選用：Qwen3-TTS 的 GGUF（--with-qwen3-tts）
 ```
 
 ## 兩個終端
@@ -58,6 +60,7 @@ daemon 沒開時，CLI 會以結束碼 3 結束並提示要跑哪一行。**不�
 | `uv run mind-audio listen x.wav` | 辨識並用 VAD 切成一句一句 |
 | `uv run mind-audio compare --out DIR` | 同一批句子用各引擎合成，供盲聽比較 |
 | `uv run mind-audio compare --engines kokoro,edge --out DIR` | 本機 Kokoro 與雲端 Edge 對照 |
+| `uv run mind-audio compare --engines qwen3_tts --out DIR` | 本機 Qwen3-TTS（要先起 `speech serve`，或設 `qwen3_tts_autostart`） |
 
 ### 選項
 
@@ -94,6 +97,75 @@ uv run mind-audio session -h
 
 對話中的指令：`/exit`、`/new`、`/jobs`、`/help`；`Ctrl-C` 取消目前回合。
 
+## 語音引擎
+
+`[audio] tts_engine` 選一個，核心程式不變：
+
+| 值 | 在哪跑 | 用什麼 | 適合 |
+| --- | --- | --- | --- |
+| `edge`（預設） | 雲端，免金鑰 | 微軟朗讀通道的 Azure 神經語音 | 什麼都不用裝；中文表現好，英文帶腔 |
+| `kokoro` | 本機 CPU | `.mind/models/kokoro-multi-lang-v1_0` | 完全離線；每個語言一個引擎，換語言就是換聲音 |
+| `gpt_sovits` | 本機 GPU + HTTP | 你自己 clone 的 GPT-SoVITS | 想複製特定音色 |
+| `qwen3_tts` | 本機 GPU + HTTP | speech.cpp 跑 Qwen3-TTS-1.7B | 一個模型同時有中英母語音色；首音最快 |
+
+### 本機 Qwen3-TTS（`tts_engine = "qwen3_tts"`）
+
+決策與實測見 `docs/architecture/decisions/ADR-0024-local-qwen3-tts.md`；模組細節見 `docs/architecture/modules/audio-pipeline.md`。
+
+**安裝**（一次）：
+
+```bash
+./setup.sh --with-qwen3-tts
+```
+
+它做三件事：把 speech.cpp 預編譯包裝到 `~/.local/share/speech.cpp/`、連到 `~/.local/bin/speech`（不改你的 shell PATH）、把 `qwen3-tts-1.7b` 的 Q8_0 GGUF（2.29 GB）下載到 `.mind/models/speech-cpp/`。Linux 需要 Vulkan：`vulkan-icd-loader` + `nvidia-utils`（或對應廠商的 ICD），缺了會直接報錯而不是在 ggml 裡失敗。
+
+**手動安裝**（想自己控制版本或路徑時）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nyosegawa/speech.cpp/main/install.sh | sh -s -- --no-modify-path
+speech devices                                   # 確認 GPU 名稱，例如 Vulkan1
+SPEECH_MODEL_DIR=$PWD/.mind/models/speech-cpp speech pull qwen3-tts-1.7b
+```
+
+**設定**：
+
+```toml
+[audio]
+tts_engine = "qwen3_tts"
+voice_policy = "auto_turn"          # 純英文回合用 ryan，其餘 dylan
+qwen3_tts_url = "http://127.0.0.1:8080"
+qwen3_tts_voice = "ryan"            # 英文聲音（aiden | ryan）
+qwen3_tts_voice_zh = "dylan"        # 中文聲音（dylan | eric | serena | uncle_fu | vivian）
+qwen3_tts_max_seconds = 30.0
+qwen3_tts_autostart = true          # frontend 自己拉起 speech serve
+qwen3_tts_binary = "/home/<you>/.local/bin/speech"
+qwen3_tts_model = "qwen3-tts-1.7b"
+qwen3_tts_device = "Vulkan1"        # speech devices 印出的名字
+qwen3_tts_model_dir = "/abs/path/to/.mind/models/speech-cpp"
+```
+
+`qwen3_tts_autostart = false` 時要自己開：`speech serve qwen3-tts-1.7b --device Vulkan1`。
+
+**驗證**（不需要麥克風）：
+
+```bash
+uv run mind-audio compare --engines qwen3_tts --out /tmp/ab   # 看檔案與合成時間
+uv run mind-audio say "把 model 換成 v2 再跑一次" --out /tmp/a.wav
+```
+
+**實測**（RTX 2070 8 GB，Vulkan，Q8_0，2026-12-19）：首塊 40–100 ms、前導靜音 81–96 ms、RTF 0.24、約 2.4 GB 顯存。對照 Edge：首塊 500–670 ms、前導 160–350 ms。
+
+**已知限制**：
+
+- **只用 1.7B**。0.6B 的前導靜音 383–839 ms，吃掉延遲預算。
+- **`tts_speed` 無效**：這個模型沒有語速選項，speech.cpp 會拒絕它沒有的成員，所以 adapter 不送。
+- **句內中英混說沒有改善**：`language` 是每請求一個標記。混說句的可懂度與 Edge 中文聲音同級，量測見 ADR-0024。
+- **一次跑飛**：二十次取樣出現一次（2 s 的句子合成 12.5 s）。`qwen3_tts_max_seconds` 是護欄；卡住時該句會被丟棄（REQ-VOICE-023）。
+- **GPU 會一直被佔用**：`autostart` 起的伺服器在 frontend 結束時才關。
+
+**切回 Edge**：`tts_engine = "edge"`，其餘鍵留著無害。
+
 ## 測試
 
 | 指令 | 內容 | 會出聲 |
@@ -111,8 +183,9 @@ uv run mind-audio session -h
 | 設定 | `./mind.toml`（`--config` 或 `$MIND_CONFIG` 可覆寫） |
 | 資料（session、記憶、筆記、索引、log） | `./.mind/` |
 | 校正結果 | `./.mind/calibration.toml`（覆蓋 `[audio]`，刪掉即恢復手寫值） |
-| 語音引擎 | `[audio] tts_engine`（`edge` 預設／`kokoro`／`gpt_sovits`）、`asr_engine`（`sherpa` 預設／`qwen3`） |
-| 語言 | ASR 用中英雙語模型；Edge 依文字自動切 `edge_voice`／`edge_voice_zh` |
+| 語音引擎 | `[audio] tts_engine`（`edge` 預設／`kokoro`／`gpt_sovits`／`qwen3_tts`）、`asr_engine`（`sherpa` 預設／`qwen3`） |
+| 本機 Qwen3-TTS 的執行時 | `~/.local/bin/speech`（speech.cpp，`install.sh --no-modify-path`），模型在 `.mind/models/speech-cpp/` |
+| 語言 | ASR 用中英雙語模型；`voice_policy` 決定 TTS 用哪個音色（見下節） |
 | socket、pid | `$XDG_RUNTIME_DIR/mind-<hash>.sock` |
 
 刪掉 `.mind/` 就等於完全移除；沒有其他殘留。
@@ -150,6 +223,7 @@ uv run mind-audio calibrate --yes
 
 - ASR 是中英雙語模型（511 MB），輸出簡體；低訊噪比時仍會選錯語言。
 - 插話依校正結果決定，這台機器判定為 `half-duplex`，因此**播放時不能插話**。
+- 句內中英混說對每個 TTS 引擎都是未解問題：`voice_policy` 只能決定整個回合用哪個音色（ADR-0020／ADR-0024）。
 - 尚未實作：Silero VAD、`asr.partial` 上報 daemon、ruff／mypy。
 
 ## 開發

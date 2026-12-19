@@ -130,6 +130,20 @@ gpt_sovits_autostart = false       # true: the frontend starts the server itself
 gpt_sovits_repo = ""               # path to the cloned GPT-SoVITS checkout
 gpt_sovits_python = "python3"      # interpreter inside that checkout's venv
 gpt_sovits_config = "GPT_SoVITS/configs/tts_infer.yaml"
+
+# Third engine, off by default: Qwen3-TTS through a speech.cpp server.
+# `speech serve qwen3-tts-1.7b --device Vulkan1`, then tts_engine = "qwen3_tts".
+# This model has no speed option, so tts_speed does not apply to it.
+qwen3_tts_url = "http://127.0.0.1:8080"
+qwen3_tts_voice = "ryan"           # English voice: aiden | ryan
+qwen3_tts_voice_zh = "dylan"       # Chinese voice: dylan | eric | serena | uncle_fu | vivian
+qwen3_tts_max_seconds = 30.0       # cap on one request; a sampled take can run away
+qwen3_tts_autostart = false        # true: the frontend starts speech.cpp itself
+qwen3_tts_binary = "speech"        # the speech.cpp executable
+qwen3_tts_model = "qwen3-tts-1.7b" # 1.7B is the usable one; 0.6B pads 0.4-0.8 s in front
+qwen3_tts_device = "auto"          # a name from `speech devices`, e.g. Vulkan1
+qwen3_tts_model_dir = ""           # where the GGUF files live; empty = speech.cpp's own cache
+                                   #   setup.sh --with-qwen3-tts uses .mind/models/speech-cpp
 aec_delay_ms = 0
 playback_margin_ms = 200        # extra hold before the microphone reopens
 speech_queue_max = 8            # sentences waiting to be spoken; extra ones are dropped, not queued

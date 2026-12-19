@@ -82,6 +82,7 @@
 | ADR-0021 | `architecture/decisions/ADR-0021-trim-provider-padding.md` | 頭尾靜音由 provider 宣告、播放側修剪 | accepted（已實作） |
 | ADR-0022 | `architecture/decisions/ADR-0022-context-compression.md` | 上下文以壓縮為主，丟棄只當安全網；80% 觸發、保留最近 8 組、記憶只新增 | accepted（已實作） |
 | ADR-0023 | `architecture/decisions/ADR-0023-platform-audio-backend.md` | 播放與收音抽成裝置埠；macOS 用 miniaudio、Linux 保留 aplay；ffmpeg 後端否決（實測 2.2 s 超前） | accepted（已實作，實機未驗） |
+| ADR-0024 | `architecture/decisions/ADR-0024-local-qwen3-tts.md` | 本機 Qwen3-TTS（speech.cpp + Vulkan）作為第三個合成引擎 | accepted（已實作） |
 | IF-0001 | `contracts/protocols.md` | 傳輸、MCP 傳輸、LLM 串流、時間單位 | draft |
 | IF-0002 | `contracts/schemas.md` | 事件 schema、設定 schema、事件不變量 | draft |
 | IF-0003 | `contracts/cli.md` | 命令語法、互動指令、結束碼 | draft |
@@ -176,6 +177,7 @@
 | 2026-11-28 | ADR-0022：上下文壓縮（P1.4）。使用者要求「滿了就壓縮、不要丟掉舊對話；80% 觸發；背景做；保留最近幾輪」。量到三個事實：串流不回 usage（要 `stream_options.include_usage`）、中文 1.84 字元/token 與英文 4.49（單一除數低估中文 2.4 倍）、payload 沒有 `num_ctx`（伺服器視窗不是我們的）。決策：純函式估算、80% 觸發／65% 目標／最短前綴、保留 8 組原句、背景 task 且 `turn.start` 先占、摘要用 tool call 回傳並做保真檢查、`summary` 記錄追加且原文不動、只在回合邊界換入、記憶只新增。三輪 challenger 打掉的點（第三輪針對寫好的規格）：`TurnView` 沒有 `seq` 使範圍無從計算、壓縮輸入可能 2 MiB、校正倍率把上限放大、摘要可能落進保留區、記憶寫入走不到工具、`RECENT_TURNS=40` 是第二個隱形裁切點；另外兩輪打掉的點：把壓縮做成 `jobs`（會變成使用者聽到的報告回合）、沿用 1 s 首字預算（19k prefill 必失敗）、用 `prompt_tokens` 當超預算證據（它是截斷後的計數）、安全網刪訊息造成孤兒 `tool`、`update` 記憶覆蓋 provenance。需求 116→130（REQ-CTX-001～014）、案例 376→410（T-CTX-01～30、T-MEM-27～30）；新增 `ERR-LLM-005`、`ERR-MEM-009`、`ERR-CTX-001～004`；`conversation-state-machine.md` 加 §5.5 與常數，`deploy.md` 加模型視窗前提。實作與三輪測試：主機 564 通過（新增 40 個案例，含 200 回合多輪腳本）；`compression.py` 100% 行／分支覆蓋；第三輪規格審查修掉 `retained_facts` 把切斷標記當事實、最後一輪的 `playback` 不進 span、上限造成永久不壓、`fixed_tokens` 重複計算摘要、`fit` 看不到工具 schema、先占餓死壓縮。T-CTX-20 待實機。 |
 
 | 2026-12-02 | ADR-0023：macOS 對等支援。決策：播放與收音抽成裝置埠（`write`／`pause`／`abort`／`close(drain)`／`lag_ms`／`error`），macOS 用 miniaudio 1.73（pull generator、period 20 ms × 2、佇列 3 個 period；收音 32 ms = 512 samples），Linux 的 `aplay`／`arecord` 搬到埠後面、行為不動但本次不重驗。四項實測決定方向：macOS 沒有 `F_SETPIPE_SZ`（管線固定 64 KiB）、ffmpeg `audiotoolbox` 播放前先吞 116 KB（24 kHz 約 2.2 s）→ 暫停與 AEC 對齊都不成立、`pywebrtc-audio` 0.2.0 與 `sherpa-onnx` 2.0.1 的 arm64 wheel 可用（`EchoCanceller` 已在本機處理過音框）、bash 3.2 的空陣列展開讓 `./start.sh` 完全無法執行而 `daemon/main.py` 的 `/proc` 判斷在 macOS fail-open（會 SIGTERM 陌生 pid）。附帶決定：`ERR-AUD-003` 只表示裝置遺失、欠載另立 `ERR-AUD-009`；參考訊號維持寫入時推入（不搬到 callback，否則 INVARIANT 15 的順序斷掉）；校正走同一條埠；`estimate_delay` 的 0.3 s 下界要按新的 `lag_ms` 重定；GPT-SoVITS 不在 macOS 安裝（上游的 `--device MPS` 其實是 CPU，M4 的 RTF 0.526）。需求 130→132（REQ-SYS-014、REQ-VOICE-027）、案例 410→420（T-AUD-102～108、CAL-12、T-SYS-17～18）。 |
+| 2026-12-19 | ADR-0024：本機 Qwen3-TTS 作為第三個合成引擎（`tts_engine = "qwen3_tts"`）。使用者要「本機、能同時說中英」。實測 20 句（RTX 2070，Vulkan，Q8_0）：1.7B 首塊 40–43 ms、前導靜音 81–96 ms、RTF 0.24、約 2.4 GB；0.6B 前導靜音 383–839 ms 故不採用。否決官方 Python 路徑（Turing 無 bf16、fp16 device-side assert、fp32 RTF>1、且不串流）。句內中英混說**未**改善：以 Qwen3-ASR 回聽，混說句可懂度與 Edge 中文聲音同級、部分更差，所以 `voice_policy` 仍決定整回合音色。附帶修正 `audio/supervisor.py` 的 `_drain_output`：原本用阻塞 `readline()`，任何載入期間安靜的引擎（`speech serve`、`api_v2.py`）都會讓 `start()` 卡死；改成 `select` + `os.read` 只取已就緒的位元組。新增 8 個設定鍵、案例 420→425（T-AUD-123～127）。 |
 
 ## 已知的設計債
 

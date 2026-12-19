@@ -102,10 +102,10 @@
 | REQ-VOICE-019 | T-AUD-72、T-AUD-73、T-AUD-100 | 通過（3） |
 | REQ-VOICE-012 | T-AUD-16、T-AUD-22、T-AUD-27 | 通過（3） |
 | REQ-VOICE-013 | T-AUD-17、T-AUD-18、T-AUD-19、T-AUD-20、T-AUD-24、T-AUD-28 | 部分通過（T-AUD-17、18、20、24、28 · 5）；T-AUD-19 為實機案例，未執行 |
-| REQ-VOICE-020 | T-AUD-91、T-AUD-92 | 通過（2） |
-| REQ-VOICE-021 | T-AUD-93、T-AUD-94 | 通過（2） |
+| REQ-VOICE-020 | T-AUD-91、T-AUD-92、T-AUD-124 | 通過（3）；T-AUD-124 為 `qwen3_tts` 的聲音選擇 |
+| REQ-VOICE-021 | T-AUD-93、T-AUD-94、T-AUD-127 | 通過（3）；T-AUD-127 為 `qwen3_tts` 宣告的 `padding_ms` |
 | REQ-VOICE-022 | T-AUD-95、T-AUD-96、T-AUD-02 | T-AUD-95／96 通過；T-AUD-02 為實機案例 |
-| REQ-VOICE-023 | T-AUD-97 | 通過（2 個案例函式） |
+| REQ-VOICE-023 | T-AUD-97、T-AUD-126 | 通過（2 個案例函式）；T-AUD-126 為 `qwen3_tts` 拒絕請求時拋錯 |
 | REQ-VOICE-024 | T-AUD-98 | 通過 |
 | REQ-VOICE-025 | T-AUD-99 | 主機通過；實機未執行 |
 | REQ-VOICE-026 | T-AUD-101 | 通過 |

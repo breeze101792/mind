@@ -129,8 +129,20 @@ def _edge(cfg: Config) -> TTSEngine:
     )
 
 
+def _qwen3_tts(cfg: Config) -> TTSEngine:
+    from .tts_qwen3 import Qwen3TTS
+
+    return Qwen3TTS(
+        url=cfg.audio.qwen3_tts_url,
+        voice=cfg.audio.qwen3_tts_voice,
+        voice_zh=cfg.audio.qwen3_tts_voice_zh,
+        max_seconds=cfg.audio.qwen3_tts_max_seconds,
+    )
+
+
 register_tts("kokoro", _kokoro)
 register_tts("edge", _edge)
 register_tts("gpt_sovits", _gpt_sovits)
+register_tts("qwen3_tts", _qwen3_tts)
 register_asr("sherpa", _sherpa)
 register_asr("qwen3", _qwen3)
